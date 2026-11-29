@@ -4118,6 +4118,57 @@ def test_editar_factura_afiliado_afiliado_inexistente_400(
     assert r.json()["error"]["codigo"] == "error_dominio"
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+# Bug real (petición del usuario, con captura): editar Subtotal/IVA de una factura
+# de Afiliado tronaba con 500 — `update()` guardaba monto/iva y el total NUEVO en 2
+# escrituras separadas, y la primera ya dejaba la fila con monto/iva nuevos pero el
+# total TODAVÍA viejo, violando `ck_factura_afiliado_total_suma` a medio camino.
+# ══════════════════════════════════════════════════════════════════════════════
+def test_editar_factura_afiliado_monto_e_iva_recalcula_el_total_en_una_sola_escritura(
+    client: TestClient, cat: dict[str, uuid.UUID]
+) -> None:
+    fid = _crear_factura_afiliado(client, cat)  # monto 7000.00, iva 1120.00
+    r = client.put(
+        f"/api/v1/facturacion/afiliados/{fid}",
+        json={"monto_factura_afiliado": "957.00", "iva_factura_afiliado": "153.12"},
+        headers=_hdr("cxp"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["monto_factura_afiliado"] == "957.00"
+    assert r.json()["iva_factura_afiliado"] == "153.12"
+    assert r.json()["total_factura_afiliado"] == "1110.12"
+
+
+def test_editar_factura_afiliado_solo_monto_recalcula_el_total_con_el_iva_ya_guardado(
+    client: TestClient, cat: dict[str, uuid.UUID]
+) -> None:
+    fid = _crear_factura_afiliado(client, cat)  # monto 7000.00, iva 1120.00
+    r = client.put(
+        f"/api/v1/facturacion/afiliados/{fid}",
+        json={"monto_factura_afiliado": "500.00"},
+        headers=_hdr("cxp"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["monto_factura_afiliado"] == "500.00"
+    assert r.json()["iva_factura_afiliado"] == "1120.00"  # sin tocar
+    assert r.json()["total_factura_afiliado"] == "1620.00"
+
+
+def test_editar_factura_afiliado_solo_iva_recalcula_el_total_con_el_monto_ya_guardado(
+    client: TestClient, cat: dict[str, uuid.UUID]
+) -> None:
+    fid = _crear_factura_afiliado(client, cat)  # monto 7000.00, iva 1120.00
+    r = client.put(
+        f"/api/v1/facturacion/afiliados/{fid}",
+        json={"iva_factura_afiliado": "80.00"},
+        headers=_hdr("cxp"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["monto_factura_afiliado"] == "7000.00"  # sin tocar
+    assert r.json()["iva_factura_afiliado"] == "80.00"
+    assert r.json()["total_factura_afiliado"] == "7080.00"
+
+
 def test_editar_factura_afiliado_reconcilia_ordenes_estacion(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:

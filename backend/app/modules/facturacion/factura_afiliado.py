@@ -659,13 +659,21 @@ class FacturaAfiliadoService(
             # se re-deriva al cambiar de afiliado en vez de dejar el nombre viejo.
             payload["razon_social_afiliada"] = afiliado.razon_social_afiliado
 
-        obj = self._repo.update(obj, payload)
-        # Recalcular el total si cambió alguno de sus sumandos.
+        # Recalcular el total ANTES de guardar, en el MISMO `payload` (bug real: hacerlo
+        # en una segunda escritura aparte, después de `_repo.update()`, viola a medio
+        # camino el CHECK `ck_factura_afiliado_total_suma` — ese primer `UPDATE` deja
+        # monto/iva nuevos con el total TODAVÍA viejo, un estado que el CHECK nunca
+        # permite ni de paso. Si solo vino uno de los dos campos, el otro lo toma de
+        # `obj` (el valor ya persistido, `_repo.update()` todavía no corre). Mismo
+        # criterio de "una sola escritura" que ya usan Agencia/Vendedor.
         if "monto_factura_afiliado" in payload or "iva_factura_afiliado" in payload:
-            total = (
-                Decimal(obj.monto_factura_afiliado) + Decimal(obj.iva_factura_afiliado)
+            nuevo_monto = payload.get("monto_factura_afiliado", obj.monto_factura_afiliado)
+            nuevo_iva = payload.get("iva_factura_afiliado", obj.iva_factura_afiliado)
+            payload["total_factura_afiliado"] = (
+                Decimal(nuevo_monto) + Decimal(nuevo_iva)
             ).quantize(CENTAVOS)
-            obj = self._repo.update(obj, {"total_factura_afiliado": total})
+
+        obj = self._repo.update(obj, payload)
 
         if nuevas_oes is not None:
             self._aplicar_asignaciones(obj, nuevas_oes)
