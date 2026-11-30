@@ -19,7 +19,7 @@ from datetime import date, time, timedelta
 from decimal import Decimal
 
 from app.core.config import settings
-from app.core.db import get_engine, get_sessionmaker
+from app.core.db import get_sessionmaker
 from app.modules.catalogos.anunciante import Anunciante
 from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
 from app.modules.catalogos.estacion import Estacion
@@ -27,7 +27,6 @@ from app.modules.catalogos.vendedor import Vendedor
 from app.modules.ordenes.orden_cliente import OrdenCliente
 from app.modules.ordenes.orden_estacion import OrdenEstacion, OrdenEstacionDia
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
 
 IVA_RATE = Decimal(str(settings.iva_rate))
 ADMIN_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
@@ -50,10 +49,9 @@ def _totales(total_spots: int, precio_unitario: Decimal) -> tuple[Decimal, Decim
 def main() -> None:
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 300
     _verificar_solo_sqlite()
-    engine = get_engine()
     SessionLocal = get_sessionmaker()
 
-    with SessionLocal() as db:  # type: Session
+    with SessionLocal() as db:
         # Continúa el índice donde se haya quedado la última corrida — así se puede
         # volver a invocar (p.ej. "mete otras 500 más") sin chocar con los folios
         # únicos ya insertados.
@@ -162,7 +160,10 @@ def main() -> None:
                 print(f"  ... {i - inicio_idx + 1}/{n}")
 
         db.commit()
-        print(f"Listo: {n} OrdenCliente + {n} OrdenEstacion agregadas (prefijo *-CARGA-*, folios {inicio_idx:04d}-{inicio_idx + n - 1:04d}).")
+        print(
+            f"Listo: {n} OrdenCliente + {n} OrdenEstacion agregadas (prefijo "
+            f"*-CARGA-*, folios {inicio_idx:04d}-{inicio_idx + n - 1:04d})."
+        )
 
 
 if __name__ == "__main__":
