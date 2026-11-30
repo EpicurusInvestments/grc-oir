@@ -26,7 +26,7 @@ from math import ceil
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import (
     CheckConstraint,
@@ -46,11 +46,13 @@ from app.core.config import settings
 from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import ConflictError, DomainError, StateTransitionError
 from app.core.security import CurrentUser, requiere_permiso
+from app.integrations.almacenamiento.documentos import leer_adjunto
 from app.integrations.timbrado import (
     DatosTimbrado,
     DomicilioFiscal,
     RenglonDetalle,
     get_timbrado_export,
+    parsear_timbre_fiscal,
 )
 from app.shared.base_repository import BaseRepository
 from app.shared.base_service import BaseService
@@ -233,11 +235,21 @@ def _renglones_detalle(db: Session, ordenes: list[Any]) -> list[RenglonDetalle]:
 # recordar la regla, solo teclearla como le salga.
 #
 # Notas de Crédito (petición del usuario, con captura): folio propio en el mismo campo,
-# formato "NC-AAAA-MM-folio" (p.ej. "NC-2026-11-0071") — el usuario lo captura a mano
-# (no hay consecutivo automático), igual que FMEX/FSOIR. La correspondencia
+# formato "NC-AAAA-MM-folio" (p.ej. "NC-2026-11-0071"). La correspondencia
 # tipo_comprobante↔prefijo se valida aparte, en `FacturaClienteCreate` (necesita ver
 # ambos campos a la vez; una regex sola no puede).
+#
+# ADR-295 (petición del usuario): el campo SIGUE siendo editable a mano (el usuario
+# puede escribir lo que quiera, incluido un FMEX- aunque se le haya sugerido FSOIR-),
+# pero `siguiente_numero_factura()` (abajo) ahora PROPONE un valor de inicio —
+# consecutivo de FSOIR para facturas, de NC para notas de crédito.
 NUMERO_FACTURA_REGEX = re.compile(r"^(?:(?:FMEX|FSOIR)-[0-9]+|NC-[0-9]{4}-[0-9]{2}-[0-9]+)$")
+#: Consecutivo de `FSOIR-######` — igual criterio que `OrdenCliente._siguiente_folio()`
+#: (ADR-237/254/275): GLOBAL, sin padding, nunca reinicia.
+_FSOIR_RE = re.compile(r"^FSOIR-([0-9]+)$")
+#: Consecutivo de `NC-AAAA-MM-######` — el número SÍ es global (mismo criterio que
+#: arriba); `AAAA-MM` es solo la etiqueta de cuándo se generó, no particiona el conteo.
+_NC_RE = re.compile(r"^NC-[0-9]{4}-[0-9]{2}-([0-9]+)$")
 
 
 def _normaliza_numero_factura(valor: str) -> str:
@@ -362,8 +374,22 @@ class FacturaCliente(Base):
         # se escribe la tasa LITERAL 0.16 de la spec porque un CHECK no puede leer
         # configuración: si la tasa cambiara, este CHECK obliga a una migración
         # explícita — que es justo el aviso que se querría tener.
+        # EXCEPCIÓN (petición del usuario, mismo criterio que ADR-290 en Agencia/
+        # Vendedor): en una Nota de Crédito (`tipo_comprobante='E'`) el IVA es editable
+        # y puede no ser exactamente 16% del monto (ajuste proporcional manual) — la
+        # factura de Ingreso normal SIGUE exigiendo el 16% exacto, sin excepción.
+        # Escrito como OR, NO como `CASE WHEN tipo_comprobante = 'E' THEN 1 = 1 ELSE
+        # <predicado> END` (bug real, detectado al integrar el fix de ADR-298 de abajo
+        # contra SQL Server: ese motor rechaza un operador de comparación como valor
+        # THEN/ELSE de un CASE — "Incorrect syntax near '<'"; un CASE solo regresa un
+        # escalar, no un predicado booleano. SQLite sí lo permite, por eso pasaba en
+        # local). `COALESCE(tipo_comprobante, 'I')` evita que la columna nullable
+        # (facturas viejas, nunca Nota de Crédito) propague NULL al OR exterior — con
+        # NULL de por medio, `NULL OR falso` evalúa NULL y un CHECK lo trata como "pasa"
+        # (bug real que detectó `test_check_del_iva_rechaza_una_tasa_distinta_del_16`).
         CheckConstraint(
-            "ROUND(iva_factura, 2) = ROUND(subtotal_factura * 0.16, 2)",
+            "(COALESCE(tipo_comprobante, 'I') = 'E') "
+            "OR (ROUND(iva_factura, 2) = ROUND(subtotal_factura * 0.16, 2))",
             name="ck_factura_cliente_iva_calculado",
         ),
         CheckConstraint(
@@ -852,6 +878,11 @@ class FacturaClienteCreate(BaseModel):
     #: `total_factura` quedan negativos, pedido explícito del usuario "para efecto de
     #: reportes"). Reemplaza a `ordenes_ids` como fuente del subtotal solo para este tipo.
     monto_nota_credito: Decimal | None = Field(default=None, gt=0)
+    #: IVA a acreditar, mismo criterio de signo que `monto_nota_credito` (magnitud
+    #: positiva, el servicio la niega). OPCIONAL (petición del usuario: editable,
+    #: precargado del IVA de la factura de origen) — si se omite, el servicio calcula
+    #: el 16% del monto, igual que antes de esta captura.
+    iva_nota_credito: Decimal | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _valida_nota_credito(self) -> FacturaClienteCreate:
@@ -1186,13 +1217,17 @@ class FacturaClienteService(
     ) -> FacturaClienteRead:
         """Alta de una Nota de Crédito (petición del usuario, con captura) —
         `FacturaCliente` con `tipo_comprobante='E'`, sin órdenes propias: el receptor,
-        la empresa emisora, el anunciante/agencia y la forma de pago se HEREDAN de la
-        factura de origen (`facturas_relacionadas_ids[0]`, ya validada como exactamente
-        1 por `FacturaClienteCreate._valida_nota_credito`). `metodo_pago_clave` se fija
-        a `PUE` ignorando lo que mande el payload (siempre es de una sola exhibición).
-        Los montos se CAPTURAN como magnitud positiva (`monto_nota_credito`) y se niegan
-        aquí antes de persistir — `subtotal_factura`/`iva_factura`/`total_factura` quedan
-        negativos (pedido explícito del usuario, "para efecto de reportes").
+        la empresa emisora y el anunciante/agencia se HEREDAN de la factura de origen
+        (`facturas_relacionadas_ids[0]`, ya validada como exactamente 1 por
+        `FacturaClienteCreate._valida_nota_credito`). `metodo_pago_clave` se fija a
+        `PUE` ignorando lo que mande el payload (siempre es de una sola exhibición);
+        `forma_pago_clave` SÍ se captura (el frontend la precarga con la de origen como
+        default, pero es editable — petición del usuario).
+        Los montos se CAPTURAN como magnitud positiva (`monto_nota_credito`/
+        `iva_nota_credito`) y se niegan aquí antes de persistir —
+        `subtotal_factura`/`iva_factura`/`total_factura` quedan negativos (pedido
+        explícito del usuario, "para efecto de reportes"). `iva_nota_credito` es
+        OPCIONAL: si no se manda, se calcula igual que antes (16% del monto).
 
         Sin período de transmisión real (no hay orden): `fecha_inicio_transmision`/
         `fecha_fin_transmision` se fijan a `fecha_factura` — valor inerte, nunca se
@@ -1211,6 +1246,22 @@ class FacturaClienteService(
                 "La factura de origen de la Nota de Crédito no existe.",
                 detalles={"factura_relacionada_id": str(data.facturas_relacionadas_ids[0])},
             )
+        # ADR-297 (petición del usuario): "debe estar de Timbrada hacia adelante" — ya
+        # no cualquier estado (antes se aceptaba hasta una factura `cancelada`).
+        estados_nc_validos = (
+            EstadoFacturacion.TIMBRADA.value,
+            EstadoFacturacion.ENTREGADA.value,
+            EstadoFacturacion.COBRADA.value,
+        )
+        if origen.estado_facturacion not in estados_nc_validos:
+            raise DomainError(
+                "La factura de origen debe estar timbrada (o más adelante: entregada, "
+                "cobrada) para poder generarle una Nota de Crédito.",
+                detalles={
+                    "factura_relacionada_id": str(origen.factura_id),
+                    "estado_facturacion": origen.estado_facturacion,
+                },
+            )
         if db.get(CuentaContable, data.cuenta_contable_id) is None:
             raise DomainError(
                 "La cuenta contable indicada no existe.",
@@ -1219,7 +1270,11 @@ class FacturaClienteService(
 
         assert data.monto_nota_credito is not None  # ya validado en el schema
         subtotal = (-data.monto_nota_credito).quantize(CENTAVOS)
-        iva = (subtotal * IVA_RATE).quantize(CENTAVOS)
+        iva = (
+            (-data.iva_nota_credito).quantize(CENTAVOS)
+            if data.iva_nota_credito is not None
+            else (subtotal * IVA_RATE).quantize(CENTAVOS)
+        )
         total = (subtotal + iva).quantize(CENTAVOS)
 
         capturado = data.model_dump(
@@ -1231,6 +1286,7 @@ class FacturaClienteService(
                 "facturas_relacionadas_ids",
                 "ordenes_ids",
                 "monto_nota_credito",
+                "iva_nota_credito",
                 "metodo_pago_clave",
                 "forma_pago_clave",
             }
@@ -1247,8 +1303,12 @@ class FacturaClienteService(
             rfc_facturacion=origen.rfc_facturacion,
             direccion_facturacion=origen.direccion_facturacion,
             uso_cfdi=data.uso_cfdi or "G02",
+            # Método de pago SIEMPRE PUE (petición del usuario: no se captura, no se
+            # puede modificar). Forma de pago: YA NO se fuerza a la de origen — el
+            # usuario la puede cambiar en el formulario (precargada con la de origen
+            # como default solo en el frontend); el schema ya la exige no vacía.
             metodo_pago_clave="PUE",
-            forma_pago_clave=origen.forma_pago_clave,
+            forma_pago_clave=data.forma_pago_clave,
             fecha_inicio_transmision=data.fecha_factura,
             fecha_fin_transmision=data.fecha_factura,
             subtotal_factura=subtotal,
@@ -1424,9 +1484,10 @@ class FacturaClienteService(
                 # Ya no son columnas: se persisten como filas de `factura_cliente_orden`.
                 "ordenes_ids",
                 # Notas de Crédito: solo tiene sentido con `tipo_comprobante == "E"`, que
-                # ya se fue por `_crear_nota_credito` — aquí nunca es una columna de
-                # `FacturaCliente` (el monto se deriva de las órdenes, no se captura).
+                # ya se fue por `_crear_nota_credito` — aquí nunca son columnas de
+                # `FacturaCliente` (el monto/IVA se derivan de las órdenes, no se capturan).
                 "monto_nota_credito",
+                "iva_nota_credito",
             }
         )
         nuevo_id = uuid4()
@@ -1510,6 +1571,30 @@ class FacturaClienteService(
         lanza. Normaliza a mayúsculas aquí porque quien llama es un endpoint de lectura,
         no pasa por el validador de Pydantic de `FacturaClienteCreate`."""
         return self._numero_factura_existe(numero_factura.strip().upper(), excluir_id=excluir_id)
+
+    def siguiente_numero_factura(self, tipo_comprobante: str) -> str:
+        """Sugerencia para precargar «Número de factura» al abrir el formulario de alta
+        (ADR-295, petición del usuario) — el campo SIGUE siendo editable, esto solo
+        propone un punto de partida. Mismo criterio que `OrdenCliente._siguiente_folio()`
+        (ADR-237/254/275): correlativo GLOBAL (nunca reinicia), sin padding, calculado
+        escaneando los `numero_factura` ya existentes (cualquier estado, incluidas las
+        canceladas — un número usado no se reutiliza aunque se cancele).
+
+        `tipo_comprobante == "E"` (Nota de Crédito) propone `NC-<año-mes de HOY>-<n+1>`.
+        Cualquier otro valor (Ingreso) propone `FSOIR-<n+1>` — los `FMEX-...` existentes
+        se ignoran para este cálculo a propósito: esa serie la decide el usuario a mano
+        si no quiere la sugerencia (petición explícita: "el que manda es FSOIR")."""
+        existentes = self._repo.db.scalars(select(FacturaCliente.numero_factura)).all()
+        maximo = 0
+        patron = _NC_RE if tipo_comprobante == "E" else _FSOIR_RE
+        for numero in existentes:
+            m = patron.match(numero)
+            if m:
+                maximo = max(maximo, int(m.group(1)))
+        if tipo_comprobante == "E":
+            hoy = date.today()
+            return f"NC-{hoy.year}-{hoy.month:02d}-{maximo + 1}"
+        return f"FSOIR-{maximo + 1}"
 
     # ── Máquina de estados ────────────────────────────────────────────────────
     def _validar_transicion(self, obj: FacturaCliente, destino: str) -> bool:
@@ -1688,6 +1773,8 @@ class FacturaClienteService(
             metodo_pago_clave=obj.metodo_pago_clave,
             forma_pago_clave=obj.forma_pago_clave,
             folios_fiscales_relacionados=folios_relacionados,
+            tipo_comprobante=obj.tipo_comprobante,
+            tipo_relacion_sat=obj.tipo_relacion_sat,
             # Serie: del propio número de factura, no de un catálogo (ADR-060 bis).
             serie=_serie_desde_numero(obj.numero_factura),
             # RegimenFiscal: cada entidad captura el suyo (columna propia), ya no un
@@ -1723,11 +1810,13 @@ class FacturaClienteService(
         obj = self._get_or_404(factura_id)
         if obj.estado_facturacion == EstadoFacturacion.CANCELADA.value:
             raise ConflictError("Una factura cancelada no se exporta a timbrado.")
-        if obj.tipo_comprobante is not None and obj.tipo_comprobante != "I":
-            # Notas de Crédito (petición del usuario): el timbrado sigue siendo MANUAL
-            # esta ronda — el archivo plano del PAC solo sabe armar el layout de
-            # Ingreso (`adapter_pac_v40.py` fija "33" a mano, nunca lee
-            # `tipo_comprobante`). Conectar Egreso es una fase aparte.
+        if obj.tipo_comprobante is not None and obj.tipo_comprobante not in ("I", "E"):
+            # Notas de Crédito (`tipo_comprobante == 'E'`, petición del usuario
+            # 2026-11-27) YA genera el archivo plano — ver `adapter_pac_v40.py`
+            # (TipoRelacion real en "Documentos Relacionados"; `IdDoc.Tipo` se queda en
+            # "33" como Ingreso, reportado como supuesto sin confirmar en
+            # `campos_faltantes()`). Cualquier OTRO tipo de comprobante (p.ej. "P",
+            # complemento de pago) sigue fuera de alcance.
             raise ConflictError(
                 "Exportación a archivo plano no disponible todavía para este tipo de "
                 "comprobante — regístralo manualmente con 'Registrar timbrado'.",
@@ -1769,14 +1858,28 @@ class FacturaClienteService(
         `PagoCliente` sintético sobre la `CobranzaFactura` de la factura de ORIGEN
         (`PagoClienteService.aplicar_nota_credito`), reutilizando toda la máquina de
         `recalcular_tras_pago` (parcial/total/cascada a `cobrada`) sin tocarla.
+
+        ADR-297 (petición del usuario): EXCEPCIÓN — si la factura de origen YA estaba
+        `cobrada` en su totalidad (p.ej. una NC "de timbrada hacia adelante" contra una
+        factura ya pagada), aplicarle igual el pago sintético la sobre-acreditaría
+        (`importe_pendiente_cobro` quedaría negativo, sin aviso — bug real detectado al
+        revisar este ADR). En su lugar se crea una `Requisicion` tipo `devolucion`
+        (pago pendiente de OIR hacia el cliente) y la `CobranzaFactura` de origen NO se
+        toca ("así se queda", pedido explícito del usuario).
         """
         from app.modules.cobranza.cobranza_factura import (
             CobranzaFactura,
             CobranzaFacturaRepository,
             CobranzaFacturaService,
+            EstatusCobro,
             PagoCliente,
             PagoClienteRepository,
             PagoClienteService,
+        )
+        from app.modules.cobranza.requisicion import (
+            Requisicion,
+            RequisicionRepository,
+            RequisicionService,
         )
         from app.modules.ordenes.orden_cliente import (
             OrdenCliente,
@@ -1823,15 +1926,27 @@ class FacturaClienteService(
                     "timbrada antes de aplicar la Nota de Crédito.",
                     detalles={"factura_relacionada_id": str(origen.factura_id)},
                 )
-            PagoClienteService(PagoClienteRepository(db, PagoCliente)).aplicar_nota_credito(
-                cobranza_id=cobranza_origen.cobranza_id,
-                monto=abs(obj.total_factura),
-                factura_egreso_id=obj.factura_id,
-                forma_pago_clave=origen.forma_pago_clave,
-                fecha_pago=obj.fecha_timbrado,
-                referencia=obj.numero_factura,
-                usuario=usuario,
-            )
+            if cobranza_origen.estatus_cobro == EstatusCobro.COBRADA.value:
+                # ADR-297: ya estaba pagada — no se le aplica pago sintético (quedaría
+                # sobre-acreditada), se crea la Requisición de Devolución en su lugar.
+                RequisicionService(
+                    RequisicionRepository(db, Requisicion)
+                ).crear_devolucion_desde_nota_credito(
+                    nc_factura_id=obj.factura_id,
+                    razon_social_cliente=obj.razon_social_facturacion,
+                    monto=abs(obj.total_factura),
+                    usuario=usuario,
+                )
+            else:
+                PagoClienteService(PagoClienteRepository(db, PagoCliente)).aplicar_nota_credito(
+                    cobranza_id=cobranza_origen.cobranza_id,
+                    monto=abs(obj.total_factura),
+                    factura_egreso_id=obj.factura_id,
+                    forma_pago_clave=origen.forma_pago_clave,
+                    fecha_pago=obj.fecha_timbrado,
+                    referencia=obj.numero_factura,
+                    usuario=usuario,
+                )
         else:
             # ── handoff con F1, misma sesión, antes del commit ──
             # Sobre TODAS las órdenes de la factura: hoy es una, pero el bucle ya es la
@@ -1985,6 +2100,12 @@ class FacturaClienteService(
         completo el mecanismo de ADR-292 (ya no bloquea por comisiones comprometidas,
         las cancela/revierte en cascada). No-op si la NC nunca llegó a timbrarse (nada
         que revertir).
+
+        ADR-297 (petición del usuario): si en vez de un pago sintético se le creó una
+        Requisición `devolucion` (factura de origen ya cobrada al timbrar, ver
+        `timbrar()`), se cancela esa Requisición en cascada — salvo que ya esté
+        `pagada` (ya se le devolvió el dinero al cliente: no se toca, mismo criterio
+        que las comisiones de proveedor ya pagadas en el resto de este mecanismo).
         """
         if not motivo.strip():
             raise DomainError("El motivo de cancelación no puede estar vacío.")
@@ -1996,6 +2117,14 @@ class FacturaClienteService(
             PagoCliente,
             PagoClienteRepository,
             PagoClienteService,
+        )
+        from app.modules.cobranza.requisicion import (
+            EstatusRequisicion,
+            Requisicion,
+            RequisicionRepository,
+            RequisicionService,
+            TipoRequisicion,
+            TransicionRequisicionIn,
         )
         from app.modules.ordenes.orden_cliente import (
             OrdenCliente,
@@ -2011,10 +2140,31 @@ class FacturaClienteService(
 
         if obj.tipo_comprobante == "E":
             # Nota de crédito: no tiene su propia CobranzaFactura, revierte el pago
-            # sintético aplicado sobre la factura de origen (ver docstring arriba).
+            # sintético aplicado sobre la factura de origen (ver docstring arriba) —
+            # no-op si lo que se le aplicó fue una Requisición de Devolución en vez de
+            # un pago (ADR-297).
             PagoClienteService(PagoClienteRepository(db, PagoCliente)).revertir_nota_credito(
                 obj.factura_id, usuario, obj.numero_factura
             )
+            devolucion = db.scalar(
+                select(Requisicion).where(
+                    Requisicion.factura_cliente_id == obj.factura_id,
+                    Requisicion.tipo_requisicion == TipoRequisicion.DEVOLUCION.value,
+                )
+            )
+            if devolucion is not None and devolucion.estatus_requisicion in (
+                EstatusRequisicion.PENDIENTE.value,
+                EstatusRequisicion.AUTORIZADA.value,
+            ):
+                RequisicionService(RequisicionRepository(db, Requisicion))._transicionar_sin_commit(
+                    devolucion.requisicion_id,
+                    EstatusRequisicion.CANCELADA.value,
+                    TransicionRequisicionIn(
+                        estatus=EstatusRequisicion.CANCELADA.value,
+                        motivo=f"Nota de crédito {obj.numero_factura} cancelada.",
+                    ),
+                    usuario,
+                )
         else:
             # ── F3: cascada o limpieza de la CobranzaFactura, ANTES de tocar nada más ──
             CobranzaFacturaService(
@@ -2094,6 +2244,10 @@ class ExisteNumeroFacturaRead(BaseModel):
     existe: bool
 
 
+class SiguienteNumeroFacturaRead(BaseModel):
+    numero_factura: str
+
+
 # Ruta ESTÁTICA antes que la dinámica `/{item_id}`: si no, FastAPI intentaría parsear
 # "existe-numero-factura" como UUID y respondería 422 en vez de encontrar esta ruta
 # (mismo criterio que `/conteos` en ConstantesSistema, F0-05).
@@ -2111,6 +2265,59 @@ def existe_numero_factura(
     duplicado ANTES de intentar guardar todo el formulario."""
     return ExisteNumeroFacturaRead(
         existe=svc.existe_numero_factura(numero_factura, excluir_id=excluir_id)
+    )
+
+
+# Misma razón que la ruta anterior: estática antes que `/{item_id}`.
+@router_clientes.get(
+    "/siguiente-numero-factura", response_model=SiguienteNumeroFacturaRead
+)
+def siguiente_numero_factura(
+    tipo_comprobante: str = Query(
+        "I", description="'E' para Nota de Crédito (NC-...); cualquier otro valor propone FSOIR-..."
+    ),
+    usuario: CurrentUser = Depends(requiere_permiso("facturacion:leer")),
+    svc: FacturaClienteService = Depends(get_factura_cliente_service),
+) -> SiguienteNumeroFacturaRead:
+    """Sugerencia (ADR-295, petición del usuario) para precargar «Número de factura» al
+    abrir el formulario de alta — el campo se queda editable, esto no reserva nada."""
+    return SiguienteNumeroFacturaRead(
+        numero_factura=svc.siguiente_numero_factura(tipo_comprobante)
+    )
+
+
+class LecturaTimbreRead(BaseModel):
+    ok: bool
+    motivo: str | None = None
+    folio_fiscal_sat: str | None = None
+    fecha_timbrado: date | None = None
+    serie_timbrado: str | None = None
+
+
+_SOLO_XML: frozenset[str] = frozenset({"xml"})
+
+
+# Misma razón que las 2 rutas anteriores: estática, y además de método/ruta propios
+# (POST, no choca con el `GET /{item_id}` de ningún modo).
+@router_clientes.post("/cfdi-timbrado/leer", response_model=LecturaTimbreRead)
+def leer_cfdi_timbrado(
+    archivo: UploadFile = File(...),
+    usuario: CurrentUser = Depends(requiere_permiso("facturacion:editar")),
+) -> LecturaTimbreRead:
+    """Lee UUID/FechaTimbrado/NoCertificadoSAT del XML YA TIMBRADO que regresa el PAC
+    (ADR-296, petición del usuario) — para precargar «Registrar respuesta del
+    timbrado» (Factura, Nota de Crédito). Distinto de `POST /cfdi/leer` (ese lee
+    Subtotal/IVA de una factura de PROVEEDOR, no el Timbre Fiscal Digital)."""
+    contenido, _, _ = leer_adjunto(
+        archivo, max_bytes=settings.s3_max_pdf_bytes, extensiones_permitidas=_SOLO_XML
+    )
+    resultado = parsear_timbre_fiscal(contenido)
+    return LecturaTimbreRead(
+        ok=resultado.ok,
+        motivo=resultado.motivo,
+        folio_fiscal_sat=resultado.folio_fiscal_sat,
+        fecha_timbrado=resultado.fecha_timbrado,
+        serie_timbrado=resultado.no_certificado_sat,
     )
 
 

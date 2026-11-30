@@ -11942,8 +11942,303 @@ texto (`RegistrarPagoForm.test.tsx`); suite `cobranza` 15/15 sin regresiones.**
   columna nullable propague NULL al OR exterior, que un CHECK trataría como "no
   violado"), tanto en la migración `d44def894ea8` como en el `CheckConstraint` espejo
   del modelo (`factura_cliente.py`). Mismo riesgo de familia que ADR-039/ADR-014: una
-  migración que solo se corrió contra SQLite puede fallar en SQL Server real. Pendiente:
-  confirmar que la migración ya corrió sin error contra la BD de desarrollo compartida.
+  migración que solo se corrió contra SQLite puede fallar en SQL Server real. **El
+  mismo ADR-298 de abajo tenía el mismo patrón roto en un CHECK propio
+  (`ck_factura_cliente_iva_calculado`) — corregido ahí al integrar esta rama.**
+
+### ADR-298 — Facturación: Notas de Crédito — forma de pago/monto/IVA editables y archivo plano
+
+- **Estado:** aceptada · **Fecha:** 2026-11-27 (petición del usuario, tras revisar
+  manualmente ADR-293 en el navegador).
+- **Disparador:** el usuario pegó un flujo de negocio de 4 pasos para Notas de Crédito
+  (motivo, revisión de la factura de origen, CFDI Egreso con `tipo_relacion_sat`/
+  `uso_cfdi`, "montos del descuento... ajustando proporcionalmente el IVA — Dejar el
+  campo Editable") y preguntó si ya estaba implementado. Verificación punto por punto
+  contra el código encontró 2 huecos reales frente a ADR-293: (1) el IVA se calculaba
+  SIEMPRE como 16% exacto del monto, sin campo para capturarlo distinto; (2) no existía
+  ningún "error en el monto facturado" en `MotivoNotaCredito`. El usuario, además, pidió
+  por escrito 3 cambios de UI concretos: Método de pago visible mostrando `PUE` fijo (no
+  editable, "para que el usuario no se confunda"); Forma de pago visible y
+  **seleccionable** con default la de la factura de origen; IVA visible y **editable**
+  con default el de la factura de origen. Al presentarle el plan con estos 4 puntos más
+  el archivo plano (bloqueado desde ADR-293), confirmó proceder con los 4, aceptando
+  explícitamente dejar `IdDoc.Tipo = "33"` sin confirmar para Egreso ("procesa el mismo
+  archivo plano con el valor 33 pero lo reportas") — NO se agregó el motivo "error en el
+  monto facturado" (fuera del pedido final, el usuario solo confirmó los 4 puntos
+  listados arriba).
+- **Cambios — backend** (`backend/app/modules/facturacion/factura_cliente.py`,
+  `backend/app/integrations/timbrado/port.py`, `backend/app/integrations/timbrado/
+  adapter_pac_v40.py`):
+  - `FacturaClienteCreate.iva_nota_credito: Decimal | None` (magnitud POSITIVA, mismo
+    criterio que `monto_nota_credito`) — opcional: si se manda, `_crear_nota_credito()`
+    lo usa tal cual (negado) en vez de calcular 16% del monto; si se omite, calcula
+    igual que antes de este ADR. Excluido del `model_dump()` de ambas rutas de `create()`
+    (Ingreso Y Nota de Crédito) — se detectó y corrigió un `TypeError` real (faltaba
+    excluirlo en la rama de Ingreso) durante la verificación de pruebas.
+  - `_crear_nota_credito()` deja de forzar `forma_pago_clave=origen.forma_pago_clave` —
+    ahora usa `data.forma_pago_clave` (lo que capture el formulario). `metodo_pago_clave`
+    se queda igual, fijo `"PUE"`.
+  - CHECK `ck_factura_cliente_iva_calculado`: gana una excepción para
+    `tipo_comprobante = 'E'` (mismo criterio que ADR-290 en Agencia/Vendedor). **Bug real
+    detectado por la suite completa, no por mí al escribirlo:** la primera versión usaba
+    `tipo_comprobante = 'E' OR ROUND(...) = ROUND(...)` — con `tipo_comprobante` NULL
+    (facturas viejas, nunca Nota de Crédito) esa comparación da NULL, y `NULL OR falso`
+    es NULL, que un CHECK trata como "pasa" (lógica de 3 valores de SQL). Corregido
+    ENTONCES a `CASE WHEN tipo_comprobante = 'E' THEN 1 = 1 ELSE ROUND(...) = ROUND(...)
+    END` — mismo patrón que ya usaban los otros 3 CHECK condicionales de esta tabla
+    (`subtotal`/`iva`/`total`, ADR-293) en ese momento.
+    **Segundo bug real, detectado al integrar `main` (ver la corrección posterior de
+    ADR-293 arriba): ese patrón CASE es justo el que SQL Server rechaza.** Se corrigió
+    OTRA VEZ, ahora a `(COALESCE(tipo_comprobante, 'I') = 'E') OR (ROUND(...) =
+    ROUND(...))` — el mismo `COALESCE`/OR que main ya usaba para los otros 3 CHECK,
+    aplicado aquí porque este CHECK nació DESPUÉS del fix de main y nunca lo heredó.
+    Migración `6ce951ef06bd` corregida en el mismo lugar (nunca se había aplicado a un
+    SQL Server real, solo a SQLite local — mismo criterio que main usó para editar
+    `d44def894ea8` en vez de agregar una migración correctiva nueva), re-aplicada sobre
+    `dev_ordenes.db` antes de cerrar.
+  - `DatosTimbrado` (puerto) gana `tipo_comprobante`/`tipo_relacion_sat` — el adaptador
+    los usa SOLO para decidir el `TipoRelacion` de `folios_fiscales_relacionados` (ya
+    existía desde ADR-062/293, reutilizado tal cual: una NC solo tiene 1 folio
+    relacionado, el de su origen) y para avisar en `campos_faltantes()`.
+  - `adapter_pac_v40.py::_relacionados()`: si `tipo_comprobante == "E"`, el `TipoRelacion`
+    de cada fila es `tipo_relacion_sat` (01/03, lo capturado) en vez del `04` fijo
+    (`_TIPO_RELACION_SUSTITUCION`) que sigue usando cualquier otro tipo de comprobante.
+    Si no se capturó, se deja la columna vacía (nunca se inventa) y se reporta en
+    `campos_faltantes()`.
+  - `adapter_pac_v40.py::campos_faltantes()`: para `tipo_comprobante == "E"` siempre
+    agrega un aviso de que `IdDoc.Tipo` se queda en `"33"` sin confirmar contra un
+    ejemplo real de Egreso — decisión explícita del usuario (no bloquear, solo avisar).
+  - `FacturaClienteService.archivo_plano()`: el 409 ya NO aplica a `tipo_comprobante ==
+    "E"` — solo seguro para cualquier OTRO tipo (`"P"`, complemento de pago, fuera de
+    alcance). El mensaje de `X-Campos-Faltantes` usa guiones simples, no em-dash (`—`):
+    es un header HTTP, y Starlette lo codifica en Latin-1 — un em-dash rompía la
+    respuesta completa con `UnicodeEncodeError` (detectado por la prueba de archivo
+    plano, no al escribir el mensaje).
+- **Cambios — frontend** (`NotaCreditoForm.tsx`): tarjeta "Factura de origen" cambia su
+  fila "Forma de pago" (de solo lectura) por "Método de pago: PUE" (fijo, informativo).
+  Nueva fila "Forma de pago" en la tarjeta de configuración contable/fiscal — `<select>`
+  del catálogo `ConstantesSistema` grupo FormaPago (`useFormasDePago()`, mismo hook que ya
+  usa `FacturaClienteForm.tsx`), precargado con `origen.forma_pago_clave`, editable.
+  "Monto a acreditar" gana un segundo campo "IVA" junto al monto existente, ambos
+  precargados con `origen.subtotal_factura`/`origen.iva_factura`, ambos editables.
+  `FacturasClientePage.tsx`: el botón "Archivo plano" deja de ocultarse para
+  `tipo_comprobante === "E"` (se sigue ocultando para cualquier otro tipo distinto de
+  `"I"`/`null`).
+- **Pruebas:** `test_f2_04_notas_credito.py` — 4 pruebas nuevas (forma de pago capturada
+  y distinta de origen; IVA editable que no es 16% exacto; archivo plano generado con el
+  TipoRelacion real y el folio de origen, reporta "IdDoc.Tipo"/"33"; archivo plano
+  reporta TipoRelacion faltante si no se capturó), 1 prueba renombrada/ajustada (ya no
+  afirma forma de pago heredada). Frontend: `NotaCreditoForm.test.tsx` ajustado (mock de
+  `useFormasDePago`, aserciones de Método de pago fijo/Forma de pago-Monto-IVA
+  precargados y editables).
+- **Verificado:** suite completa de backend 100% verde tras corregir el bug del CHECK
+  (`pytest app/tests`). `ruff` limpio en los 4 archivos tocados; `mypy` sin errores
+  nuevos (el único en `factura_cliente.py` es preexistente, confirmado con `git stash`).
+  Migración verificada con `alembic upgrade head` desde una base vacía, viaje redondo
+  `downgrade`/`upgrade`, y aplicada sobre `dev_ordenes.db` (con backup previo). Frontend:
+  144/144 del módulo `facturacion` verdes, `tsc --noEmit`/`eslint` limpios (las 12 fallas
+  de `auth`/`seguridad`/`apiClient` son las mismas preexistentes de ADR-285/286/293, no
+  relacionadas — confirmado de nuevo con `git stash`).
+- **Fuera de alcance (confirmado explícitamente con el usuario):** el motivo "error en
+  el monto facturado" NO se agregó a `MotivoNotaCredito` — el usuario solo pidió proceder
+  con los 4 puntos de forma de pago/monto/IVA/archivo plano.
+
+### ADR-295 — Facturación/Notas de Crédito: "Número de factura" propone el siguiente consecutivo, sigue editable
+
+- **Estado:** aceptada · **Fecha:** 2026-11-27 (petición del usuario, tras levantar la
+  app y revisar ADR-298 en el navegador).
+- **Disparador:** 2 capturas de pantalla mostrando el campo "Número de factura" vacío
+  tanto en "Nueva factura" como en "Nota de crédito", con el usuario escribiendo a mano y
+  equivocándose de formato (`"FME"` → error de validación). Pidió que, para **todas** las
+  facturas, notas de crédito y "complementos de pago" (confirmado explícitamente que
+  éste último NO existe todavía como entidad, fuera de alcance), el sistema PROPONGA el
+  siguiente número disponible, pero el campo se quede editable. Para Facturación
+  específicamente: "el que manda es FSOIR" — calcular el último FSOIR registrado y
+  proponer el siguiente; si el usuario prefiere FMEX, lo escribe a mano.
+- **Decisión de diseño: mismo criterio que `OrdenCliente._siguiente_folio()`
+  (ADR-237/254/275), no uno nuevo.** Correlativo GLOBAL (nunca reinicia por mes/año, el
+  `AAAA-MM` de una NC es solo la etiqueta del momento), sin padding, escaneando TODOS los
+  `numero_factura` existentes (cualquier estado, incluidas canceladas — un número usado
+  nunca se reutiliza). Se reutiliza también el patrón de "ruta estática antes que
+  `/{item_id}`" ya establecido por `/existe-numero-factura`.
+- **Cambios — backend** (`backend/app/modules/facturacion/factura_cliente.py`): sin
+  migración, sin cambios de esquema — es pura sugerencia de UI.
+  - `_FSOIR_RE`/`_NC_RE` (regex nuevas, junto a `NUMERO_FACTURA_REGEX`).
+  - `FacturaClienteService.siguiente_numero_factura(tipo_comprobante: str) -> str`:
+    escanea `FacturaCliente.numero_factura`, toma el máximo consecutivo del patrón que
+    corresponda (`FSOIR-` para Ingreso, `NC-AAAA-MM-` para Nota de Crédito, ignorando
+    deliberadamente los `FMEX-...` existentes al calcular el de Ingreso) y propone
+    `+1` (`NC-<año-mes de HOY>-<n+1>` o `FSOIR-<n+1>`).
+  - `GET /facturacion/clientes/siguiente-numero-factura?tipo_comprobante=I|E` (ruta
+    estática, mismo criterio que `/existe-numero-factura`) → `{"numero_factura": str}`.
+- **Cambios — frontend** (`FacturaClienteForm.tsx`, `NotaCreditoForm.tsx`):
+  `useSiguienteNumeroFactura(tipoComprobante)` (hook nuevo en `hooks.ts`, TanStack Query
+  sin `staleTime` — refresca en cada montaje del formulario) + `useEffect` que llama
+  `setValue("numero_factura", sugerencia)` SOLO si el campo seguía vacío
+  (`!getValues("numero_factura")`) — nunca pisa lo que el usuario ya esté tecleando. El
+  `<input>` no cambia de ningún otro modo: sigue siendo 100% editable, validación y
+  formato de siempre.
+- **Pruebas:** `test_f2_02_facturacion_escritura.py` — 3 pruebas nuevas (`FSOIR-1` con la
+  BD vacía y `FSOIR-8` tras crear `FSOIR-7`; un `FMEX-9999` no afecta la sugerencia de
+  FSOIR; `NC-<año-mes de hoy>-1` vacío y `NC-<año-mes de hoy>-42` tras una NC vieja con
+  folio `NC-2026-01-41` — prueba el correlativo GLOBAL, no reinicia por mes). Frontend:
+  `NotaCreditoForm.test.tsx` ajustado (mock de `useSiguienteNumeroFactura`, nueva
+  aserción de que el campo llega precargado y aun así es editable).
+- **Verificado:** suite completa de backend 100% verde (`pytest app/tests`). `ruff`
+  limpio; `mypy` sin errores nuevos (el único en `factura_cliente.py` sigue siendo el
+  mismo preexistente, confirmado antes en ADR-298). Frontend: 144/144 del módulo
+  `facturacion` verdes, `tsc --noEmit`/`eslint` limpios.
+
+### ADR-296 — "Registrar respuesta del timbrado": despliega la serie, precarga folio/fecha/certificado al cargar el XML ya timbrado
+
+- **Estado:** aceptada · **Fecha:** 2026-11-27 (petición del usuario, con captura,
+  reportado como "bug nuevo" al revisar "Registrar respuesta del timbrado").
+- **Disparador:** captura de pantalla de "Registrar respuesta del timbrado" + 2
+  puntos: (1) debe desplegarse el número de SERIE de la factura; (2) "para toda la
+  captura de timbrado (FACTURA, NOTA DE CREDITO, PAGO PARCIAL aún no existe)", al
+  cargar el XML debe precargar los datos del formulario (UUID, fecha del timbrado,
+  certificado) — "y los campos que ya llena esos déjalos así" (no tocar nada de lo que
+  ya funciona: subida real a almacenamiento, botón Descargar/Ver, checkbox "Facturado
+  en sistema externo").
+- **Decisión de diseño: 2 problemas distintos, 2 soluciones de tamaño distinto.**
+  - **(1) "Serie de la factura"** resultó ser el PREFIJO del propio `numero_factura`
+    ("NC-2026-11-04" → "NC") — el mismo dato que ya calcula
+    `_serie_desde_numero()` en el backend para el archivo plano (ADR-060 bis). Se
+    resolvió 100% en el FRONTEND (`numeroFactura.split("-")[0]`, ya es un prop del
+    componente): sin ida y vuelta al servidor, sin endpoint nuevo.
+  - **(2) Autocompletar desde el XML** necesitó un parser nuevo: el que YA existe
+    (`app/integrations/facturas_proveedor/parser.py`, ADR-290) lee
+    `Comprobante/@SubTotal` de una factura de PROVEEDOR (Agencia/Vendedor/Afiliado) —
+    dato completamente distinto al que pide este ADR, que es el complemento
+    `TimbreFiscalDigital` (UUID/FechaTimbrado/NoCertificadoSAT) que el PAC AGREGA al
+    CFDI al timbrarlo. Mismo patrón "lectura pura de archivo, sin servicio detrás"
+    (skill `integraciones-externas`), pero un parser y un endpoint nuevos.
+- **Cambios — backend:**
+  - `app/integrations/timbrado/lector_respuesta.py` (nuevo):
+    `parsear_timbre_fiscal(contenido: bytes) -> ResultadoLecturaTimbre` — busca el nodo
+    `TimbreFiscalDigital` por NOMBRE LOCAL (no por el URI exacto del namespace: el SAT
+    tiene más de una versión de ese namespace) dentro de `Comprobante/Complemento`;
+    `ok=False` (nunca una excepción) si el XML no es CFDI, no tiene Complemento, o el
+    TFD no trae `UUID`/`FechaTimbrado` legibles — el usuario siempre puede seguir
+    capturando a mano. Re-exportado desde `app/integrations/timbrado/__init__.py`.
+  - `POST /facturacion/clientes/cfdi-timbrado/leer` (`factura_cliente.py`, ruta
+    ESTÁTICA, `facturacion:editar`) — mismo criterio que `POST /facturacion/cfdi/leer`
+    (ADR-290): `leer_adjunto()` + el parser nuevo, responde SIEMPRE 200.
+- **Cambios — frontend:**
+  - `AdjuntoFacturaInput.tsx` gana una prop HERMANA de `onArchivoXmlLeido` (la de
+    ADR-290):  `onArchivoXmlLeidoTimbre` — misma lógica (lectura EN PARALELO a la
+    subida, nunca la bloquea), pero llama `cfdiTimbradoApi.leer()` en vez de
+    `cfdiApi.leer()`. Ningún llamador pasa las 2 props a la vez.
+  - `RegistrarTimbradoForm.tsx`: despliega "Serie <strong>{serieFactura}</strong>" en
+    el `cat-sub`; pasa `onArchivoXmlLeidoTimbre` al `AdjuntoFacturaInput` del campo
+    XML (el de PDF no cambia). A diferencia de ADR-295 (una SUGERENCIA que no pisa lo
+    ya escrito), aquí el XML es la fuente de verdad del timbrado: `onXmlTimbreLeido`
+    SIEMPRE sobreescribe folio/fecha/certificado cuando la lectura es `ok: true` —
+    decisión explícita, consistente con que el usuario cargó el XML precisamente para
+    que esos 3 datos manden. Aplica igual a Factura y Nota de Crédito (mismo
+    componente); "Complemento de Pago" queda fuera porque esa entidad no existe todavía.
+- **Pruebas:** `test_f2_06_lectura_timbre.py` (nuevo, 9 pruebas: parser puro contra el
+  mismo XML de ejemplo que ya usa `test_facturas_proveedor_cfdi.py` —
+  `docs/referencias/cfdi_ejemplo_prueba.xml`, que ya traía su propio Complemento/TFD de
+  prueba — más los casos `ok: false`; endpoint de punta a punta, incluido el 403 sin
+  permiso). Frontend: `AdjuntoFacturaInput.test.tsx` (+4 pruebas, mismo patrón que las
+  de `onArchivoXmlLeido`) y `RegistrarTimbradoForm.test.tsx` (nuevo, 3 pruebas: serie
+  desplegada, precarga de los 3 campos, y que `ok: false` no los toca).
+- **Verificado:** suite completa de backend 100% verde (`pytest app/tests`). `ruff`
+  limpio; `mypy` sin errores nuevos. Frontend: 151/151 del módulo `facturacion` verdes
+  (144 + 7 nuevas), `tsc --noEmit`/`eslint` limpios.
+
+### ADR-297 — Notas de Crédito "de Timbrada hacia adelante" + Requisición de Devolución al cliente
+
+- **Estado:** aceptada · **Fecha:** 2026-11-27 (petición del usuario, 3 capturas de
+  pantalla + texto pegado, al revisar manualmente ADR-298/295/296 en la aplicación).
+- **Disparador:** el usuario pidió, de una vez, 4 cosas relacionadas con Notas de
+  Crédito y Requisiciones: (1) la factura de origen de una NC debe estar "de Timbrada
+  hacia adelante"; (2) qué le pasa a esa factura — "si está pagada no pasa nada, así se
+  queda; si está pendiente de pago se da como pagada"; (3) revisar el mensaje de
+  "Cancelación de Pago" porque ya no debe decir lo que decía; (4) agregar un tipo
+  "Devolución" en Requisiciones, con "todos los demás campos los de la Nota de
+  Crédito". Investigación previa (sin tocar código) confirmó que HOY no existía
+  ningún candado: se podía dar de alta una NC contra una factura de origen en
+  CUALQUIER estado (hasta `cancelada`), y timbrarla contra una `CobranzaFactura` ya
+  `cobrada` la sobre-acreditaba en silencio (`importe_pendiente_cobro` quedaba
+  negativo, sin aviso ni bloqueo) — ese es el bug real detrás de los puntos 1 y 2. El
+  punto 3 se resolvió con `AskUserQuestion` (4 opciones): el usuario eligió agregar una
+  frase aparte al mensaje existente, sin tocar el resto.
+- **Decisión de diseño:**
+  - **Validación de alta:** `_crear_nota_credito()` rechaza (**400**) si
+    `origen.estado_facturacion` no es `timbrada`/`entregada`/`cobrada`.
+  - **Al timbrar:** si `CobranzaFactura.estatus_cobro` de origen YA es `cobrada`, en vez
+    de `PagoClienteService.aplicar_nota_credito()` (el pago sintético de siempre) se
+    llama `RequisicionService.crear_devolucion_desde_nota_credito()` — la
+    `CobranzaFactura` de origen no se toca ("así se queda"). Si NO estaba `cobrada`,
+    sigue exactamente el camino de ADR-293 (puede cascadear a `cobrada` — "se da como
+    pagada").
+  - **Requisición `devolucion` (5º tipo):** NO se modeló como entidad nueva — mismo
+    criterio que las Notas de Crédito mismas (ADR-293: "no se modeló como entidad
+    nueva"). 2 columnas aditivas (`factura_cliente_id`, `razon_social_cliente`); las
+    demás FKs quedan `null`, mismo patrón que YA tenía `comision_agencia` (sin factura
+    de proveedor relacionada) — por lo que la máquina de estados genérica
+    (`transicionar`/`_revertir_factura_relacionada`/`_cerrar_factura_relacionada`) la
+    soporta SIN ningún cambio de código, solo agregando el valor al enum. Nunca se da
+    de alta por el endpoint público (`RequisicionCreate` no la valida): construcción
+    directa, mismo criterio que `aplicar_nota_credito` construye su `PagoCliente`.
+  - **Cancelación simétrica:** al cancelar la NC, se cancela en cascada su Requisición
+    `devolucion` (si `pendiente`/`autorizada`; si `pagada`, no se toca — mismo
+    criterio de "lo ya pagado no se toca" de todo este mecanismo desde ADR-292).
+    Requirió el MISMO refactor que ADR-293 hizo en `PagoClienteService`: `transicionar()`
+    hacía su propio `commit()`, así que se separó en `transicionar()` (público, commit)
+    + `_transicionar_sin_commit()` (toda la lógica, sin commit) para poder componerla
+    dentro de la transacción de `FacturaClienteService.cancelar()`.
+- **Cambios — backend:**
+  - `backend/app/modules/facturacion/factura_cliente.py`: validación de estado en
+    `_crear_nota_credito()`; `timbrar()` rama por `cobranza_origen.estatus_cobro`;
+    `cancelar()` cascada-cancela la Requisición `devolucion` ligada.
+  - `backend/app/modules/cobranza/requisicion.py`: `TipoRequisicion.DEVOLUCION`
+    ("devolucion"); columnas `factura_cliente_id`/`razon_social_cliente`;
+    `RequisicionRead` las expone; `_enriquecer_folios()` resuelve
+    `folio_factura_origen` vía `FacturaCliente.numero_factura` para este tipo;
+    `transicionar()`/`_transicionar_sin_commit()` (refactor); método nuevo
+    `crear_devolucion_desde_nota_credito()`.
+  - Migración `662d28ca5580`: 2 columnas aditivas + FK a `factura_cliente` + CHECK
+    `ck_requisicion_tipo` reescrito (autogenerate no detecta contenido de CHECK,
+    mismo motivo que migraciones anteriores) — batch mode condicional en SQLite.
+- **Cambios — frontend:**
+  - `frontend/src/modules/cobranza/types.ts`: `"devolucion"` en `TIPOS_REQUISICION`/
+    `TIPO_REQUISICION_LABEL` ("Devolución"); `factura_cliente_id`/`razon_social_cliente`
+    en `Requisicion`.
+  - `frontend/src/modules/cobranza/format.ts`: `badgeTipoRequisicion` gana el caso
+    `devolucion` → `b-green` (color libre, no usado por ningún otro tipo).
+  - `frontend/src/modules/cobranza/requisicion/pages/RequisicionesPage.tsx`:
+    `beneficiario()`/`origen()` ganan la rama `devolucion` (`razon_social_cliente`/
+    `folio_factura_origen` — este último YA resuelto por el backend, sin necesitar
+    ningún catálogo nuevo en el cliente). Sin botón de alta ni filtro dedicado (fuera
+    de lo pedido): aparece en "Todas" con sus datos.
+  - "+ Nota de crédito" (`FacturasClientePage.tsx`): **sin cambios** — ya calculaba
+    `timbrada` como `["timbrada","entregada","cobrada"].includes(estado)` desde antes
+    de este ADR (se verificó leyendo el código: el hueco real estaba en el backend,
+    no en este botón).
+  - Diálogo "Cancelación de Pago" (`PagosClientePage.tsx`, Cobranza): frase nueva
+    explicando que un pago de NC a una factura ya cobrada no aplica ahí (se cancela
+    la Requisición de Devolución desde Requisiciones) — texto elegido por el usuario
+    entre 4 opciones. Diálogo "Cancelar factura" (`FacturasClientePage.tsx`): frase
+    análoga, solo para Notas de Crédito (`esNotaCredito`).
+- **Pruebas:** `test_f2_04_notas_credito.py` (+5): rechaza origen no timbrada, acepta
+  origen `entregada`, timbrar sobre origen `cobrada` crea la Requisición (sin
+  `PagoCliente`, `CobranzaFactura` intacta), cancelar la NC cancela la Requisición en
+  cascada, cancelar la NC NO toca una Requisición ya `pagada`. Frontend:
+  `RequisicionesPage.test.tsx` (+1, beneficiario/origen/badge de `devolucion`); 2
+  fixtures de prueba (`CobranzaExplorerPage.test.tsx`/`RequisicionesPage.test.tsx`)
+  actualizados con los 2 campos nuevos del tipo `Requisicion`.
+- **Verificado:** suite completa de backend 100% verde (`pytest app/tests`), incluida
+  la corrección de un test de ADR-295 que creaba una NC contra una factura `preparada`
+  (ya no pasaba con la validación nueva — se corrigió timbrando esa factura primero,
+  no relajando la regla). `ruff` limpio; `mypy` sin errores nuevos. Migración
+  verificada con `alembic upgrade head` desde una base vacía, viaje redondo
+  `downgrade`/`upgrade`, y aplicada sobre `dev_ordenes.db` (con backup previo).
+  Frontend: 216/216 de `cobranza`+`facturacion` verdes, `tsc --noEmit`/`eslint`
+  limpios.
+
 ### ADR-288 — Fix: "Pendientes de asignar"/"Pendientes de verificar" no cargaban (vocabulario v5 enviado tal cual al backend); se quita el letrero "Filtro activo" de Órdenes de Servicio
 
 - **Estado:** aceptada · **Fecha:** 2026-11-25 (reporte del usuario, con capturas de

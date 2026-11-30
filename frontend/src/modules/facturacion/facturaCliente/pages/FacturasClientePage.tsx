@@ -601,11 +601,13 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
               </div>
             ))}
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {/* Notas de Crédito (y cualquier otro tipo que no sea "I"): el archivo plano
-                del PAC todavía no sabe armar ese layout (fuera de alcance esta ronda) —
-                el backend ya lo rechaza con 409, aquí se oculta de entrada. */}
+            {/* Notas de Crédito (`tipo_comprobante === "E"`) ya generan el archivo
+                plano (petición del usuario 2026-11-27) — cualquier OTRO tipo (p.ej.
+                "P") sigue fuera de alcance, el backend lo rechaza con 409. */}
             {estado !== "cancelada" &&
-              (selected.tipo_comprobante == null || selected.tipo_comprobante === "I") && (
+              (selected.tipo_comprobante == null ||
+                selected.tipo_comprobante === "I" ||
+                selected.tipo_comprobante === "E") && (
               <button
                 type="button"
                 className="btn btn-sm"
@@ -836,7 +838,11 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
             ? `¿Cancelar la factura ${aCancelar.numero_factura}? Si ya tiene cobros recibidos, ` +
               "se cancelarán también (mismo mecanismo que \"Cancelar pago\" en Cobranza) — " +
               "incluida cualquier comisión de agencia/vendedor/afiliado ya AUTORIZADA con base " +
-              "en ese cobro (se cancela en cascada); las ya PAGADAS no se tocan."
+              "en ese cobro (se cancela en cascada); las ya PAGADAS no se tocan." +
+              (esNotaCredito(aCancelar)
+                ? " Si esta Nota de Crédito generó una Requisición de Devolución (factura de " +
+                  "origen ya cobrada), también se cancela — salvo que ya esté pagada."
+                : "")
             : ""
         }
         confirmLabel="Cancelar factura"

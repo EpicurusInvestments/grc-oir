@@ -97,6 +97,17 @@ export const facturaClienteApi = {
     );
     return data.existe;
   },
+  /** Sugerencia (ADR-295, petición del usuario) para precargar «Número de factura» al
+   *  abrir el formulario de alta — el campo se queda editable, esto no reserva nada.
+   *  `tipoComprobante: "E"` propone `NC-AAAA-MM-...`; cualquier otro valor (Ingreso)
+   *  propone `FSOIR-...`. */
+  async siguienteNumeroFactura(tipoComprobante: string): Promise<string> {
+    const { data } = await apiClient.get<{ numero_factura: string }>(
+      `${BASE}/clientes/siguiente-numero-factura`,
+      { params: { tipo_comprobante: tipoComprobante } },
+    );
+    return data.numero_factura;
+  },
   /** Descarga el archivo plano del PAC (layout real V40).
    *
    * Devuelve los campos que el PAC exige y que el sistema todavía no puede llenar, para
@@ -222,6 +233,34 @@ export const cfdiApi = {
     const fd = new FormData();
     fd.append("archivo", archivo);
     const { data } = await apiClient.post<LecturaCfdi>(`${BASE}/cfdi/leer`, fd);
+    return data;
+  },
+};
+
+/** Resultado de `POST /facturacion/clientes/cfdi-timbrado/leer` (ADR-296, petición del
+ * usuario) — `ok=false` NO es un error: el usuario sigue pudiendo capturar los 3 campos
+ * a mano. Distinto de `LecturaCfdi` (ese lee Subtotal/IVA de una factura de PROVEEDOR;
+ * este lee el Timbre Fiscal Digital del XML ya timbrado que regresa el PAC). */
+export interface LecturaTimbre {
+  ok: boolean;
+  motivo: string | null;
+  folio_fiscal_sat: string | null;
+  fecha_timbrado: string | null;
+  serie_timbrado: string | null;
+}
+
+/** Lectura del Timbre Fiscal Digital (ADR-296): al cargar el XML YA TIMBRADO en
+ * "Registrar respuesta del timbrado" (Factura, Nota de Crédito), precarga folio
+ * fiscal/fecha de timbrado/certificado. Endpoint SEPARADO de `subir()` — lee el
+ * archivo directo, independiente de si ya se subió a almacenamiento. */
+export const cfdiTimbradoApi = {
+  async leer(archivo: File): Promise<LecturaTimbre> {
+    const fd = new FormData();
+    fd.append("archivo", archivo);
+    const { data } = await apiClient.post<LecturaTimbre>(
+      `${BASE}/clientes/cfdi-timbrado/leer`,
+      fd,
+    );
     return data;
   },
 };
