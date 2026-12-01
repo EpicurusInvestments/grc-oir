@@ -12587,3 +12587,38 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   SQL independientes escritas a mano, no copiadas del repository — ver
   `f4-Reportes-Plan-completo.md` y la ficha del módulo para el detalle completo de
   reglas y fórmulas por vista.
+
+### ADR-299 — `pago_cliente.factura_egreso_id`: índice único FILTRADO, no UNIQUE de columna
+
+- **Estado:** aceptada · **Fecha:** 2026-11-30 (bug real reportado por el usuario:
+  "Pagar Múltiples Facturas de la Agencia" tronaba con "Ocurrió un error interno" al
+  registrar el pago).
+- **Disparador:** el log del backend mostró
+  `IntegrityError: Violation of UNIQUE KEY constraint 'uq_pago_cliente_factura_egreso'.
+  Cannot insert duplicate key ... The duplicate key value is (<NULL>)` al hacer
+  `db.flush()` del SEGUNDO renglón de un pago múltiple normal (ninguno de los dos era
+  una Nota de Crédito). `factura_egreso_id` (ADR-293) se había definido con
+  `unique=True` a nivel de columna — un UNIQUE constraint liso. SQL Server, a
+  diferencia de SQLite, trata NULL como un valor más para un UNIQUE constraint: solo
+  admite UN NULL en toda la columna. Como el 99% de los pagos son normales
+  (`factura_egreso_id IS NULL`, NO son el pago sintético de una NC), el SEGUNDO pago
+  normal que se intentara insertar —de cualquier tipo, individual o múltiple— ya
+  rompía. Por eso las 41+ pruebas con pytest (SQLite) nunca lo detectaron: SQLite sí
+  permite varios NULLs en una columna UNIQUE.
+- **Decisión:** reemplazar el UNIQUE de columna por un **índice único FILTRADO**
+  (`WHERE factura_egreso_id IS NOT NULL`), mismo patrón ya usado en
+  `uq_factura_cliente_orden_vigente` (F2). Dentro de los pagos sintéticos de Notas de
+  Crédito sigue exigiendo unicidad (una NC nunca se aplica dos veces — la regla que la
+  columna quería proteger), pero deja de contar los `NULL` de cualquier pago normal.
+- **Cambios:**
+  - `backend/app/modules/cobranza/cobranza_factura.py`: `PagoCliente.factura_egreso_id`
+    pierde `unique=True`; se agrega `Index("uq_pago_cliente_factura_egreso",
+    "factura_egreso_id", unique=True, mssql_where=..., sqlite_where=...)` en
+    `__table_args__`.
+  - Migración `b6f3d5964f94`: dropea el UNIQUE viejo (batch mode en SQLite) y crea el
+    índice filtrado con `op.create_index(..., mssql_where=..., sqlite_where=...)`.
+- **Verificado:** `alembic upgrade head` contra la BD de desarrollo (SQL Server real);
+  confirmado por consulta directa a `sys.indexes`/`sys.tables` que el índice quedó con
+  `filter_definition = '([factura_egreso_id] IS NOT NULL)'`; suite completa de pytest
+  en verde (incluye el viaje redondo `downgrade`/`upgrade` de la última migración sobre
+  SQLite, `test_migraciones_sqlite.py`).
