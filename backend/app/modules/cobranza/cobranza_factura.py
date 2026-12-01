@@ -73,7 +73,17 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CheckConstraint, ForeignKey, Numeric, Unicode, Uuid, func, select
+from sqlalchemy import (
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    Numeric,
+    Unicode,
+    Uuid,
+    func,
+    select,
+    text,
+)
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
@@ -191,6 +201,20 @@ class PagoCliente(Base):
         CheckConstraint(
             f"estatus_pago IN ({_ESTADOS_PAGO_SQL})", name="ck_pago_cliente_estatus_pago"
         ),
+        # Índice único FILTRADO, no un UNIQUE de columna: casi todo pago normal tiene
+        # `factura_egreso_id IS NULL`, y un UNIQUE constraint liso en SQL Server solo
+        # permite UN NULL en toda la columna (a diferencia de SQLite, que permite varios
+        # — por eso esto pasaba pytest y tronaba "Violation of UNIQUE KEY constraint" en
+        # el primer pago normal capturado después del segundo). El filtro
+        # `WHERE factura_egreso_id IS NOT NULL` deja pasar cualquier cantidad de NULLs y
+        # solo exige unicidad entre los pagos sintéticos de Notas de Crédito.
+        Index(
+            "uq_pago_cliente_factura_egreso",
+            "factura_egreso_id",
+            unique=True,
+            mssql_where=text("factura_egreso_id IS NOT NULL"),
+            sqlite_where=text("factura_egreso_id IS NOT NULL"),
+        ),
     )
 
     pago_cliente_id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid4)
@@ -260,7 +284,6 @@ class PagoCliente(Base):
             name="fk_pago_cliente_factura_egreso",
             ondelete="NO ACTION",
         ),
-        unique=True,
         default=None,
     )
 
