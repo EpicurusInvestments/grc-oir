@@ -1170,6 +1170,27 @@ técnico completo en `docs/arquitectura.md` (ADR-293, ADR-298); resumen operativ
   SÍ viajan al archivo plano (solo el `TipoRelacion` de "Documentos Relacionados"; el
   resto del layout sigue sin leer `tipo_comprobante`/`tipo_relacion_sat`).
 
+## Homologación Agencia/Vendedor/Afiliado: recepción de factura de proveedor (ADR-300)
+
+Detalle técnico completo en `docs/arquitectura.md` (ADR-300); resumen operativo — las 3
+pantallas (`FacturaAgenciaForm`/`FacturaVendedorForm`/`FacturaAfiliadoForm`) comparten
+ahora el mismo texto y el mismo tablero de totales:
+
+- Botón de lista: **"+ Recibir factura"** (antes "+ Nueva factura").
+- Campo de folio: **"Folio de la factura"** en los 3 (antes "Folio externo" en
+  Agencia/Vendedor, "Folio de la emisora" en Afiliado).
+- Autocarga del XML: Subtotal/IVA (ya existía) + **folio y fecha** (nuevo).
+- Sección "Asignación a órdenes...": el combo dice "Folio de la Orden de Transmisión
+  (OT)" en Afiliado o "Folio de la Orden de Servicio (OS)" en Agencia/Vendedor (se
+  quitó el tag visual "Derivado"), y un tablero nuevo de 4 tarjetas (Subtotal/IVA/Total
+  asignados + Diferencia contra el Total de la factura) reemplaza lo que antes solo
+  existía en Afiliado (2 tarjetas, solo de Subtotal). En Afiliado el IVA asignado se
+  **prorratea** (no hay IVA propio por OE): `iva_capturado × (subtotal_asignado /
+  subtotal_capturado)`.
+- Al guardar: si el Total capturado no cuadra con el Total asignado, un diálogo de
+  confirmación avisa la diferencia antes de guardar ("Guardar de todos modos" /
+  "Seguir editando") — validación de frontend, el backend nunca lo exigió.
+
 ## Campos del `Detalle` fijos "en duro" en el layout V40 — de dónde salen y por qué
 
 Al revisar el `Detalle` del archivo plano campo por campo (petición del usuario), quedaron

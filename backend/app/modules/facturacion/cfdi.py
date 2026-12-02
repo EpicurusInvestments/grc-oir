@@ -34,6 +34,7 @@ class LecturaCfdiRead(BaseModel):
     total: str | None = None
     rfc_emisor: str | None = None
     folio: str | None = None
+    fecha: str | None = None
 
 
 @router_cfdi.post("/leer", response_model=LecturaCfdiRead)
@@ -55,4 +56,5 @@ def leer_cfdi_factura_proveedor(
         total=str(resultado.total) if resultado.total is not None else None,
         rfc_emisor=resultado.rfc_emisor,
         folio=resultado.folio,
+        fecha=resultado.fecha.isoformat() if resultado.fecha is not None else None,
     )

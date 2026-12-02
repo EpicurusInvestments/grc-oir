@@ -196,6 +196,11 @@ describe("FacturasVendedorPage — Órdenes asignadas (N:M)", () => {
     await screen.findByText("Editar factura de vendedor");
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    // Subtotal/IVA ya guardados se capturaron con el criterio VIEJO (comisión =
+    // Subtotal, +16% encima) — con el criterio nuevo (la comisión YA incluye IVA,
+    // ADR-300 corrección 2026-12-01) ya no cuadran contra el Total asignado — aparece
+    // el diálogo de confirmación antes de guardar.
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
 
     await waitFor(() => expect(actualizarMock).toHaveBeenCalledTimes(1));
     const [id, payload] = actualizarMock.mock.calls[0];

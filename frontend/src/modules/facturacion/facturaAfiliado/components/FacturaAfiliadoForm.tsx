@@ -27,10 +27,11 @@ import { useEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { z } from "zod";
 
-import { DateInput, FieldTag, SavingOverlay, SearchableSelect } from "@/shared/ui";
+import { ConfirmDialog, DateInput, FieldTag, SavingOverlay, SearchableSelect } from "@/shared/ui";
 
 import { AdjuntoFacturaInput } from "../../facturaCliente/components/AdjuntoFacturaInput";
-import { fmtMoneda } from "../../format";
+import { TableroTotalesAsignacion } from "../../components/TableroTotalesAsignacion";
+import { fmtMoneda, round2 } from "../../format";
 import { useAfiliados, useOrdenesFacturablesAfiliado } from "../../hooks";
 import type {
   FacturaAfiliadoCreate,
@@ -168,35 +169,60 @@ export function FacturaAfiliadoForm({
     (oe) => !ordenesSeleccionadas.some((sel) => sel.orden_estacion_id === oe.orden_estacion_id),
   );
 
-  const asignado = ordenesSeleccionadas.reduce((s, oe) => s + Number(oe.importe_emisora), 0);
+  const asignado = round2(ordenesSeleccionadas.reduce((s, oe) => s + Number(oe.importe_emisora), 0));
   const subtotalCapturado = Number(watch("monto_factura_afiliado")) || 0;
-  const sinAsignar = subtotalCapturado - asignado;
+  const ivaCapturado = Number(watch("iva_factura_afiliado")) || 0;
+
+  // Fix (petición del usuario, homologación con Agencia/Vendedor): cada OI solo trae su
+  // Subtotal (`importe_emisora`), sin un IVA propio por orden — a diferencia de
+  // Agencia/Vendedor, que sí calculan comisión+IVA por orden. El IVA/Total asignados se
+  // PRORRATEAN proporcional al Subtotal asignado vs. el Subtotal capturado de la factura
+  // completa (decisión del usuario, confirmada antes de programar esto).
+  // Fix (bug real reportado con captura): `round2()` en cada paso — una división de
+  // flotantes como ésta casi siempre deja un residuo (`92.16` calculado como
+  // `92.160000000000004`), y sin redondear, la Diferencia de abajo terminaba un
+  // centavo mal ("$441.95" en vez de "$441.96") porque `fmtMoneda` trunca el string a
+  // propósito, no redondea (asume un Decimal ya limpio del backend, no un cálculo de
+  // punto flotante del propio frontend).
+  const ivaAsignado = subtotalCapturado !== 0 ? round2(ivaCapturado * (asignado / subtotalCapturado)) : 0;
+  const totalAsignado = round2(asignado + ivaAsignado);
 
   const m = Number(watch("monto_factura_afiliado") ?? 0);
   const i = Number(watch("iva_factura_afiliado") ?? 0);
-  const totalPreview = Number.isNaN(m) || Number.isNaN(i) ? null : String(m + i);
+  const totalPreview = Number.isNaN(m) || Number.isNaN(i) ? null : String(round2(m + i));
+  const diferenciaAsignacion = round2(subtotalCapturado + ivaCapturado - totalAsignado);
+
+  // Fix (petición del usuario): ver docstring de `FacturaAgenciaForm.tsx` — mismo
+  // criterio exacto: si el total capturado no cuadra con el total asignado, confirmar
+  // antes de guardar ("Seguir editando" solo cierra ESTE diálogo).
+  const [confirmando, setConfirmando] = useState<FacturaAfiliadoCreate | FacturaAfiliadoUpdate | null>(
+    null,
+  );
 
   const onValid = (v: Valores) => {
     const ordenesEstacionIds = ordenesSeleccionadas.map((oe) => oe.orden_estacion_id);
-    if (isEdit) {
-      onSubmit({
-        afiliado_id: v.afiliado_id,
-        factura_emisora: v.factura_emisora,
-        fecha_factura_afiliado: v.fecha_factura_afiliado,
-        monto_factura_afiliado: v.monto_factura_afiliado,
-        iva_factura_afiliado: v.iva_factura_afiliado,
-        archivo_pdf_path: archivoPdfPath,
-        archivo_xml_path: archivoXmlPath,
-        ordenes_estacion_ids: ordenesEstacionIds,
-      } satisfies FacturaAfiliadoUpdate);
-    } else {
-      onSubmit({
-        ...v,
-        archivo_pdf_path: archivoPdfPath,
-        archivo_xml_path: archivoXmlPath,
-        ordenes_estacion_ids: ordenesEstacionIds,
-      } satisfies FacturaAfiliadoCreate);
+    const final: FacturaAfiliadoCreate | FacturaAfiliadoUpdate = isEdit
+      ? ({
+          afiliado_id: v.afiliado_id,
+          factura_emisora: v.factura_emisora,
+          fecha_factura_afiliado: v.fecha_factura_afiliado,
+          monto_factura_afiliado: v.monto_factura_afiliado,
+          iva_factura_afiliado: v.iva_factura_afiliado,
+          archivo_pdf_path: archivoPdfPath,
+          archivo_xml_path: archivoXmlPath,
+          ordenes_estacion_ids: ordenesEstacionIds,
+        } satisfies FacturaAfiliadoUpdate)
+      : ({
+          ...v,
+          archivo_pdf_path: archivoPdfPath,
+          archivo_xml_path: archivoXmlPath,
+          ordenes_estacion_ids: ordenesEstacionIds,
+        } satisfies FacturaAfiliadoCreate);
+    if (Math.abs(diferenciaAsignacion) >= 0.01) {
+      setConfirmando(final);
+      return;
     }
+    onSubmit(final);
   };
 
   return (
@@ -232,7 +258,7 @@ export function FacturaAfiliadoForm({
 
           <div className="r2">
             <div>
-              <div className="fl fl-required">Folio de la emisora</div>
+              <div className="fl fl-required">Folio de la factura</div>
               <input className="fi" style={{ fontFamily: "var(--mono)" }} {...register("factura_emisora")} />
               {errors.factura_emisora && <div className="fe">{errors.factura_emisora.message}</div>}
             </div>
@@ -290,6 +316,8 @@ export function FacturaAfiliadoForm({
                   if (!r) return;
                   if (r.subtotal != null) setValue("monto_factura_afiliado", r.subtotal);
                   if (r.iva != null) setValue("iva_factura_afiliado", r.iva);
+                  if (r.folio != null) setValue("factura_emisora", r.folio);
+                  if (r.fecha != null) setValue("fecha_factura_afiliado", r.fecha);
                 }}
               />
             </div>
@@ -305,9 +333,7 @@ export function FacturaAfiliadoForm({
 
         <div className="form-card">
           <div className="form-card-title">Asignación a órdenes estación</div>
-          <div className="fl">
-            Folio de la Orden Interna <FieldTag origin="derivado" />
-          </div>
+          <div className="fl">Folio de la Orden de Transmisión (OT)</div>
           <SearchableSelect
             value=""
             onChange={agregarOrdenEstacion}
@@ -335,45 +361,12 @@ export function FacturaAfiliadoForm({
             guardar.
           </div>
 
-          <div style={{ display: "flex", gap: 8, marginBottom: 11 }}>
-            <div style={{ flex: 1, background: "var(--surface2)", borderRadius: "var(--r)", padding: "8px 11px" }}>
-              <div style={{ fontSize: 10, color: "var(--text3)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                Asignado
-              </div>
-              <div style={{ fontFamily: "var(--mono)", fontSize: 14, fontWeight: 600 }}>
-                {fmtMoneda(String(asignado))}
-              </div>
-            </div>
-            <div
-              style={{
-                flex: 1,
-                background: sinAsignar === 0 ? "var(--green-bg)" : "var(--red-bg)",
-                borderRadius: "var(--r)",
-                padding: "8px 11px",
-              }}
-            >
-              <div
-                style={{
-                  fontSize: 10,
-                  color: sinAsignar === 0 ? "var(--green-text)" : "var(--red-text)",
-                  textTransform: "uppercase",
-                  letterSpacing: "0.05em",
-                }}
-              >
-                Sin asignar
-              </div>
-              <div
-                style={{
-                  fontFamily: "var(--mono)",
-                  fontSize: 14,
-                  fontWeight: 600,
-                  color: sinAsignar === 0 ? "var(--green-text)" : "var(--red-text)",
-                }}
-              >
-                {fmtMoneda(String(sinAsignar))}
-              </div>
-            </div>
-          </div>
+          <TableroTotalesAsignacion
+            subtotal={asignado}
+            iva={ivaAsignado}
+            total={totalAsignado}
+            diferencia={diferenciaAsignacion}
+          />
 
           {ordenesSeleccionadas.length === 0 ? (
             <div className="fv muted" style={{ fontSize: 12 }}>
@@ -427,6 +420,23 @@ export function FacturaAfiliadoForm({
           {isEdit ? "Guardar cambios" : "Guardar"}
         </button>
       </div>
+
+      <ConfirmDialog
+        visible={!!confirmando}
+        title="Los totales no cuadran"
+        message={
+          `El total de la factura (${fmtMoneda(totalPreview)}) no coincide con el total ` +
+          `asignado a las órdenes elegidas (${fmtMoneda(String(totalAsignado))}), una diferencia de ` +
+          `${fmtMoneda(String(diferenciaAsignacion))}. ¿Deseas guardarla así de todos modos?`
+        }
+        confirmLabel="Guardar de todos modos"
+        cancelLabel="Seguir editando"
+        onConfirm={() => {
+          if (confirmando) onSubmit(confirmando);
+          setConfirmando(null);
+        }}
+        onCancel={() => setConfirmando(null)}
+      />
     </form>
   );
 }

@@ -175,6 +175,7 @@ export interface LecturaCfdi {
   total: string | null;
   rfc_emisor: string | null;
   folio: string | null;
+  fecha: string | null;
 }
 
 export const adjuntosFacturacionApi = {

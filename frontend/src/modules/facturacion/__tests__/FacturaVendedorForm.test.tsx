@@ -118,8 +118,13 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     agregarOrden("OC-2025-0041");
 
     expect(screen.getByText(/15.00 %/)).toBeInTheDocument();
-    expect(screen.getByText("$177,480.00")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("177480.00")).toBeInTheDocument();
+    // Fix (petición del usuario, confirmado con el negocio): la comisión YA incluye IVA
+    // (se calcula sobre el Total de la orden, no su Subtotal) — se desglosa al revés:
+    // Subtotal = 177480.00 ÷ 1.16 = 153000.00, IVA = 24480.00, Total = 177480.00 tal cual.
+    // "$177,480.00" aparece en el renglón, el "Total CALCULADO" de arriba (Subtotal+IVA
+    // reconstruye la comisión exacta) y la tarjeta "Total".
+    expect(screen.getAllByText("$177,480.00").length).toBe(3);
+    expect(screen.getByDisplayValue("153000.00")).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText("Buscar por folio y agregar…"), { target: { value: "0041" } });
     expect(screen.queryByText("OC-2025-0041 — Grupo Bimbo")).toBeNull();
   });
@@ -131,8 +136,10 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     agregarOrden("OC-2025-0055");
 
     expect(screen.getByText(/10.00 %/)).toBeInTheDocument();
-    expect(screen.getByText("$50,000.00")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("50000.00")).toBeInTheDocument();
+    // renglón + Total calculado de arriba + tarjeta Total
+    expect(screen.getAllByText("$50,000.00").length).toBe(3);
+    // Subtotal = 50000.00 ÷ 1.16 = 43103.45 (la comisión ya incluye IVA).
+    expect(screen.getByDisplayValue("43103.45")).toBeInTheDocument();
   });
 
   it("Subtotal/IVA/Total acumulan la comisión de cada orden elegida, con su propio %", () => {
@@ -142,12 +149,16 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     agregarOrden("OC-2025-0041");
     agregarOrden("OC-2025-0055");
 
-    // Subtotal = 177,480.00 + 50,000.00 = 227,480.00 — precargado en el input editable (fix).
-    expect(screen.getByDisplayValue("227480.00")).toBeInTheDocument();
-    // IVA = 227,480.00 * 16% = 36,396.80
-    expect(screen.getByDisplayValue("36396.80")).toBeInTheDocument();
-    // Total = 227,480.00 + 36,396.80 = 263,876.80 (sigue calculado, de solo lectura)
-    expect(screen.getByText("$263,876.80")).toBeInTheDocument();
+    // Comisión total = 177,480.00 + 50,000.00 = 227,480.00 — YA incluye IVA, así que se
+    // desglosa al revés: Subtotal = 227480.00 ÷ 1.16 = 196103.45 — precargado en el
+    // input editable (fix).
+    expect(screen.getByDisplayValue("196103.45")).toBeInTheDocument();
+    // IVA = 227480.00 - 196103.45 = 31376.55
+    expect(screen.getByDisplayValue("31376.55")).toBeInTheDocument();
+    // Total = la comisión tal cual (227,480.00, ya con IVA) — aparece en el bloque
+    // "Total" de arriba Y en la tarjeta "Total" del tablero (sin diferencia, porque
+    // nada se tocó a mano todavía).
+    expect(screen.getAllByText("$227,480.00").length).toBe(2);
   });
 
   it("quitar una orden de la lista la regresa al buscador y baja el Subtotal", () => {
@@ -156,13 +167,14 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     elegirVendedor(container);
     agregarOrden("OC-2025-0041");
     agregarOrden("OC-2025-0055");
-    expect(screen.getByDisplayValue("227480.00")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("196103.45")).toBeInTheDocument();
 
     fireEvent.click(screen.getAllByTitle("Quitar de esta factura")[0]);
 
-    expect(screen.queryByDisplayValue("227480.00")).toBeNull();
-    expect(screen.getByText("$50,000.00")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("50000.00")).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("196103.45")).toBeNull();
+    // renglón + Total calculado de arriba + tarjeta Total
+    expect(screen.getAllByText("$50,000.00").length).toBe(3);
+    expect(screen.getByDisplayValue("43103.45")).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText("Buscar por folio y agregar…"), { target: { value: "0041" } });
     expect(screen.getByText("OC-2025-0041 — Grupo Bimbo")).toBeInTheDocument();
   });
@@ -172,12 +184,13 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     const { container } = render(<FacturaVendedorForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     elegirVendedor(container, "vd-1");
     agregarOrden("OC-2025-0041");
-    expect(screen.getByText("$177,480.00")).toBeInTheDocument();
-    expect(screen.getByDisplayValue("177480.00")).toBeInTheDocument();
+    // renglón + Total calculado de arriba + tarjeta Total
+    expect(screen.getAllByText("$177,480.00").length).toBe(3);
+    expect(screen.getByDisplayValue("153000.00")).toBeInTheDocument();
 
     elegirVendedor(container, "vd-2");
     expect(screen.queryByText("$177,480.00")).toBeNull();
-    expect(screen.queryByDisplayValue("177480.00")).toBeNull();
+    expect(screen.queryByDisplayValue("153000.00")).toBeNull();
     expect(screen.getByText("Sin órdenes agregadas todavía.")).toBeInTheDocument();
   });
 
@@ -232,7 +245,7 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
     );
     expect(await screen.findByDisplayValue("Carmen Aristegui")).toBeEnabled();
     expect(screen.getByText("OC-2025-0041")).toBeInTheDocument();
-    expect(screen.getByText("$177,480.00")).toBeInTheDocument();
+    expect(screen.getAllByText("$177,480.00").length).toBe(2); // renglón + tarjeta Subtotal
     expect(screen.getByDisplayValue("177480.00")).toBeInTheDocument();
   });
 
@@ -325,10 +338,15 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
       </StrictMode>,
     );
     await screen.findByDisplayValue("Carmen Aristegui");
-    expect(screen.getByText("$177,480.00")).toBeInTheDocument();
+    expect(screen.getAllByText("$177,480.00").length).toBe(2); // renglón + tarjeta Total
     expect(screen.getByDisplayValue("177480.00")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    // Subtotal/IVA ya guardados (177480.00/28396.80) se capturaron con el criterio
+    // VIEJO (comisión = Subtotal, +16% encima) — con el criterio nuevo (la comisión YA
+    // incluye IVA) ya no cuadran contra el Total asignado (177480.00 tal cual) — aparece
+    // el diálogo de confirmación antes de guardar.
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].vendedor_id).toBe("vd-1");
     expect(onSubmit.mock.calls[0][0].ordenes_ids).toEqual(["oc-a"]);
@@ -361,6 +379,9 @@ describe("FacturaVendedorForm — Asignación a órdenes", () => {
 
     fireEvent.change(campoTrasEtiqueta(container, "Fecha de la factura"), { target: { value: "2026-04-10" } });
     fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
+    // Sin ninguna orden asignada, el Subtotal/IVA capturados del XML no cuadran contra
+    // el Asignado (0) — aparece el diálogo de confirmación antes de guardar.
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].monto_factura_vendedor).toBe("957.00");
     expect(onSubmit.mock.calls[0][0].iva_factura_vendedor).toBe("153.12");

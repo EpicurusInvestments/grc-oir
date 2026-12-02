@@ -35,10 +35,11 @@ import { useEffect, useRef, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { z } from "zod";
 
-import { DateInput, FieldTag, SavingOverlay, SearchableSelect } from "@/shared/ui";
+import { ConfirmDialog, DateInput, FieldTag, SavingOverlay, SearchableSelect } from "@/shared/ui";
 
 import { AdjuntoFacturaInput } from "../../facturaCliente/components/AdjuntoFacturaInput";
-import { fmtMoneda, fmtPorcentaje } from "../../format";
+import { TableroTotalesAsignacion } from "../../components/TableroTotalesAsignacion";
+import { fmtMoneda, fmtPorcentaje, round2 } from "../../format";
 import { useAgencias, useOrdenesFacturablesAgencia } from "../../hooks";
 import type { FacturaAgenciaCreate, FacturaAgenciaOrden, FacturaAgenciaUpdate } from "../../types";
 
@@ -192,21 +193,44 @@ export function FacturaAgenciaForm({
     (oc) => !ordenesSeleccionadas.some((sel) => sel.orden_id === oc.orden_id),
   );
 
-  const comisionTotal = ordenesSeleccionadas.reduce((s, o) => s + Number(o.comision), 0);
-  const ivaPreview = comisionTotal * 0.16;
+  // Fix (petición del usuario, confirmado con el negocio 2026-12-01, bug real reportado
+  // con captura): `comision_calculada` la arma el backend como `OrdenCliente.total *
+  // porcentaje_comision / 100` (`factura_agencia.py:161`) — "Total de la orden" YA
+  // incluye el IVA del cliente, así que la comisión resultante TAMBIÉN ya trae IVA
+  // incluido. Antes este form le sumaba 16% ENCIMA (como si la comisión fuera un
+  // Subtotal limpio), inflando el Total asignado por encima de lo que de verdad suman
+  // las órdenes elegidas. Ahora se DESGLOSA al revés: Subtotal = comisión ÷ 1.16, IVA =
+  // la diferencia, Total = la comisión tal cual (sin sumarle nada).
+  // `round2()` en cada paso — sin esto, la Diferencia del tablero podía quedar un
+  // centavo mal porque `fmtMoneda` trunca el string a propósito (asume un Decimal ya
+  // limpio del backend, no un cálculo de punto flotante del propio frontend).
+  const comisionTotal = round2(ordenesSeleccionadas.reduce((s, o) => s + Number(o.comision), 0));
+  const subtotalAsignado = round2(comisionTotal / 1.16);
+  const ivaPreview = round2(comisionTotal - subtotalAsignado);
 
   // Mientras no esté `tocado`, Subtotal/IVA siguen el cálculo en vivo — mismo valor que
   // antes se mostraba de solo lectura, ahora precargado en un campo editable.
   useEffect(() => {
     if (tocado.current) return;
-    setValue("monto_factura_agencia", comisionTotal.toFixed(2));
+    setValue("monto_factura_agencia", subtotalAsignado.toFixed(2));
     setValue("iva_factura_agencia", ivaPreview.toFixed(2));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comisionTotal, ivaPreview]);
+  }, [subtotalAsignado, ivaPreview]);
 
   const montoCapturado = watch("monto_factura_agencia");
   const ivaCapturado = watch("iva_factura_agencia");
-  const totalPreview = (Number(montoCapturado) || 0) + (Number(ivaCapturado) || 0);
+  const totalPreview = round2((Number(montoCapturado) || 0) + (Number(ivaCapturado) || 0));
+  // El Total asignado es la comisión tal cual (ya trae IVA incluido) — no se le suma
+  // `ivaPreview` otra vez, eso sería contarlo doble.
+  const totalAsignado = comisionTotal;
+  const diferenciaAsignacion = round2(totalPreview - totalAsignado);
+
+  // Fix (petición del usuario): si el total capturado no cuadra con el total de las
+  // órdenes asignadas, confirmar antes de guardar en vez de guardar directo — "Seguir
+  // editando" solo cierra ESTE diálogo (el formulario sigue abierto con lo capturado).
+  const [confirmando, setConfirmando] = useState<FacturaAgenciaCreate | FacturaAgenciaUpdate | null>(
+    null,
+  );
 
   const onValid = (v: Valores) => {
     const ordenesIds = ordenesSeleccionadas.map((o) => o.orden_id);
@@ -218,7 +242,12 @@ export function FacturaAgenciaForm({
       archivo_xml_path: archivoXmlPath,
       ordenes_ids: ordenesIds,
     };
-    onSubmit(isEdit ? (payload as FacturaAgenciaUpdate) : (payload as FacturaAgenciaCreate));
+    const final = isEdit ? (payload as FacturaAgenciaUpdate) : (payload as FacturaAgenciaCreate);
+    if (Math.abs(diferenciaAsignacion) >= 0.01) {
+      setConfirmando(final);
+      return;
+    }
+    onSubmit(final);
   };
 
   return (
@@ -251,7 +280,7 @@ export function FacturaAgenciaForm({
 
           <div className="r2">
             <div>
-              <div className="fl">Folio externo</div>
+              <div className="fl">Folio de la factura</div>
               <input className="fi" style={{ fontFamily: "var(--mono)" }} {...register("folio_factura_agencia")} />
             </div>
             <div>
@@ -290,9 +319,10 @@ export function FacturaAgenciaForm({
             </div>
           </div>
           <div className="derivado-hint" style={{ marginTop: -6, marginBottom: 10, display: "block" }}>
-            Comisión calculada: {fmtMoneda(String(comisionTotal))} (IVA {fmtMoneda(String(ivaPreview))}) — suma
-            de la comisión de cada orden elegida abajo (cada una con su propio %), más IVA. Se precarga aquí,
-            editable; también se puede precargar desde el XML de la factura.
+            Comisión calculada: {fmtMoneda(String(comisionTotal))} (ya incluye IVA) — Subtotal{" "}
+            {fmtMoneda(String(subtotalAsignado))} + IVA {fmtMoneda(String(ivaPreview))}, suma de la comisión
+            de cada orden elegida abajo (cada una con su propio %). Se precarga aquí, editable; también se
+            puede precargar desde el XML de la factura.
           </div>
 
           <div className="fl">
@@ -324,6 +354,8 @@ export function FacturaAgenciaForm({
                   marcarTocado();
                   if (r.subtotal != null) setValue("monto_factura_agencia", r.subtotal);
                   if (r.iva != null) setValue("iva_factura_agencia", r.iva);
+                  if (r.folio != null) setValue("folio_factura_agencia", r.folio);
+                  if (r.fecha != null) setValue("fecha_factura_agencia", r.fecha);
                 }}
               />
             </div>
@@ -332,9 +364,7 @@ export function FacturaAgenciaForm({
 
         <div className="form-card">
           <div className="form-card-title">Asignación a órdenes estación</div>
-          <div className="fl">
-            Folio de la Orden Interna <FieldTag origin="derivado" />
-          </div>
+          <div className="fl">Folio de la Orden de Servicio (OS)</div>
           <SearchableSelect
             value=""
             onChange={agregarOrden}
@@ -358,6 +388,13 @@ export function FacturaAgenciaForm({
             y que no estén asignadas a otra factura de agencia. Puedes elegir varias —
             cada una aporta su propia comisión, con el % ya pactado en ella.
           </div>
+
+          <TableroTotalesAsignacion
+            subtotal={subtotalAsignado}
+            iva={ivaPreview}
+            total={totalAsignado}
+            diferencia={diferenciaAsignacion}
+          />
 
           {ordenesSeleccionadas.length === 0 ? (
             <div className="fv muted" style={{ fontSize: 12 }}>
@@ -412,6 +449,23 @@ export function FacturaAgenciaForm({
           {isEdit ? "Guardar cambios" : "Guardar"}
         </button>
       </div>
+
+      <ConfirmDialog
+        visible={!!confirmando}
+        title="Los totales no cuadran"
+        message={
+          `El total de la factura (${fmtMoneda(String(totalPreview))}) no coincide con el total ` +
+          `asignado a las órdenes elegidas (${fmtMoneda(String(totalAsignado))}), una diferencia de ` +
+          `${fmtMoneda(String(diferenciaAsignacion))}. ¿Deseas guardarla así de todos modos?`
+        }
+        confirmLabel="Guardar de todos modos"
+        cancelLabel="Seguir editando"
+        onConfirm={() => {
+          if (confirmando) onSubmit(confirmando);
+          setConfirmando(null);
+        }}
+        onCancel={() => setConfirmando(null)}
+      />
     </form>
   );
 }

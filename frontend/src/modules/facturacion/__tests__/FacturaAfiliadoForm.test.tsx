@@ -1,10 +1,10 @@
 /** "Asignación a órdenes estación" de FacturaAfiliado (alta Y edición): el combo "Folio
- * de la Orden Interna" solo lista las OI `cerrada` del afiliado elegido, permite agregar
- * VARIAS (una por una, ya no se auto-llenan Subtotal/IVA al elegir), muestra en vivo
- * Asignado (suma de `importe_emisora` de las elegidas) y Sin Asignar (Subtotal capturado
- * − Asignado), y se limpia si se cambia de afiliado. Al editar, además, se puede
- * reasignar el afiliado y la lista llega precargada con lo ya asignado. También cubre la
- * subida de PDF/XML de la factura.
+ * de la Orden de Transmisión (OT)" solo lista las OI `cerrada` del afiliado elegido,
+ * permite agregar VARIAS (una por una, ya no se auto-llenan Subtotal/IVA al elegir),
+ * muestra en vivo el tablero de totales (Subtotal/IVA/Total asignados — el IVA se
+ * prorratea contra el capturado — y Diferencia vs. el total de la factura), y se limpia
+ * si se cambia de afiliado. Al editar, además, se puede reasignar el afiliado y la lista
+ * llega precargada con lo ya asignado. También cubre la subida de PDF/XML de la factura.
  */
 
 import { StrictMode } from "react";
@@ -73,6 +73,22 @@ function campoTrasEtiqueta<T extends Element = HTMLInputElement>(container: HTML
   return interno as T;
 }
 
+/** Valor mostrado en una tarjeta de `TableroTotalesAsignacion` (Subtotal/IVA/Total/
+ *  Diferencia) — distinto de `campoTrasEtiqueta` (esas tarjetas son `<div>`, no
+ *  inputs). Toma la ÚLTIMA coincidencia exacta del label: el form también tiene
+ *  campos de captura llamados literalmente "Subtotal"/"IVA" (`<div className="fl">`),
+ *  que aparecen ANTES en el DOM que el tablero de la sección "Asignación...". */
+function valorDeTarjeta(container: HTMLElement, label: string): string {
+  const etiquetas = Array.from(container.querySelectorAll("div")).filter(
+    (el) => el.children.length === 0 && el.textContent?.trim() === label,
+  );
+  const etiqueta = etiquetas[etiquetas.length - 1];
+  if (!etiqueta) throw new Error(`No se encontró la tarjeta "${label}"`);
+  const valor = etiqueta.nextElementSibling;
+  if (!valor) throw new Error(`"${label}" no tiene un valor después`);
+  return valor.textContent ?? "";
+}
+
 // ADR-221b (combos largos → SearchableSelect): se elige por LABEL, no por id.
 const ETIQUETA_AFILIADO: Record<string, string> = {
   "af-1": "Radiorama Jalisco SA de CV",
@@ -114,10 +130,10 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     elegirAfiliado(container);
     agregarOrdenEstacion("OE-2026-0041A");
 
-    // La OE elegida aparece en la lista de asignadas (y también en la tarjeta
-    // "Asignado", que por ahora coincide con esta única OE — de ahí las dos veces).
+    // La OE elegida aparece en la lista de asignadas y en las tarjetas Subtotal/Total
+    // del tablero (IVA capturado en 0 por default, así que Total = Subtotal asignado).
     // `fmtMoneda` da formato de moneda MXN ("$285,600.00"), no el string crudo.
-    expect(screen.getAllByText("$285,600.00").length).toBe(2);
+    expect(screen.getAllByText("$285,600.00").length).toBe(3);
     // ...y ya no se ofrece de nuevo en el buscador.
     fireEvent.change(screen.getByPlaceholderText("Buscar por folio y agregar…"), { target: { value: "0041" } });
     expect(screen.queryByText("OE-2026-0041A — XHMT-FM")).toBeNull();
@@ -130,35 +146,65 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     expect(iva.value).toBe("0");
   });
 
-  it("Asignado suma el importe_emisora de las OE elegidas; Sin Asignar resta contra el Subtotal capturado", () => {
+  it("el tablero de totales asigna Subtotal/IVA/Total de las OE elegidas y la Diferencia contra lo capturado", () => {
     ordenesFacturablesMock.mockReturnValue([OE_A, OE_B]);
     const { container } = render(<FacturaAfiliadoForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     elegirAfiliado(container);
     agregarOrdenEstacion("OE-2026-0041A");
     agregarOrdenEstacion("OE-2026-0041B");
 
-    // Asignado = 285600.00 + 168000.00
-    expect(screen.getByText("$453,600.00")).toBeInTheDocument();
+    // Subtotal asignado = 285600.00 + 168000.00; con IVA capturado en 0 (default), el
+    // Total asignado coincide con el Subtotal (tarjetas Subtotal y Total).
+    expect(screen.getAllByText("$453,600.00").length).toBe(2);
 
     fireEvent.change(campoTrasEtiqueta(container, "Subtotal"), { target: { value: "453600.00" } });
-    // Sin Asignar = 453600.00 - 453600.00 = 0.00
-    expect(screen.getByText("$0.00")).toBeInTheDocument();
+    // Diferencia = (453600.00 capturado + 0 IVA) - 453600.00 asignado = 0.00 (coincide
+    // con la tarjeta IVA, también en 0).
+    expect(screen.getAllByText("$0.00").length).toBe(2);
   });
 
-  it("quitar una OE de la lista la regresa al buscador y baja el Asignado", () => {
+  it("fix (bug real reportado con captura): la Diferencia no pierde un centavo por residuo de punto flotante", () => {
+    // Caso real reportado: Subtotal/IVA capturados 957.00/153.12 (total 1110.12), una
+    // sola OE asignada de 576.00. El IVA prorrateado (153.12 * 576/957) y la Diferencia
+    // resultante dejan un residuo de punto flotante en JS (92.160000000000004,
+    // 441.9599999999999) que antes se mostraba truncado como "$441.95" en vez de
+    // "$441.96" — `fmtMoneda` trunca a propósito (asume un Decimal ya limpio del
+    // backend), así que el redondeo tiene que pasar ANTES, en el cálculo del propio form.
+    const OE_C: OrdenEstacionFacturableAfiliado = {
+      orden_estacion_id: "oe-c",
+      folio_orden_estacion: "OT-2026-11-000070A",
+      nombre_estacion: "La que Buena MTY",
+      importe_emisora: "576.00",
+      iva_emisora: "92.16",
+      total_emisora: "668.16",
+    };
+    ordenesFacturablesMock.mockReturnValue([OE_C]);
+    const { container } = render(<FacturaAfiliadoForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
+    elegirAfiliado(container);
+    fireEvent.change(campoTrasEtiqueta(container, "Subtotal"), { target: { value: "957.00" } });
+    fireEvent.change(campoTrasEtiqueta(container, "IVA"), { target: { value: "153.12" } });
+    agregarOrdenEstacion("OT-2026-11-000070A");
+
+    expect(valorDeTarjeta(container, "Subtotal")).toBe("$576.00");
+    expect(valorDeTarjeta(container, "IVA")).toBe("$92.16");
+    expect(valorDeTarjeta(container, "Total")).toBe("$668.16");
+    expect(valorDeTarjeta(container, "Diferencia")).toBe("$441.96");
+  });
+
+  it("quitar una OE de la lista la regresa al buscador y baja el Subtotal asignado", () => {
     ordenesFacturablesMock.mockReturnValue([OE_A, OE_B]);
     const { container } = render(<FacturaAfiliadoForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     elegirAfiliado(container);
     agregarOrdenEstacion("OE-2026-0041A");
     agregarOrdenEstacion("OE-2026-0041B");
-    expect(screen.getByText("$453,600.00")).toBeInTheDocument();
+    expect(screen.getAllByText("$453,600.00").length).toBe(2); // tarjetas Subtotal y Total
 
     fireEvent.click(screen.getAllByTitle("Quitar de esta factura")[0]);
 
-    // Solo queda OE-B asignada: Asignado baja a su propio importe_emisora (aparece dos
-    // veces: en la tarjeta "Asignado" y en el renglón de la OE).
+    // Solo queda OE-B asignada: el Subtotal baja a su propio importe_emisora (aparece
+    // en el renglón de la OE y en las tarjetas Subtotal/Total del tablero).
     expect(screen.queryByText("$453,600.00")).toBeNull();
-    expect(screen.getAllByText("$168,000.00").length).toBe(2);
+    expect(screen.getAllByText("$168,000.00").length).toBe(3);
     // OE-A vuelve a estar disponible en el buscador.
     fireEvent.change(screen.getByPlaceholderText("Buscar por folio y agregar…"), { target: { value: "0041" } });
     expect(screen.getByText("OE-2026-0041A — XHMT-FM")).toBeInTheDocument();
@@ -169,7 +215,7 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     const { container } = render(<FacturaAfiliadoForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     elegirAfiliado(container, "af-1");
     agregarOrdenEstacion("OE-2026-0041A");
-    expect(screen.getAllByText("$285,600.00").length).toBe(2);
+    expect(screen.getAllByText("$285,600.00").length).toBe(3);
 
     elegirAfiliado(container, "af-2");
     expect(screen.queryByText("$285,600.00")).toBeNull();
@@ -184,7 +230,7 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     agregarOrdenEstacion("OE-2026-0041A");
     agregarOrdenEstacion("OE-2026-0041B");
 
-    fireEvent.change(campoTrasEtiqueta(container, "Folio de la emisora"), { target: { value: "EMI-9000" } });
+    fireEvent.change(campoTrasEtiqueta(container, "Folio de la factura"), { target: { value: "EMI-9000" } });
     fireEvent.change(campoTrasEtiqueta(container, "Fecha de la factura"), { target: { value: "2026-04-10" } });
     fireEvent.change(campoTrasEtiqueta(container, "Subtotal"), { target: { value: "453600.00" } });
     fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
@@ -199,10 +245,15 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     const onSubmit = vi.fn();
     const { container } = render(<FacturaAfiliadoForm onSubmit={onSubmit} onCancel={vi.fn()} />);
     elegirAfiliado(container);
-    fireEvent.change(campoTrasEtiqueta(container, "Folio de la emisora"), { target: { value: "EMI-9001" } });
+    fireEvent.change(campoTrasEtiqueta(container, "Folio de la factura"), { target: { value: "EMI-9001" } });
     fireEvent.change(campoTrasEtiqueta(container, "Fecha de la factura"), { target: { value: "2026-04-10" } });
     fireEvent.change(campoTrasEtiqueta(container, "Subtotal"), { target: { value: "1000" } });
     fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
+
+    // Sin órdenes asignadas, el Subtotal capturado (1000) no cuadra con el Subtotal
+    // asignado (0) — aparece el diálogo de confirmación (fix: avisar si los totales no
+    // cuadran antes de guardar).
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].ordenes_estacion_ids).toEqual([]);
@@ -226,7 +277,7 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     );
     expect(await screen.findByDisplayValue("Radiorama Jalisco SA de CV")).toBeEnabled();
     expect(screen.getByText("Asignación a órdenes estación")).toBeInTheDocument();
-    expect(screen.getByText("Folio de la Orden Interna")).toBeInTheDocument();
+    expect(screen.getByText("Folio de la Orden de Transmisión (OT)")).toBeInTheDocument();
   });
 
   it("fix (petición del usuario): en edición, manda el id de la propia factura para que el combo no excluya sus propias OE", async () => {
@@ -293,6 +344,10 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     expect(screen.getAllByText("$285,600.00").length).toBe(2);
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    // El Subtotal/IVA capturados (453600.00/72576.00) cubren TAMBIÉN a OE-B, que no
+    // está asignada — hay diferencia, así que aparece el diálogo de confirmación antes
+    // de guardar (fix: avisar si los totales no cuadran).
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].afiliado_id).toBe("af-1");
     expect(onSubmit.mock.calls[0][0].ordenes_estacion_ids).toEqual(["oe-a"]);
