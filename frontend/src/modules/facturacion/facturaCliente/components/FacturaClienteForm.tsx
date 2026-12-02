@@ -72,7 +72,6 @@ const schema = z.object({
   clave_prod_serv: z.string().min(1, "Selecciona la clave de producto o servicio."),
   clave_unidad: z.string().min(1, "Selecciona la clave de unidad."),
   moneda_sat: z.string().min(1, "Selecciona la moneda."),
-  tipo_comprobante: z.string().min(1, "Selecciona el tipo de comprobante."),
   info_cuenta_pago: z.string().trim().optional(),
 });
 
@@ -146,7 +145,6 @@ export function FacturaClienteForm({
   const clavesProdServ = useList({ grupo: "ClaveProdServ", activo: true, size: 100 });
   const clavesUnidad = useList({ grupo: "ClaveUnidad", activo: true, size: 100 });
   const monedas = useList({ grupo: "MonedaSAT", activo: true, size: 100 });
-  const tiposComprobante = useList({ grupo: "TipoComprobante", activo: true, size: 100 });
 
   const {
     register,
@@ -229,6 +227,14 @@ export function FacturaClienteForm({
           ordenes_ids: ordenesMultiples
             ? ordenesMultiples.map((o) => o.orden_id)
             : [orden_id],
+          // Fijo (petición del usuario, bug real: el catálogo TipoComprobante trae más
+          // claves activas que "I" — p.ej. "E" de Nota de Crédito — y este formulario
+          // SIEMPRE manda ordenes_ids no vacío, así que cualquier otro valor viola la
+          // regla del backend "una Nota de Crédito no factura órdenes". Una factura
+          // creada desde una o varias órdenes siempre es de Ingreso; la Nota de
+          // Crédito se da de alta aparte, sin orden, desde `NotaCreditoForm.tsx`
+          // (mismo criterio: ahí "E" también va fijo, nunca se ofrece a elegir).
+          tipo_comprobante: "I",
         } as FacturaClienteCreate),
       )}
       style={{ maxWidth: 900 }}
@@ -546,19 +552,6 @@ export function FacturaClienteForm({
           ))}
         </select>
         {errors.moneda_sat && <div className="fe">{errors.moneda_sat.message}</div>}
-
-        <div className="fl fl-required">
-          Tipo de comprobante <FieldTag origin="catalogo" />
-        </div>
-        <select className="fsel" {...register("tipo_comprobante")}>
-          <option value="">— Selecciona —</option>
-          {(tiposComprobante.data?.items ?? []).map((c) => (
-            <option key={c.clave} value={c.clave}>
-              {c.clave} · {c.descripcion}
-            </option>
-          ))}
-        </select>
-        {errors.tipo_comprobante && <div className="fe">{errors.tipo_comprobante.message}</div>}
 
         <div className="fl">Información cuenta de pago (aparece en factura)</div>
         <textarea

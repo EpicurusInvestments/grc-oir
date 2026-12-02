@@ -12042,6 +12042,27 @@ texto (`RegistrarPagoForm.test.tsx`); suite `cobranza` 15/15 sin regresiones.**
 - **Fuera de alcance (confirmado explícitamente con el usuario):** el motivo "error en
   el monto facturado" NO se agregó a `MotivoNotaCredito` — el usuario solo pidió proceder
   con los 4 puntos de forma de pago/monto/IVA/archivo plano.
+- **Corrección posterior (2026-12-02, reportado por el usuario: "traté de hacer una
+  factura normal y ahora me tronó" — error 422 "Una Nota de Crédito no factura
+  órdenes").** `FacturaClienteForm.tsx` (alta normal de `FacturaCliente` desde una o
+  varias `OrdenCliente`, SIEMPRE manda `ordenes_ids` no vacío) exponía un selector
+  libre de "Tipo de comprobante" alimentado del catálogo `ConstantesSistema` grupo
+  `TipoComprobante` — que además de `I` (Ingreso) trae activo `E` (Egreso/Notas de
+  Crédito, necesario para que `NotaCreditoForm.tsx` funcione). Elegir "E" ahí (algo
+  posible por diseño, no solo por error de captura) viola SIEMPRE la regla del backend
+  "una Nota de Crédito no factura órdenes", porque este formulario nunca puede mandar
+  `ordenes_ids` vacío. **Fix:** se quita el selector de este formulario — una factura
+  creada desde orden(es) siempre es `tipo_comprobante: "I"`, fijo en el envío (mismo
+  criterio que `NotaCreditoForm.tsx` ya usa para fijar `"E"` sin ofrecerlo a elegir: la
+  Nota de Crédito se da de alta aparte, sin orden, desde el detalle de la factura que
+  se va a acreditar). Nota aparte para el usuario: en su base de datos local había
+  además una clave `P` ("Pago · complementos de pago") activa en ese mismo catálogo —
+  no viene de ningún seed ni migración del repo, probablemente capturada a mano
+  mientras se probaba el Complemento de Pago (ADR-301); no es necesaria para nada del
+  código actual y puede desactivarse si ya no se usa, pero no se tocó aquí al ser dato
+  de su ambiente, no del código. **Verificado:** `tsc --noEmit`/`eslint` limpios,
+  152/152 en `src/modules/facturacion` (ninguna prueba cubría antes este selector, así
+  que no se rompió ninguna).
 
 ### ADR-295 — Facturación/Notas de Crédito: "Número de factura" propone el siguiente consecutivo, sigue editable
 
