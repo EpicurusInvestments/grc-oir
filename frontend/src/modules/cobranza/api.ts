@@ -215,6 +215,19 @@ export const complementoPagoApi = {
     const faltantes = String(respuesta.headers["x-campos-faltantes"] ?? "").trim();
     return faltantes ? faltantes.split(";").map((f) => f.trim()) : [];
   },
+  /** Compara el XML cargado en "Registrar respuesta del timbrado" contra lo que el
+   *  sistema ya tiene capturado del pago/factura (petición del usuario, 2026-12-02) —
+   *  receptor, forma/fecha/moneda/monto, documentos relacionados. SOLO informa: una
+   *  lista vacía significa que no hay ninguna discrepancia, nunca lanza error. */
+  async validarXml(pagoId: string, archivo: File): Promise<string[]> {
+    const fd = new FormData();
+    fd.append("archivo", archivo);
+    const { data } = await apiClient.post<{ discrepancias: string[] }>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/validar-xml`,
+      fd,
+    );
+    return data.discrepancias;
+  },
 };
 
 /** Extrae `filename="..."` de la cabecera, si el navegador la expone. */

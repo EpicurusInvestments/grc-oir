@@ -691,6 +691,13 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
 - Adjuntos: `complemento_pago_xml`/`complemento_pago_pdf` (router de F3,
   `cobranza/adjuntos.py`) — el router completo ganó soporte de XML (antes solo F2 lo
   aceptaba para su propio CFDI).
+- **Validación del XML contra lo capturado** (corrección 2026-12-02, petición del
+  usuario): al cargar el XML en "Registrar respuesta del timbrado", se compara contra
+  el sistema (receptor RFC/nombre/CP/régimen/Uso CFDI, forma/fecha/moneda/monto del
+  pago, folio relacionado/parcialidad/saldos/objeto de impuesto por cada factura
+  cubierta) — ver `app/integrations/timbrado/lector_cfdi_pago.py` y
+  `ComplementoPagoService.validar_xml()`. Solo informa (banner verde/ámbar en el
+  formulario): nunca bloquea registrar el timbrado, el PAC ya timbró.
 
 ## Pendientes (no bloquean el arranque de F3)
 

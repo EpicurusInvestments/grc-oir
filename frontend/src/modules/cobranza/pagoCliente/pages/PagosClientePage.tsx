@@ -822,6 +822,7 @@ export function PagosClientePage() {
   if (registrandoTimbradoComplemento && pagoIdSeleccionado) {
     return (
       <RegistrarTimbradoComplementoPagoForm
+        pagoId={pagoIdSeleccionado}
         submitting={timbrarComplemento.isPending}
         submitError={timbrarComplemento.error ? mensajeDeError(timbrarComplemento.error) : null}
         onCancel={() => setRegistrandoTimbradoComplemento(false)}

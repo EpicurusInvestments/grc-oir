@@ -71,7 +71,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import (
     CheckConstraint,
@@ -90,6 +90,7 @@ from app.core.config import settings
 from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import ConflictError, DomainError, NotFoundError
 from app.core.security import CurrentUser, requiere_permiso
+from app.integrations.almacenamiento.documentos import leer_adjunto
 from app.shared.base_repository import BaseRepository
 from app.shared.base_service import BaseService
 from app.shared.schemas import ListParams, Page
@@ -98,6 +99,17 @@ if TYPE_CHECKING:
     from app.modules.facturacion.factura_cliente import FacturaCliente
 
 CENTAVOS = Decimal("0.01")
+
+
+def _normalizar(valor: str | None) -> str:
+    """Mayúsculas + trim + espacios colapsados — para comparar texto fiscal (RFC,
+    nombre, claves) sin que un espacio de más o la capitalización cuenten como
+    discrepancia real. Usado por `ComplementoPagoService.validar_xml`."""
+    if valor is None:
+        return ""
+    return " ".join(valor.split()).upper()
+
+
 #: ADR-270: tope del "Ajuste" por renglón del pago múltiple (+/- $10). ADR-273 quitó el
 #: umbral que antes separaba una diferencia chica (exige ajuste) de un "pago de menos"
 #: grande tolerado como huérfano (ADR-230) — ahora CUALQUIER diferencia se rechaza; esta
@@ -683,6 +695,15 @@ class TimbrarComplementoPagoIn(BaseModel):
         from app.modules.facturacion.factura_cliente import _valida_folio_fiscal
 
         return _valida_folio_fiscal(v)
+
+
+class ValidacionXmlComplementoPagoRead(BaseModel):
+    """Resultado de comparar el XML del Complemento de Pago contra lo que el sistema
+    ya tiene capturado (petición del usuario, 2026-12-02) — ver
+    `ComplementoPagoService.validar_xml`. SOLO informa, nunca bloquea: el PAC ya
+    timbró, así que una discrepancia aquí no impide registrar la respuesta."""
+
+    discrepancias: list[str]
 
 
 # ── Repositorios ──────────────────────────────────────────────────────────────
@@ -1893,6 +1914,161 @@ class ComplementoPagoService:
             exportador.campos_faltantes(datos),
         )
 
+    def validar_xml(self, pago_id: uuid.UUID, contenido: bytes) -> list[str]:
+        """Compara el XML del Complemento de Pago contra lo que el sistema ya tiene
+        capturado (petición del usuario, 2026-12-02) — receptor, forma/fecha/moneda/
+        monto del pago, documentos relacionados con su parcialidad/saldos. SOLO
+        informa: una lista vacía es "todo coincide", cualquier otra cosa son avisos —
+        nunca bloquea registrar la respuesta del timbrado (el PAC ya timbró; CLAUDE.md
+        §6, el sistema nunca valida esto para timbrar, solo para avisar de un error de
+        captura)."""
+        from app.integrations.timbrado import parsear_cfdi_pago
+        from app.modules.facturacion.factura_cliente import (
+            FacturaCliente,
+            FacturaClienteRepository,
+            FacturaClienteService,
+        )
+
+        grupo = self._resolver_grupo(pago_id)
+        documentos_resueltos = self._documentos_relacionados_resueltos(grupo)
+        if not documentos_resueltos:
+            return ["Este pago no cubre ninguna factura PPD; no hay nada que validar."]
+
+        resultado = parsear_cfdi_pago(contenido)
+        if not resultado.ok:
+            return [resultado.motivo or "No se pudo leer el XML."]
+
+        representante = self._repo.db.get(PagoCliente, self._representante(pago_id))
+        assert representante is not None  # _resolver_grupo ya lo validó
+        primera_factura = documentos_resueltos[0][0]
+        datos = FacturaClienteService(
+            FacturaClienteRepository(self._repo.db, FacturaCliente)
+        )._datos_timbrado(primera_factura)
+        monto_total_grupo = sum((p.monto_aplicado for p in grupo), Decimal("0")).quantize(CENTAVOS)
+
+        discrepancias: list[str] = []
+        if resultado.tiene_mas_de_un_pago:
+            discrepancias.append(
+                "El XML trae más de un nodo Pago (varias fechas de pago) — solo se "
+                "validó el primero."
+            )
+        if (resultado.tipo_comprobante or "").strip().upper() != "P":
+            discrepancias.append(
+                f"Tipo de comprobante '{resultado.tipo_comprobante}' — debería ser 'P' (Pago)."
+            )
+        if _normalizar(resultado.receptor_rfc) != _normalizar(datos.receptor_rfc):
+            discrepancias.append(
+                f"RFC del receptor '{resultado.receptor_rfc}' no coincide con el capturado "
+                f"'{datos.receptor_rfc}'."
+            )
+        if _normalizar(resultado.receptor_nombre) != _normalizar(datos.receptor_nombre):
+            discrepancias.append(
+                f"Nombre/razón social del receptor '{resultado.receptor_nombre}' no coincide "
+                f"con el capturado '{datos.receptor_nombre}' (revisa que no incluya el régimen "
+                "societario, p.ej. 'S.A. de C.V.')."
+            )
+        if datos.receptor_domicilio is not None and datos.receptor_domicilio.codigo_postal:
+            if _normalizar(resultado.receptor_codigo_postal) != _normalizar(
+                datos.receptor_domicilio.codigo_postal
+            ):
+                discrepancias.append(
+                    f"Código postal del receptor '{resultado.receptor_codigo_postal}' no "
+                    f"coincide con el capturado '{datos.receptor_domicilio.codigo_postal}'."
+                )
+        if datos.regimen_fiscal_receptor and _normalizar(
+            resultado.receptor_regimen_fiscal
+        ) != _normalizar(datos.regimen_fiscal_receptor):
+            discrepancias.append(
+                f"Régimen fiscal del receptor '{resultado.receptor_regimen_fiscal}' no "
+                f"coincide con el capturado '{datos.regimen_fiscal_receptor}'."
+            )
+        if _normalizar(resultado.receptor_uso_cfdi) != "CP01":
+            discrepancias.append(
+                f"Uso de CFDI '{resultado.receptor_uso_cfdi}' — en un Complemento de Pago "
+                "siempre debe ser 'CP01'."
+            )
+        forma_de_pago = _normalizar(resultado.forma_de_pago)
+        if forma_de_pago == "99":
+            discrepancias.append(
+                "Forma de pago '99' (Por definir) — nunca debe quedar en 99 en un Complemento "
+                "de Pago, usa la clave real con la que se recibió el pago."
+            )
+        elif representante.forma_pago_clave and forma_de_pago != _normalizar(
+            representante.forma_pago_clave
+        ):
+            discrepancias.append(
+                f"Forma de pago '{resultado.forma_de_pago}' no coincide con la capturada en el "
+                f"sistema '{representante.forma_pago_clave}'."
+            )
+        moneda_pago = _normalizar(resultado.moneda_pago)
+        if moneda_pago != _normalizar(datos.moneda):
+            discrepancias.append(
+                f"Moneda del pago '{resultado.moneda_pago}' no coincide con la capturada "
+                f"'{datos.moneda}'."
+            )
+        if moneda_pago == "MXN":
+            if resultado.tipo_cambio is not None and resultado.tipo_cambio != 1:
+                discrepancias.append(
+                    f"Tipo de cambio '{resultado.tipo_cambio}' — en pagos en MXN debería ser 1."
+                )
+        elif resultado.tipo_cambio is None:
+            discrepancias.append(
+                "Falta el Tipo de Cambio (TipoCambioP) — es obligatorio en un pago en moneda "
+                "distinta a MXN."
+            )
+        if resultado.fecha_pago != representante.fecha_pago_cliente:
+            discrepancias.append(
+                f"Fecha de pago '{resultado.fecha_pago}' no coincide con la capturada "
+                f"'{representante.fecha_pago_cliente}'."
+            )
+        if resultado.monto is None or abs(resultado.monto - monto_total_grupo) > CENTAVOS:
+            discrepancias.append(
+                f"Monto total pagado '{resultado.monto}' no coincide con el monto capturado "
+                f"del pago '{monto_total_grupo}'."
+            )
+
+        documentos_xml_por_folio = {
+            _normalizar(d.id_documento): d for d in resultado.documentos if d.id_documento
+        }
+        vistos: set[str] = set()
+        for _factura, esperado in documentos_resueltos:
+            folio_fiscal = _normalizar(esperado.folio_fiscal_sat)
+            doc_xml = documentos_xml_por_folio.get(folio_fiscal) if folio_fiscal else None
+            if doc_xml is None:
+                discrepancias.append(
+                    f"Falta el documento relacionado de la factura {esperado.numero_factura} "
+                    f"(folio fiscal {esperado.folio_fiscal_sat}) en el XML."
+                )
+                continue
+            vistos.add(folio_fiscal)
+            if doc_xml.num_parcialidad != esperado.numero_parcialidad:
+                discrepancias.append(
+                    f"{esperado.numero_factura}: número de parcialidad '{doc_xml.num_parcialidad}' "
+                    f"no coincide con el capturado '{esperado.numero_parcialidad}'."
+                )
+            for etiqueta, valor_xml, valor_esperado in (
+                ("saldo anterior", doc_xml.imp_saldo_ant, esperado.importe_saldo_anterior),
+                ("importe pagado", doc_xml.imp_pagado, esperado.importe_pagado),
+                ("saldo insoluto", doc_xml.imp_saldo_insoluto, esperado.importe_saldo_insoluto),
+            ):
+                if valor_xml is None or abs(valor_xml - valor_esperado) > CENTAVOS:
+                    discrepancias.append(
+                        f"{esperado.numero_factura}: {etiqueta} '{valor_xml}' no coincide con "
+                        f"el capturado '{valor_esperado}'."
+                    )
+            if _normalizar(doc_xml.objeto_imp_dr) != "02":
+                discrepancias.append(
+                    f"{esperado.numero_factura}: objeto de impuesto "
+                    f"'{doc_xml.objeto_imp_dr}' — debería ser '02' (sí objeto de impuesto)."
+                )
+        for folio_fiscal, doc_xml in documentos_xml_por_folio.items():
+            if folio_fiscal not in vistos:
+                discrepancias.append(
+                    "El XML trae un documento relacionado que no reconocemos "
+                    f"(folio fiscal {doc_xml.id_documento})."
+                )
+        return discrepancias
+
     def enviar_a_timbrado(self, pago_id: uuid.UUID, usuario: CurrentUser) -> ComplementoPagoRead:
         obj = self._get_por_pago(pago_id)
         if obj is None:
@@ -2132,6 +2308,24 @@ def descargar_archivo_plano_complemento_pago(
             "Access-Control-Expose-Headers": "Content-Disposition, X-Campos-Faltantes",
         },
     )
+
+
+@router_pagos_cliente_por_id.post(
+    "/{pago_id}/complemento-pago/validar-xml", response_model=ValidacionXmlComplementoPagoRead
+)
+def validar_xml_complemento_pago(
+    pago_id: uuid.UUID,
+    archivo: UploadFile = File(...),
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ValidacionXmlComplementoPagoRead:
+    """Compara el XML cargado contra lo que el sistema ya tiene capturado del pago
+    (petición del usuario, 2026-12-02) — ver `ComplementoPagoService.validar_xml`.
+    Solo informa, nunca rechaza con error: una lista vacía es "todo coincide"."""
+    contenido, _, _ = leer_adjunto(
+        archivo, max_bytes=settings.s3_max_pdf_bytes, extensiones_permitidas=frozenset({"xml"})
+    )
+    return ValidacionXmlComplementoPagoRead(discrepancias=svc.validar_xml(pago_id, contenido))
 
 
 @router_pagos_cliente_por_id.post(

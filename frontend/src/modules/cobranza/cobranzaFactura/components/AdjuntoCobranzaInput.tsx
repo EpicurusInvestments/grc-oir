@@ -31,6 +31,13 @@ interface AdjuntoCobranzaInputProps {
    *  format-agnóstico entre tipos de CFDI). Opcional: sin ella, el campo se comporta
    *  exactamente como antes. */
   onArchivoXmlLeidoTimbre?: (resultado: LecturaTimbre | null) => void;
+  /** Petición del usuario (2026-12-02): al elegir un XML (nunca un PDF), entrega el
+   *  `File` crudo EN PARALELO a la subida — para que quien use este input pueda
+   *  mandarlo íntegro a validar contra otro endpoint (p. ej. "validar-xml" del
+   *  Complemento de Pago). A diferencia de `onArchivoXmlLeidoTimbre` (que entrega un
+   *  resultado YA parseado por un endpoint específico), aquí el File se manda tal
+   *  cual porque el endpoint de validación necesita el archivo completo. */
+  onArchivoParaValidar?: (archivo: File) => void;
 }
 
 export function AdjuntoCobranzaInput({
@@ -40,6 +47,7 @@ export function AdjuntoCobranzaInput({
   onChange,
   disabled,
   onArchivoXmlLeidoTimbre,
+  onArchivoParaValidar,
 }: AdjuntoCobranzaInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [subiendo, setSubiendo] = useState(false);
@@ -74,6 +82,9 @@ export function AdjuntoCobranzaInput({
         .leer(archivo)
         .then((r) => onArchivoXmlLeidoTimbre(r.ok ? r : null))
         .catch(() => onArchivoXmlLeidoTimbre(null));
+    }
+    if (tipo.endsWith("_xml") && onArchivoParaValidar) {
+      onArchivoParaValidar(archivo);
     }
 
     setSubiendo(true);

@@ -12931,3 +12931,40 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   prueba nueva en `PagosClientePage.test.tsx` (estatus "timbrado" con XML/PDF ofrece
   ambos botones y llama `adjuntosCobranzaApi.ver()` con la ref correcta), 24/24 en ese
   archivo, 74/74 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, pregunta explícita del usuario con el texto real
+  de lo que debe traer un CFDI de Pago): al cargar el XML en "Registrar respuesta del
+  timbrado", el sistema no validaba NADA de su contenido fiscal real** —
+  `cfdi-timbrado/leer` (compartido con Factura/NC) solo lee el Timbre Fiscal Digital
+  (UUID/fecha/certificado) para precargar esos 3 campos, nunca cruza RFC/nombre/CP/
+  régimen fiscal del receptor, Uso CFDI, forma/fecha/moneda/monto del pago, ni folio
+  relacionado/parcialidad/saldos contra lo que el sistema ya tiene capturado.
+  Confirmado con el usuario (pregunta explícita, 3 opciones): quiere la validación
+  COMPLETA de todos esos campos — informativa, nunca bloquea (el PAC ya timbró).
+  **Fix:** nuevo parser `app/integrations/timbrado/lector_cfdi_pago.py`
+  (`parsear_cfdi_pago`, mismo estilo que `lector_respuesta.py`/
+  `facturas_proveedor/parser.py`: nunca lanza, `ok`/`motivo`, namespaces CFDI 3.3/4.0,
+  nodos `Pagos`/`Pago`/`DoctoRelacionado` buscados por NOMBRE LOCAL — agnóstico a si
+  el Complemento de Pago es 1.0 o 2.0, con los atributos de 2.0 primero y los de 1.0
+  como respaldo). Nuevo `ComplementoPagoService.validar_xml()` (`cobranza_factura.py`):
+  compara receptor (reusando `FacturaClienteService._datos_timbrado()` — mismo
+  precedente de cruzar servicios entre F2/F3 que ya usa la cascada de cobro),
+  forma/fecha/moneda/monto del pago (`PagoCliente`, con el monto esperado = suma de
+  TODO el grupo, no solo la porción PPD — una factura PUE del mismo pago no se
+  itemiza en el XML pero sí forma parte del monto total) y cada documento relacionado
+  (reusa `_documentos_relacionados_resueltos()`, ya separado de
+  `_documentos_relacionados()` en la corrección anterior) — acumula TODAS las
+  discrepancias en una lista, nunca se detiene en la primera. Nuevo endpoint
+  `POST /{pago_id}/complemento-pago/validar-xml` (reusa `leer_adjunto()`, mismo
+  patrón que `cfdi-timbrado/leer`). Frontend: `AdjuntoCobranzaInput.tsx` gana la prop
+  opcional `onArchivoParaValidar` (entrega el `File` crudo en paralelo a la subida,
+  mismo gate que `onArchivoXmlLeidoTimbre`); `RegistrarTimbradoComplementoPagoForm.tsx`
+  gana `pagoId` + un banner (verde "coincide"/ámbar con la lista de discrepancias) que
+  NUNCA deshabilita "Registrar timbrado". **Verificado:** backend — nuevo
+  `test_f3_05_validar_xml_complemento_pago.py` (9 pruebas: coincide exacto, RFC
+  distinto, Uso CFDI distinto de CP01, FormaDePagoP="99", monto distinto, importe
+  pagado de un documento distinto, falta un documento relacionado, XML sin estructura
+  de Comprobante, pago no elegible sin 409), suite completa de backend en verde,
+  `ruff` limpio, `mypy` sin errores nuevos (12 preexistentes). Frontend — 1 prueba
+  nueva en `PagosClientePage.test.tsx` (sube XML, llama `validarXml`, muestra
+  discrepancias sin deshabilitar el botón de guardar), 75/75 en `src/modules/cobranza`,
+  `tsc`/`eslint` limpios.

@@ -31,10 +31,22 @@ const enviarATimbradoComplementoMutate = vi.fn();
 const timbrarComplementoMutate = vi.fn();
 const descargarArchivoPlanoComplementoMock = vi.fn();
 const verAdjuntoCobranzaMock = vi.fn();
+const validarXmlComplementoMock = vi.fn();
 
 vi.mock("../api", () => ({
-  complementoPagoApi: { descargarArchivoPlano: (...args: unknown[]) => descargarArchivoPlanoComplementoMock(...args) },
-  adjuntosCobranzaApi: { ver: (...args: unknown[]) => verAdjuntoCobranzaMock(...args) },
+  complementoPagoApi: {
+    descargarArchivoPlano: (...args: unknown[]) => descargarArchivoPlanoComplementoMock(...args),
+    validarXml: (...args: unknown[]) => validarXmlComplementoMock(...args),
+  },
+  adjuntosCobranzaApi: {
+    ver: (...args: unknown[]) => verAdjuntoCobranzaMock(...args),
+    subir: vi.fn().mockResolvedValue({ ref: "cobranza/complemento/xml/abc.xml" }),
+  },
+  nombreDeAdjuntoCobranzaRef: (ref: string) => ref,
+}));
+
+vi.mock("@/modules/facturacion/api", () => ({
+  cfdiTimbradoApi: { leer: vi.fn().mockResolvedValue({ ok: false }) },
 }));
 
 vi.mock("../hooks", () => ({
@@ -183,6 +195,7 @@ describe("PagosClientePage", () => {
     timbrarComplementoMutate.mockReset();
     descargarArchivoPlanoComplementoMock.mockReset().mockResolvedValue([]);
     verAdjuntoCobranzaMock.mockReset();
+    validarXmlComplementoMock.mockReset();
   });
 
   it("la tabla tiene las columnas Fecha/Referencia/Monto/Factura/Estatus", () => {
@@ -747,6 +760,45 @@ describe("PagosClientePage", () => {
         },
         expect.anything(),
       );
+    });
+
+    it("fix: al cargar el XML en 'Registrar respuesta del timbrado', valida contra lo capturado y muestra discrepancias", async () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          estatus_complemento_pago: "enviado_a_timbrado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      validarXmlComplementoMock.mockResolvedValue([
+        "RFC del receptor 'XXX000000X11' no coincide con el capturado 'ANU900101AB1'.",
+      ]);
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+      fireEvent.click(screen.getByRole("button", { name: "Registrar respuesta del timbrado →" }));
+      await screen.findByText("Registrar respuesta del timbrado");
+
+      const inputXml = container.querySelectorAll('input[type="file"]')[0];
+      const archivo = new File(["<cfdi:Comprobante/>"], "cfdi_pago.xml", { type: "application/xml" });
+      fireEvent.change(inputXml, { target: { files: [archivo] } });
+
+      expect(validarXmlComplementoMock).toHaveBeenCalledWith(grupoA.pago_cliente_id, archivo);
+      expect(
+        await screen.findByText(/El XML no coincide en 1 punto/),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/RFC del receptor/)).toBeInTheDocument();
+      // No bloquea: el botón de guardar sigue habilitado.
+      expect(screen.getByRole("button", { name: "Registrar timbrado" })).toBeEnabled();
     });
   });
 });

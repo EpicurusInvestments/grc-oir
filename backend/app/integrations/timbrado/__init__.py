@@ -25,6 +25,11 @@ from app.integrations.timbrado.adapter_pac_v40 import (
     ErrorCodificacionTimbrado,
     TimbradoExportPacV40,
 )
+from app.integrations.timbrado.lector_cfdi_pago import (
+    DoctoRelacionadoLeido,
+    ResultadoLecturaCfdiPago,
+    parsear_cfdi_pago,
+)
 from app.integrations.timbrado.lector_respuesta import (
     ResultadoLecturaTimbre,
     parsear_timbre_fiscal,
@@ -42,11 +47,13 @@ from app.integrations.timbrado.port import (
 __all__ = [
     "DatosPagoTimbrado",
     "DatosTimbrado",
+    "DoctoRelacionadoLeido",
     "DocumentoRelacionadoTimbrado",
     "DomicilioFiscal",
     "ErrorCodificacionTimbrado",
     "ErrorCodificacionTimbradoPago",
     "RenglonDetalle",
+    "ResultadoLecturaCfdiPago",
     "ResultadoLecturaTimbre",
     "TimbradoExportPacV40",
     "TimbradoExportPagoEjemplo",
@@ -54,6 +61,7 @@ __all__ = [
     "TimbradoExportPort",
     "get_timbrado_export",
     "get_timbrado_export_pago",
+    "parsear_cfdi_pago",
     "parsear_timbre_fiscal",
 ]
 
