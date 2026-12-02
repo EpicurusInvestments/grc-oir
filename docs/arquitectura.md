@@ -12745,6 +12745,25 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   de ellas ahora necesitan capturar también el IVA real para que la Diferencia dé 0,
   antes bastaba el Subtotal porque el IVA se prorrateaba solo). 152 pruebas en verde en
   `src/modules/facturacion`, `tsc`/`eslint` limpios.
+- **Corrección posterior #4 (2026-12-02, confirmado con el usuario tras revisar la
+  captura anterior): Afiliado ahora SÍ auto-llena Subtotal/IVA desde las OE elegidas,
+  igual que Agencia/Vendedor.** El usuario interpretó la corrección #3 como "sigue sin
+  desmenuzar el costo" porque, al seleccionar una OE, el tablero de abajo sí calculaba
+  bien (Subtotal/IVA/Total de esa OE), pero el "Total CALCULADO" de arriba se quedaba en
+  $0.00 — Afiliado nunca auto-llenaba el Subtotal/IVA capturado desde las OE elegidas
+  (diseño original: "con varias OE no habría un solo monto que copiar"). Confirmado con
+  el usuario antes de programar (pregunta explícita, no se asumió): sí quiere el mismo
+  auto-llenado que Agencia/Vendedor. **Fix:** mismo patrón `tocado`/`marcarTocado` que
+  Agencia/Vendedor — mientras no se edite a mano ni se cargue el XML, Subtotal/IVA
+  siguen el cálculo en vivo (`asignado`/`ivaAsignado`, el mismo 16% real de la
+  corrección #3); en cuanto se toca cualquiera de los 2, o se carga el XML real del
+  afiliado, ese valor manda (sigue editable, puede traer retenciones/exentos — nunca se
+  fuerza al 16%). Al editar arranca "tocado" desde el montaje, igual que Agencia/
+  Vendedor. **Verificado:** 1 prueba reescrita en `FacturaAfiliadoForm.test.tsx` (antes
+  probaba expresamente que NO auto-llenaba; ahora prueba que sí, con los valores reales
+  285,600.00/45,696.00), 27 pruebas en verde entre `FacturaAfiliadoForm.test.tsx`/
+  `FacturasAfiliadoPage.test.tsx`, 152 en verde en todo `src/modules/facturacion`,
+  `tsc`/`eslint` limpios.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 

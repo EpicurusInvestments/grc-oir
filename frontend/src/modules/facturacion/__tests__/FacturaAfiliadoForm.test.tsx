@@ -124,7 +124,7 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     expect(screen.getByText("OE-2026-0041A — XHMT-FM")).toBeInTheDocument();
   });
 
-  it("al elegir un folio se agrega a la lista (no autollena Subtotal/IVA) y desaparece del buscador", () => {
+  it("al elegir un folio se agrega a la lista, autollena Subtotal/IVA, y desaparece del buscador", () => {
     ordenesFacturablesMock.mockReturnValue([OE_A, OE_B]);
     const { container } = render(<FacturaAfiliadoForm onSubmit={vi.fn()} onCancel={vi.fn()} />);
     elegirAfiliado(container);
@@ -140,11 +140,13 @@ describe("FacturaAfiliadoForm — Asignación a órdenes estación", () => {
     expect(screen.queryByText("OE-2026-0041A — XHMT-FM")).toBeNull();
     expect(screen.getByText("OE-2026-0041B — XHRC-FM")).toBeInTheDocument();
 
-    // Subtotal/IVA no se tocan solos: siguen en su default.
+    // Fix (petición del usuario, corregido 2026-12-02): Subtotal/IVA AHORA SÍ se
+    // autollenan con la suma de las OE elegidas (mismo criterio que Agencia/Vendedor) —
+    // mientras no se toquen a mano ni se cargue el XML.
     const subtotal = campoTrasEtiqueta(container, "Subtotal");
     const iva = campoTrasEtiqueta(container, "IVA");
-    expect(subtotal.value).toBe("");
-    expect(iva.value).toBe("0");
+    expect(subtotal.value).toBe("285600.00");
+    expect(iva.value).toBe("45696.00");
   });
 
   it("el tablero de totales asigna Subtotal/IVA/Total de las OE elegidas y la Diferencia contra lo capturado", () => {
