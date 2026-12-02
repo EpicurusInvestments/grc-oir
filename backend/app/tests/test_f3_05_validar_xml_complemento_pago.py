@@ -257,6 +257,7 @@ def _xml_pago(
     folio_fiscal_docto: str = FOLIO_FISCAL_FACTURA,
     objeto_imp_dr: str = "02",
     tipo_comprobante: str = "P",
+    incluir_forma_de_pago: bool = True,
 ) -> bytes:
     docto = (
         f'<pago20:DoctoRelacionado IdDocumento="{folio_fiscal_docto}" Serie="" '
@@ -265,6 +266,7 @@ def _xml_pago(
         if incluir_docto
         else ""
     )
+    forma_de_pago_attr = f'FormaDePagoP="{forma_de_pago}"' if incluir_forma_de_pago else ""
     xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4"
     xmlns:pago20="http://www.sat.gob.mx/Pagos20"
@@ -273,7 +275,7 @@ def _xml_pago(
       RegimenFiscalReceptor="601" UsoCFDI="{uso_cfdi}" />
   <cfdi:Complemento>
     <pago20:Pagos>
-      <pago20:Pago FechaPago="2026-03-05T12:00:00" FormaDePagoP="{forma_de_pago}"
+      <pago20:Pago FechaPago="2026-03-05T12:00:00" {forma_de_pago_attr}
           MonedaP="{moneda}" Monto="{monto}">
         {docto}
       </pago20:Pago>
@@ -335,6 +337,20 @@ def test_forma_de_pago_99_se_reporta_siempre(
 
     discrepancias = _validar(client, pago_id, _xml_pago(forma_de_pago="99"))
     assert any("nunca debe quedar en 99" in d for d in discrepancias), discrepancias
+
+
+def test_campo_ausente_en_el_xml_se_reporta_claro_sin_mostrar_none(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """Petición del usuario (2026-12-02): si un campo no viene en el XML, el mensaje
+    debe avisarlo claramente — nunca mostrar el texto literal "None" de Python."""
+    factura_id = _crear_y_timbrar_factura_ppd(client, db, cat)
+    cobranza_id = _cobranza_id(client, factura_id)
+    pago_id = _pagar_y_preparar_complemento(client, cobranza_id, cat)
+
+    discrepancias = _validar(client, pago_id, _xml_pago(incluir_forma_de_pago=False))
+    assert any("Falta la Forma de Pago" in d for d in discrepancias), discrepancias
+    assert not any("None" in d for d in discrepancias), discrepancias
 
 
 def test_monto_distinto_se_reporta(

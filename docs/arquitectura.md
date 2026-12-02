@@ -12968,3 +12968,18 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   nueva en `PagosClientePage.test.tsx` (sube XML, llama `validarXml`, muestra
   discrepancias sin deshabilitar el botón de guardar), 75/75 en `src/modules/cobranza`,
   `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, detectado al construir un XML de prueba con
+  campos ausentes a propósito, a petición del usuario): un campo que no viene en el
+  XML mostraba el mensaje con el texto literal `None` de Python** (p. ej. "Régimen
+  fiscal del receptor 'None' no coincide…"), en vez de avisar claramente que el campo
+  simplemente no viene. **Fix:** nuevo helper `_valor_xml()` en `cobranza_factura.py`
+  — convierte `None` a `"(no viene en el XML)"` en todos los mensajes que interpolan
+  un valor LEÍDO DEL XML (nunca en los valores "capturado"/esperado, que siempre
+  existen); además se agregó un aviso dedicado cuando falta `FormaDePagoP` por
+  completo (antes solo se comparaba su valor, nunca se avisaba de su ausencia).
+  **Verificado:** nueva prueba en `test_f3_05_validar_xml_complemento_pago.py`
+  (`FormaDePagoP` ausente → mensaje claro, nunca aparece el texto "None"), 10/10 en
+  ese archivo. Probado también a mano con 2 archivos de ejemplo reales contra el
+  backend corriendo (uno que coincide exacto con un pago real de la base de dev →
+  `discrepancias: []`; otro con RFC/UsoCFDI/FormaDePago/Monto/un documento
+  relacionado deliberadamente mal o ausentes → 6 avisos, ninguno con "None").

@@ -110,6 +110,12 @@ def _normalizar(valor: str | None) -> str:
     return " ".join(valor.split()).upper()
 
 
+def _valor_xml(valor: object) -> str:
+    """Para los mensajes de `validar_xml`: un atributo ausente en el XML se avisa
+    como tal, nunca como el texto literal `None` de Python."""
+    return "(no viene en el XML)" if valor is None else str(valor)
+
+
 #: ADR-270: tope del "Ajuste" por renglón del pago múltiple (+/- $10). ADR-273 quitó el
 #: umbral que antes separaba una diferencia chica (exige ajuste) de un "pago de menos"
 #: grande tolerado como huérfano (ADR-230) — ahora CUALQUIER diferencia se rechaza; esta
@@ -1954,38 +1960,39 @@ class ComplementoPagoService:
             )
         if (resultado.tipo_comprobante or "").strip().upper() != "P":
             discrepancias.append(
-                f"Tipo de comprobante '{resultado.tipo_comprobante}' — debería ser 'P' (Pago)."
+                f"Tipo de comprobante '{_valor_xml(resultado.tipo_comprobante)}' — debería ser "
+                "'P' (Pago)."
             )
         if _normalizar(resultado.receptor_rfc) != _normalizar(datos.receptor_rfc):
             discrepancias.append(
-                f"RFC del receptor '{resultado.receptor_rfc}' no coincide con el capturado "
-                f"'{datos.receptor_rfc}'."
+                f"RFC del receptor '{_valor_xml(resultado.receptor_rfc)}' no coincide con el "
+                f"capturado '{datos.receptor_rfc}'."
             )
         if _normalizar(resultado.receptor_nombre) != _normalizar(datos.receptor_nombre):
             discrepancias.append(
-                f"Nombre/razón social del receptor '{resultado.receptor_nombre}' no coincide "
-                f"con el capturado '{datos.receptor_nombre}' (revisa que no incluya el régimen "
-                "societario, p.ej. 'S.A. de C.V.')."
+                f"Nombre/razón social del receptor '{_valor_xml(resultado.receptor_nombre)}' no "
+                f"coincide con el capturado '{datos.receptor_nombre}' (revisa que no incluya el "
+                "régimen societario, p.ej. 'S.A. de C.V.')."
             )
         if datos.receptor_domicilio is not None and datos.receptor_domicilio.codigo_postal:
             if _normalizar(resultado.receptor_codigo_postal) != _normalizar(
                 datos.receptor_domicilio.codigo_postal
             ):
                 discrepancias.append(
-                    f"Código postal del receptor '{resultado.receptor_codigo_postal}' no "
-                    f"coincide con el capturado '{datos.receptor_domicilio.codigo_postal}'."
+                    f"Código postal del receptor '{_valor_xml(resultado.receptor_codigo_postal)}' "
+                    f"no coincide con el capturado '{datos.receptor_domicilio.codigo_postal}'."
                 )
         if datos.regimen_fiscal_receptor and _normalizar(
             resultado.receptor_regimen_fiscal
         ) != _normalizar(datos.regimen_fiscal_receptor):
             discrepancias.append(
-                f"Régimen fiscal del receptor '{resultado.receptor_regimen_fiscal}' no "
-                f"coincide con el capturado '{datos.regimen_fiscal_receptor}'."
+                f"Régimen fiscal del receptor '{_valor_xml(resultado.receptor_regimen_fiscal)}' "
+                f"no coincide con el capturado '{datos.regimen_fiscal_receptor}'."
             )
         if _normalizar(resultado.receptor_uso_cfdi) != "CP01":
             discrepancias.append(
-                f"Uso de CFDI '{resultado.receptor_uso_cfdi}' — en un Complemento de Pago "
-                "siempre debe ser 'CP01'."
+                f"Uso de CFDI '{_valor_xml(resultado.receptor_uso_cfdi)}' — en un Complemento de "
+                "Pago siempre debe ser 'CP01'."
             )
         forma_de_pago = _normalizar(resultado.forma_de_pago)
         if forma_de_pago == "99":
@@ -1993,6 +2000,8 @@ class ComplementoPagoService:
                 "Forma de pago '99' (Por definir) — nunca debe quedar en 99 en un Complemento "
                 "de Pago, usa la clave real con la que se recibió el pago."
             )
+        elif not forma_de_pago:
+            discrepancias.append("Falta la Forma de Pago (FormaDePagoP) en el XML.")
         elif representante.forma_pago_clave and forma_de_pago != _normalizar(
             representante.forma_pago_clave
         ):
@@ -2003,8 +2012,8 @@ class ComplementoPagoService:
         moneda_pago = _normalizar(resultado.moneda_pago)
         if moneda_pago != _normalizar(datos.moneda):
             discrepancias.append(
-                f"Moneda del pago '{resultado.moneda_pago}' no coincide con la capturada "
-                f"'{datos.moneda}'."
+                f"Moneda del pago '{_valor_xml(resultado.moneda_pago)}' no coincide con la "
+                f"capturada '{datos.moneda}'."
             )
         if moneda_pago == "MXN":
             if resultado.tipo_cambio is not None and resultado.tipo_cambio != 1:
@@ -2018,13 +2027,13 @@ class ComplementoPagoService:
             )
         if resultado.fecha_pago != representante.fecha_pago_cliente:
             discrepancias.append(
-                f"Fecha de pago '{resultado.fecha_pago}' no coincide con la capturada "
-                f"'{representante.fecha_pago_cliente}'."
+                f"Fecha de pago '{_valor_xml(resultado.fecha_pago)}' no coincide con la "
+                f"capturada '{representante.fecha_pago_cliente}'."
             )
         if resultado.monto is None or abs(resultado.monto - monto_total_grupo) > CENTAVOS:
             discrepancias.append(
-                f"Monto total pagado '{resultado.monto}' no coincide con el monto capturado "
-                f"del pago '{monto_total_grupo}'."
+                f"Monto total pagado '{_valor_xml(resultado.monto)}' no coincide con el monto "
+                f"capturado del pago '{monto_total_grupo}'."
             )
 
         documentos_xml_por_folio = {
@@ -2037,14 +2046,15 @@ class ComplementoPagoService:
             if doc_xml is None:
                 discrepancias.append(
                     f"Falta el documento relacionado de la factura {esperado.numero_factura} "
-                    f"(folio fiscal {esperado.folio_fiscal_sat}) en el XML."
+                    f"(folio fiscal {_valor_xml(esperado.folio_fiscal_sat)}) en el XML."
                 )
                 continue
             vistos.add(folio_fiscal)
             if doc_xml.num_parcialidad != esperado.numero_parcialidad:
                 discrepancias.append(
-                    f"{esperado.numero_factura}: número de parcialidad '{doc_xml.num_parcialidad}' "
-                    f"no coincide con el capturado '{esperado.numero_parcialidad}'."
+                    f"{esperado.numero_factura}: número de parcialidad "
+                    f"'{_valor_xml(doc_xml.num_parcialidad)}' no coincide con el capturado "
+                    f"'{esperado.numero_parcialidad}'."
                 )
             for etiqueta, valor_xml, valor_esperado in (
                 ("saldo anterior", doc_xml.imp_saldo_ant, esperado.importe_saldo_anterior),
@@ -2053,13 +2063,14 @@ class ComplementoPagoService:
             ):
                 if valor_xml is None or abs(valor_xml - valor_esperado) > CENTAVOS:
                     discrepancias.append(
-                        f"{esperado.numero_factura}: {etiqueta} '{valor_xml}' no coincide con "
-                        f"el capturado '{valor_esperado}'."
+                        f"{esperado.numero_factura}: {etiqueta} '{_valor_xml(valor_xml)}' no "
+                        f"coincide con el capturado '{valor_esperado}'."
                     )
             if _normalizar(doc_xml.objeto_imp_dr) != "02":
                 discrepancias.append(
                     f"{esperado.numero_factura}: objeto de impuesto "
-                    f"'{doc_xml.objeto_imp_dr}' — debería ser '02' (sí objeto de impuesto)."
+                    f"'{_valor_xml(doc_xml.objeto_imp_dr)}' — debería ser '02' (sí objeto de "
+                    "impuesto)."
                 )
         for folio_fiscal, doc_xml in documentos_xml_por_folio.items():
             if folio_fiscal not in vistos:
