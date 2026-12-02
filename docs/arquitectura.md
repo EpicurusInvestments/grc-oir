@@ -12531,6 +12531,16 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   `arg-type` son preexistentes, confirmados con `git stash` antes de este cambio — no
   son regresión). Frontend `tsc --noEmit`/`eslint` limpios; suites de `cobranza` y
   `facturacion` 100% verdes (197/197).
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura): al cancelar
+  una requisición ("Cancelar Pago a Proveedor") el motivo capturado no aparecía en
+  ningún lado del detalle.** El backend ya lo persistía y lo exponía
+  (`RequisicionRead.motivo_cancelacion`, `requisicion.py:287`) — faltaba mostrarlo en el
+  panel de detalle del frontend (`RequisicionesPage.tsx`), mismo patrón que
+  `PagoCliente.motivo_cancelacion` ya tenía en `PagosClientePage.tsx` (ADR-286). **Fix:**
+  nueva sección "Motivo de cancelación" (solo si no es null) justo debajo de las
+  tarjetas Monto/Estado/Fecha pago. **Verificado:** 2 pruebas nuevas en
+  `RequisicionesPage.test.tsx` (se muestra con motivo capturado; no aparece la sección
+  si es null), 15/15 en ese archivo, `tsc`/`eslint` limpios.
 
 ### ADR-294 — F4 Reportes: `PeriodoResultados` no se persiste; módulo 100% de solo lectura, agregado en SQL
 

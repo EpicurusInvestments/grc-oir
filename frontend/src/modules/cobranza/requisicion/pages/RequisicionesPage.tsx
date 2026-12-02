@@ -328,6 +328,13 @@ export function RequisicionesPage({ filtroInicial }: Props) {
             </div>
           </div>
 
+          {selected.motivo_cancelacion && (
+            <>
+              <div className="fl">Motivo de cancelación</div>
+              <div className="fv" style={{ marginBottom: 11 }}>{selected.motivo_cancelacion}</div>
+            </>
+          )}
+
           <div className="sec">Beneficiario</div>
           <div style={{ border: "1px solid var(--border)", borderRadius: "var(--r)", padding: "11px 13px", marginBottom: 11 }}>
             <div style={{ fontWeight: 600, fontSize: 14 }}>{beneficiario(selected)}</div>
