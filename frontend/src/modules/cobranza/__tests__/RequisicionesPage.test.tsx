@@ -189,6 +189,20 @@ describe("RequisicionesPage", () => {
     expect(screen.queryByText("Marcar pagada →")).not.toBeInTheDocument();
   });
 
+  it("fix: una requisición cancelada muestra su motivo de cancelación en el detalle", async () => {
+    renderCon({ ...base, estatus_requisicion: "cancelada", motivo_cancelacion: "Error de captura en el beneficiario" });
+    (await screen.findByText("REQ-2026-0001")).click();
+    await waitFor(() => expect(screen.getByText("Motivo de cancelación")).toBeInTheDocument());
+    expect(screen.getByText("Error de captura en el beneficiario")).toBeInTheDocument();
+  });
+
+  it("sin motivo de cancelación, no muestra esa sección", async () => {
+    renderCon({ ...base, estatus_requisicion: "cancelada", motivo_cancelacion: null });
+    (await screen.findByText("REQ-2026-0001")).click();
+    await waitFor(() => expect(screen.getByText("Cancelada")).toBeInTheDocument());
+    expect(screen.queryByText("Motivo de cancelación")).not.toBeInTheDocument();
+  });
+
   it("la diferencia contra la factura del afiliado se muestra aunque sea negativa", async () => {
     renderCon({ ...base, diferencia_afiliada: "-500.00" });
     (await screen.findByText("REQ-2026-0001")).click();

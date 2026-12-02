@@ -24,12 +24,13 @@
  * captura.
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { ApiRequestError } from "@/shared/lib/apiClient";
 import { ConfirmDialog, DetailEmpty, ListDetailLayout, SearchableSelect } from "@/shared/ui";
 
+import { adjuntosCobranzaApi, complementoPagoApi } from "../../api";
 import { PagoMultipleForm } from "../../cobranzaFactura/components/PagoMultipleForm";
 import { fmtFecha, fmtMoneda, oGuion } from "../../format";
 import {
@@ -116,6 +117,33 @@ export function PagosClientePage() {
   const timbrarComplemento = useTimbrarComplementoPago();
   const [registrandoTimbradoComplemento, setRegistrandoTimbradoComplemento] = useState(false);
   const [errorComplemento, setErrorComplemento] = useState<string | null>(null);
+  // Campos que el PAC exigiría y que el sistema todavía no puede llenar, igual que
+  // `faltantes` de `FacturasClientePage.tsx` — `[]` = archivo completo (banner que se
+  // autocierra), `null` = nada que mostrar todavía.
+  const [faltantesComplemento, setFaltantesComplemento] = useState<string[] | null>(null);
+
+  const descargarArchivoPlanoComplemento = async () => {
+    if (!pagoIdSeleccionado) return;
+    setErrorComplemento(null);
+    setFaltantesComplemento(null);
+    try {
+      setFaltantesComplemento(
+        await complementoPagoApi.descargarArchivoPlano(pagoIdSeleccionado, pagoIdSeleccionado),
+      );
+    } catch (e) {
+      setErrorComplemento(mensajeDeError(e));
+    }
+  };
+
+  // Mismo criterio que `FacturasClientePage.tsx`: el aviso de "archivo completo" se
+  // autocierra solo; el de "incompleto" (lista campos faltantes) se queda hasta que el
+  // usuario lo cierre o cambie de pago.
+  useEffect(() => {
+    if (faltantesComplemento?.length !== 0) return;
+    const id = setTimeout(() => setFaltantesComplemento(null), 4000);
+    return () => clearTimeout(id);
+  }, [faltantesComplemento]);
+
   const anunciantes = useAnunciantesInfo();
   const anuncianteMap = useMemo(
     () => new Map((anunciantes.data ?? []).map((a) => [a.anunciante_id, a])),
@@ -629,6 +657,28 @@ export function PagosClientePage() {
                         </div>
                       </>
                     )}
+                    {(complemento.data.pdf_path || complemento.data.xml_path) && (
+                      <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                        {complemento.data.pdf_path && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void adjuntosCobranzaApi.ver(complemento.data!.pdf_path!)}
+                          >
+                            <i className="pi pi-download" aria-hidden="true" /> Descargar PDF
+                          </button>
+                        )}
+                        {complemento.data.xml_path && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void adjuntosCobranzaApi.ver(complemento.data!.xml_path!)}
+                          >
+                            <i className="pi pi-download" aria-hidden="true" /> Descargar XML
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </>
                 )}
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
@@ -637,7 +687,7 @@ export function PagosClientePage() {
                       type="button"
                       className="btn btn-sm"
                       disabled={crearComplemento.isPending}
-                      title="Prepara el Complemento de Pago para timbrarlo (el archivo plano real está pendiente de un ejemplo del PAC)"
+                      title="Prepara el Complemento de Pago para timbrarlo"
                       onClick={() => {
                         setErrorComplemento(null);
                         crearComplemento.mutate(pagoIdSeleccionado as string, {
@@ -645,7 +695,17 @@ export function PagosClientePage() {
                         });
                       }}
                     >
-                      <i className="pi pi-download" aria-hidden="true" /> Archivo Plano
+                      Preparar Complemento de Pago
+                    </button>
+                  )}
+                  {complemento.data && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Archivo de EJEMPLO/PRUEBA — todavía no es el layout real del PAC (ADR-301)"
+                      onClick={descargarArchivoPlanoComplemento}
+                    >
+                      <i className="pi pi-download" aria-hidden="true" /> Archivo Plano (ejemplo)
                     </button>
                   )}
                   {complemento.data?.estatus_complemento_pago === "preparado" && (
@@ -681,6 +741,37 @@ export function PagosClientePage() {
                     {errorComplemento}
                   </div>
                 )}
+                {faltantesComplemento !== null &&
+                  (faltantesComplemento.length === 0 ? (
+                    <div
+                      style={{
+                        background: "var(--green-bg)",
+                        color: "var(--green-text)",
+                        borderRadius: "var(--r)",
+                        padding: "8px 11px",
+                        fontSize: 12,
+                        marginTop: 8,
+                      }}
+                    >
+                      ✓ Archivo de EJEMPLO generado y completo (recuerda: todavía no es el
+                      layout real del PAC — ADR-301).
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        background: "var(--amber-bg)",
+                        color: "var(--amber-text)",
+                        borderRadius: "var(--r)",
+                        padding: "8px 11px",
+                        fontSize: 12,
+                        marginTop: 8,
+                      }}
+                    >
+                      <strong>Archivo de EJEMPLO generado, pero INCOMPLETO.</strong> Faltan{" "}
+                      {faltantesComplemento.length} campos que el sistema todavía no captura (
+                      {faltantesComplemento.join(", ")}).
+                    </div>
+                  ))}
               </>
             )}
 
@@ -731,6 +822,7 @@ export function PagosClientePage() {
   if (registrandoTimbradoComplemento && pagoIdSeleccionado) {
     return (
       <RegistrarTimbradoComplementoPagoForm
+        pagoId={pagoIdSeleccionado}
         submitting={timbrarComplemento.isPending}
         submitError={timbrarComplemento.error ? mensajeDeError(timbrarComplemento.error) : null}
         onCancel={() => setRegistrandoTimbradoComplemento(false)}

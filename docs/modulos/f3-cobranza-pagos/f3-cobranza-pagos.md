@@ -667,11 +667,11 @@ criterio que `PagoGrupoRead.pago_cliente_id` — no con cada fila: un pago múlt
 cubre varias facturas PPD es UN solo CFDI de Pago, no uno por factura). Detalle técnico
 completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
 
-- **Elegibilidad**: botón "Archivo Plano" en el panel de detalle de "Pagos recibidos",
-  visible solo si el pago cubre al menos 1 factura con `metodo_pago_clave == 'PPD'` y
-  ninguna fila del grupo está `pagado_en_sistema_externo`. Las facturas PUE del mismo
-  pago (si las hay) se excluyen de los "Documentos Relacionados" — no requieren este
-  CFDI.
+- **Elegibilidad**: botón "Preparar Complemento de Pago" en el panel de detalle de
+  "Pagos recibidos", visible solo si el pago cubre al menos 1 factura con
+  `metodo_pago_clave == 'PPD'` y ninguna fila del grupo está `pagado_en_sistema_externo`.
+  Las facturas PUE del mismo pago (si las hay) se excluyen de los "Documentos
+  Relacionados" — no requieren este CFDI.
 - **Documentos Relacionados**: folio fiscal + número de parcialidad + saldo
   anterior/insoluto, todo DERIVADO en cada lectura (nunca guardado) — la parcialidad
   real se cuenta cronológicamente entre los pagos `pagado` de esa factura (no se confía
@@ -679,15 +679,25 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
 - **Máquina de estados propia** (`preparado → enviado_a_timbrado → timbrado`), espejo de
   `EstadoFacturacion` de F2. El sistema NUNCA timbra (CLAUDE.md §6): solo prepara y
   recibe/captura el folio fiscal de vuelta.
-- **Archivo plano real: PENDIENTE.** A diferencia de la factura normal (layout V40,
-  reconstruido de un ejemplo real de producción, ADR-048), no existe todavía un ejemplo
-  real del PAC para un CFDI de Pago — `archivo_plano()` rechaza con 409 siempre, a
-  propósito (decisión del usuario: no construirlo a ciegas desde la spec del SAT). El
-  resto del flujo (botón, estados, captura manual del folio fiscal/XML/PDF que regrese
-  el PAC) sí funciona ya.
+- **Archivo plano real: PENDIENTE, HOY se descarga un EJEMPLO/PRUEBA.** A diferencia de
+  la factura normal (layout V40, reconstruido de un ejemplo real de producción,
+  ADR-048), no existe todavía un ejemplo real del PAC para un CFDI de Pago. Corrección
+  2026-12-02 (el botón no bajaba nada — ver `arquitectura.md`): en cuanto el
+  Complemento existe, el botón "Archivo Plano (ejemplo)" SÍ descarga un archivo
+  (`TimbradoExportPagoEjemplo`), construido desde los nodos CFDI «Pagos 2.0» del SAT,
+  marcado con un banner explícito de que NO es el layout real — sirve para probar el
+  flujo mientras llega un ejemplo real de producción. El resto del flujo (estados,
+  captura manual del folio fiscal/XML/PDF que regrese el PAC) funciona igual.
 - Adjuntos: `complemento_pago_xml`/`complemento_pago_pdf` (router de F3,
   `cobranza/adjuntos.py`) — el router completo ganó soporte de XML (antes solo F2 lo
   aceptaba para su propio CFDI).
+- **Validación del XML contra lo capturado** (corrección 2026-12-02, petición del
+  usuario): al cargar el XML en "Registrar respuesta del timbrado", se compara contra
+  el sistema (receptor RFC/nombre/CP/régimen/Uso CFDI, forma/fecha/moneda/monto del
+  pago, folio relacionado/parcialidad/saldos/objeto de impuesto por cada factura
+  cubierta) — ver `app/integrations/timbrado/lector_cfdi_pago.py` y
+  `ComplementoPagoService.validar_xml()`. Solo informa (banner verde/ámbar en el
+  formulario): nunca bloquea registrar el timbrado, el PAC ya timbró.
 
 ## Pendientes (no bloquean el arranque de F3)
 
@@ -707,6 +717,7 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
   `complemento_pago`, ninguna existente tocada) NO aplicada a RDS todavía — misma
   pendiente de confirmación que cualquier migración.
 - **Layout real del archivo plano del Complemento de Pago** (ver sección arriba): falta
-  un ejemplo real de producción del PAC para un CFDI de tipo "Pago". Mientras tanto, el
-  resto del flujo se opera registrando el timbrado a mano (el PAC puede recibir los
-  datos por su propio portal/canal, fuera de este sistema).
+  un ejemplo real de producción del PAC para un CFDI de tipo "Pago" — hoy se descarga un
+  EJEMPLO/PRUEBA en su lugar. Mientras tanto, el resto del flujo se opera registrando el
+  timbrado a mano (el PAC puede recibir los datos por su propio portal/canal, fuera de
+  este sistema).

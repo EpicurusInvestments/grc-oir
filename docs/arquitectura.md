@@ -12042,6 +12042,27 @@ texto (`RegistrarPagoForm.test.tsx`); suite `cobranza` 15/15 sin regresiones.**
 - **Fuera de alcance (confirmado explícitamente con el usuario):** el motivo "error en
   el monto facturado" NO se agregó a `MotivoNotaCredito` — el usuario solo pidió proceder
   con los 4 puntos de forma de pago/monto/IVA/archivo plano.
+- **Corrección posterior (2026-12-02, reportado por el usuario: "traté de hacer una
+  factura normal y ahora me tronó" — error 422 "Una Nota de Crédito no factura
+  órdenes").** `FacturaClienteForm.tsx` (alta normal de `FacturaCliente` desde una o
+  varias `OrdenCliente`, SIEMPRE manda `ordenes_ids` no vacío) exponía un selector
+  libre de "Tipo de comprobante" alimentado del catálogo `ConstantesSistema` grupo
+  `TipoComprobante` — que además de `I` (Ingreso) trae activo `E` (Egreso/Notas de
+  Crédito, necesario para que `NotaCreditoForm.tsx` funcione). Elegir "E" ahí (algo
+  posible por diseño, no solo por error de captura) viola SIEMPRE la regla del backend
+  "una Nota de Crédito no factura órdenes", porque este formulario nunca puede mandar
+  `ordenes_ids` vacío. **Fix:** se quita el selector de este formulario — una factura
+  creada desde orden(es) siempre es `tipo_comprobante: "I"`, fijo en el envío (mismo
+  criterio que `NotaCreditoForm.tsx` ya usa para fijar `"E"` sin ofrecerlo a elegir: la
+  Nota de Crédito se da de alta aparte, sin orden, desde el detalle de la factura que
+  se va a acreditar). Nota aparte para el usuario: en su base de datos local había
+  además una clave `P` ("Pago · complementos de pago") activa en ese mismo catálogo —
+  no viene de ningún seed ni migración del repo, probablemente capturada a mano
+  mientras se probaba el Complemento de Pago (ADR-301); no es necesaria para nada del
+  código actual y puede desactivarse si ya no se usa, pero no se tocó aquí al ser dato
+  de su ambiente, no del código. **Verificado:** `tsc --noEmit`/`eslint` limpios,
+  152/152 en `src/modules/facturacion` (ninguna prueba cubría antes este selector, así
+  que no se rompió ninguna).
 
 ### ADR-295 — Facturación/Notas de Crédito: "Número de factura" propone el siguiente consecutivo, sigue editable
 
@@ -12531,6 +12552,16 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   `arg-type` son preexistentes, confirmados con `git stash` antes de este cambio — no
   son regresión). Frontend `tsc --noEmit`/`eslint` limpios; suites de `cobranza` y
   `facturacion` 100% verdes (197/197).
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura): al cancelar
+  una requisición ("Cancelar Pago a Proveedor") el motivo capturado no aparecía en
+  ningún lado del detalle.** El backend ya lo persistía y lo exponía
+  (`RequisicionRead.motivo_cancelacion`, `requisicion.py:287`) — faltaba mostrarlo en el
+  panel de detalle del frontend (`RequisicionesPage.tsx`), mismo patrón que
+  `PagoCliente.motivo_cancelacion` ya tenía en `PagosClientePage.tsx` (ADR-286). **Fix:**
+  nueva sección "Motivo de cancelación" (solo si no es null) justo debajo de las
+  tarjetas Monto/Estado/Fecha pago. **Verificado:** 2 pruebas nuevas en
+  `RequisicionesPage.test.tsx` (se muestra con motivo capturado; no aparece la sección
+  si es null), 15/15 en ese archivo, `tsc`/`eslint` limpios.
 
 ### ADR-294 — F4 Reportes: `PeriodoResultados` no se persiste; módulo 100% de solo lectura, agregado en SQL
 
@@ -12719,6 +12750,67 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   no cuadran contra el nuevo → aparece el diálogo de confirmación, que antes no se
   disparaba ahí). 152 pruebas en verde en `src/modules/facturacion`, `tsc`/`eslint`
   limpios.
+- **Corrección posterior #3 (2026-12-02, reportado por el usuario con captura: "sigue
+  sin cuadrar" en Afiliado después de la corrección #1): el IVA de Afiliado se
+  prorrateaba cuando en realidad YA existe el dato real.** Al investigar por qué el
+  ejemplo del usuario (una sola OE de $562.90, factura capturada 957.00/153.12) seguía
+  dando una Diferencia de $457.16, se encontró que `OrdenEstacion` (F1) YA persiste
+  `iva_emisora`/`total_emisora` por cada Orden de Estación —
+  `iva_emisora = importe_emisora * IVA_RATE` (`orden_estacion.py:1914`), siempre
+  exactamente 16% — y que el tipo `OrdenEstacionFacturableAfiliado` del combo YA los
+  expone. El prorrateo de la corrección anterior (ADR-300, texto original) partía de una
+  premisa incorrecta ("cada OE solo trae su Subtotal, sin IVA propio") descubierta
+  durante la investigación previa a ADR-300 — nunca se verificó contra el modelo real de
+  F1, solo contra el tipo LOCAL del form (`OrdenSeleccionada`), que en efecto no
+  guardaba el IVA de la OE (aunque el dato SÍ venía en la respuesta del combo). Prorratear
+  contra el Subtotal/IVA capturados además era conceptualmente incorrecto: si la factura
+  del afiliado trae retenciones (IVA real distinto al 16%, caso que el propio hint del
+  formulario ya advertía), el prorrateo distorsionaba el monto real de las órdenes en vez
+  de dejar que la Diferencia detectara ese desajuste de verdad. **Fix:**
+  `ivaAsignado = round2(asignado * 0.16)` directo (matemáticamente idéntico a sumar el
+  `iva_emisora` real de cada OE elegida, porque ese 16% es fijo por diseño del backend) —
+  ya no se consulta el Subtotal/IVA capturados para este cálculo, solo para la
+  Diferencia final. **Verificado:** 5 pruebas actualizadas en `FacturaAfiliadoForm.
+  test.tsx` (nuevos valores IVA/Total — ahora coinciden exacto con `iva_emisora`/
+  `total_emisora` de los fixtures OE_A/OE_B; nuevo conteo de coincidencias de texto; 2
+  de ellas ahora necesitan capturar también el IVA real para que la Diferencia dé 0,
+  antes bastaba el Subtotal porque el IVA se prorrateaba solo). 152 pruebas en verde en
+  `src/modules/facturacion`, `tsc`/`eslint` limpios.
+- **Corrección posterior #4 (2026-12-02, confirmado con el usuario tras revisar la
+  captura anterior): Afiliado ahora SÍ auto-llena Subtotal/IVA desde las OE elegidas,
+  igual que Agencia/Vendedor.** El usuario interpretó la corrección #3 como "sigue sin
+  desmenuzar el costo" porque, al seleccionar una OE, el tablero de abajo sí calculaba
+  bien (Subtotal/IVA/Total de esa OE), pero el "Total CALCULADO" de arriba se quedaba en
+  $0.00 — Afiliado nunca auto-llenaba el Subtotal/IVA capturado desde las OE elegidas
+  (diseño original: "con varias OE no habría un solo monto que copiar"). Confirmado con
+  el usuario antes de programar (pregunta explícita, no se asumió): sí quiere el mismo
+  auto-llenado que Agencia/Vendedor. **Fix:** mismo patrón `tocado`/`marcarTocado` que
+  Agencia/Vendedor — mientras no se edite a mano ni se cargue el XML, Subtotal/IVA
+  siguen el cálculo en vivo (`asignado`/`ivaAsignado`, el mismo 16% real de la
+  corrección #3); en cuanto se toca cualquiera de los 2, o se carga el XML real del
+  afiliado, ese valor manda (sigue editable, puede traer retenciones/exentos — nunca se
+  fuerza al 16%). Al editar arranca "tocado" desde el montaje, igual que Agencia/
+  Vendedor. **Verificado:** 1 prueba reescrita en `FacturaAfiliadoForm.test.tsx` (antes
+  probaba expresamente que NO auto-llenaba; ahora prueba que sí, con los valores reales
+  285,600.00/45,696.00), 27 pruebas en verde entre `FacturaAfiliadoForm.test.tsx`/
+  `FacturasAfiliadoPage.test.tsx`, 152 en verde en todo `src/modules/facturacion`,
+  `tsc`/`eslint` limpios.
+- **Investigación cerrada sin cambio de código (2026-12-02):** el usuario, tras la
+  corrección #4, reportó con captura que el reparto de una OE de $1,334.00 "está mal" —
+  esperaba que $1,334.00 se tratara como Total (con IVA) y se desglosara hacia abajo
+  (como se hizo en la corrección #2 para Agencia/Vendedor), no que se le sumara 16%
+  encima para llegar a un Total mayor ($1,547.44). Se investigó si el caso era análogo
+  al de Agencia/Vendedor: la comisión de Agencia/Vendedor sale de
+  `OrdenCliente.total * % / 100` (`total` del cliente, confirmado CON IVA) — por eso
+  SÍ había que desglosarla. En cambio `OrdenEstacion.importe_estacion` sale de
+  `spots_facturables * precio_spot` (`orden_estacion.py:1910/2098/2343`), una tarifa por
+  spot, NO del Total de ninguna orden. Se confirmó con el usuario (pregunta explícita)
+  que `precio_spot` se captura SIN IVA, igual que `OrdenCliente.precio_unitario` — por lo
+  tanto `importe_estacion`/`importe_emisora` SÍ son Subtotal limpio por diseño, y
+  sumarles 16% para llegar a `iva_emisora`/`total_emisora` (F1) es correcto. Conclusión:
+  el caso NO es análogo al de Agencia/Vendedor — la pantalla de Afiliado (correcciones
+  #3/#4) ya calcula bien; no se tocó ni F1 (`orden_estacion.py`) ni el form de Afiliado.
+  Se deja este registro para no reabrir la misma duda en una sesión futura.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 
@@ -12811,3 +12903,104 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   suite completa de frontend en verde.
 - **Fuera de alcance de esta ronda:** el layout real del archivo plano del PAC para
   "Pago" (ver arriba — bloqueado por falta de un ejemplo real de producción).
+- **Corrección posterior (2026-12-02, reportado por el usuario: "le das clic y no lo
+  baja"): el botón "Archivo Plano" no descargaba nada — solo preparaba el
+  `ComplementoPago`.** `archivo_plano()` rechazaba SIEMPRE con 409 (decisión original
+  de este ADR) y el frontend nunca tenía un botón que de verdad llamara al endpoint de
+  descarga — el ícono de "Archivo Plano" engañaba, el clic solo creaba el registro.
+  Petición explícita del usuario al explicárselo: generar un archivo de EJEMPLO/PRUEBA
+  mientras llega el ejemplo real del PAC, para no dejar el botón sin nada que bajar.
+  **Fix:** nuevo adaptador `TimbradoExportPagoEjemplo`
+  (`app/integrations/timbrado/adapter_ejemplo_rep.py`) — construido desde los nodos
+  CFDI «Pagos 2.0» que documenta el SAT (`Pago`/`DoctoRelacionado`), **no** de un
+  ejemplo real de este PAC; el archivo lleva un banner explícito marcándolo como
+  EJEMPLO/PRUEBA y el nombre `EJEMPLO_PRUEBA_PAGO_*.txt`. Nuevo puerto
+  `TimbradoExportPagoPort`/`DatosPagoTimbrado`/`DocumentoRelacionadoTimbrado` en
+  `port.py` (mismo patrón anti-corrupción que `TimbradoExportPort` de factura) y
+  `get_timbrado_export_pago()` en `__init__.py` como único punto de selección — en
+  cuanto llegue el ejemplo real, se reemplaza ahí, igual que ya se hizo con la factura
+  (ADR-048). `ComplementoPagoService.archivo_plano()` ahora arma `DatosPagoTimbrado`
+  (emisor desde `EmpresaFacturadora` de la primera factura relacionada, receptor desde
+  `FacturaCliente.rfc_facturacion`/`razon_social_facturacion`, un `DoctoRelacionado`
+  por factura PPD cubierta) y lo exporta; sigue rechazando con 409 solo si el pago no
+  cubre ninguna factura PPD (sin cambio ahí). `_documentos_relacionados()` se separó en
+  `_documentos_relacionados_resueltos()` (con la `FacturaCliente` de cada una) +
+  wrapper delgado para la pantalla, sin cambiar lo que ya consumía `elegibilidad()`.
+  Frontend: el botón viejo se reparte en dos — "Preparar Complemento de Pago" (crea el
+  registro, antes decía "Archivo Plano" sin bajar nada) y, en cuanto existe el
+  Complemento, "Archivo Plano (ejemplo)" (si descarga, con el mismo aviso de campos
+  faltantes que ya usa `FacturasClientePage.tsx` para la factura normal, y el
+  recordatorio de que es un ejemplo en el banner de éxito). **Verificado:** backend —
+  2 pruebas reescritas en `test_f3_04_complemento_pago.py` (ya no se prueba "rechaza
+  siempre"; se prueba que genera el archivo con el folio fiscal/monto reales y que
+  sigue rechazando 409 si el pago no es elegible), 11/11 en ese archivo, suite completa
+  de backend en verde, `ruff` limpio, `mypy` sin errores nuevos (12 preexistentes
+  confirmados sin cambio vía `git stash`). Frontend — 3 pruebas actualizadas + 1 nueva
+  en `PagosClientePage.test.tsx` (botón de crear renombrado, botón de descarga
+  aparece/descarga/muestra campos faltantes), 73/73 en `src/modules/cobranza`,
+  `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura: faltaban
+  los botones para bajar la factura ya timbrada): el detalle de "Pagos recibidos" no
+  ofrecía descargar el XML/PDF del Complemento de Pago una vez timbrado.** El backend
+  YA los guarda (`ComplementoPago.xml_path`/`pdf_path`, capturados al "Registrar
+  respuesta del timbrado") y ya existe el router genérico de adjuntos de F3
+  (`adjuntosCobranzaApi.ver()`, con soporte de `complemento_pago_xml`/
+  `complemento_pago_pdf` desde el propio ADR-301) — solo faltaba el botón en la
+  pantalla, mismo patrón que `FacturasClientePage.tsx` ya tiene para la factura normal.
+  **Fix:** en `PagosClientePage.tsx`, si `complemento.data.pdf_path`/`xml_path` existen,
+  se muestran "Descargar PDF"/"Descargar XML" junto al folio fiscal. **Verificado:** 1
+  prueba nueva en `PagosClientePage.test.tsx` (estatus "timbrado" con XML/PDF ofrece
+  ambos botones y llama `adjuntosCobranzaApi.ver()` con la ref correcta), 24/24 en ese
+  archivo, 74/74 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, pregunta explícita del usuario con el texto real
+  de lo que debe traer un CFDI de Pago): al cargar el XML en "Registrar respuesta del
+  timbrado", el sistema no validaba NADA de su contenido fiscal real** —
+  `cfdi-timbrado/leer` (compartido con Factura/NC) solo lee el Timbre Fiscal Digital
+  (UUID/fecha/certificado) para precargar esos 3 campos, nunca cruza RFC/nombre/CP/
+  régimen fiscal del receptor, Uso CFDI, forma/fecha/moneda/monto del pago, ni folio
+  relacionado/parcialidad/saldos contra lo que el sistema ya tiene capturado.
+  Confirmado con el usuario (pregunta explícita, 3 opciones): quiere la validación
+  COMPLETA de todos esos campos — informativa, nunca bloquea (el PAC ya timbró).
+  **Fix:** nuevo parser `app/integrations/timbrado/lector_cfdi_pago.py`
+  (`parsear_cfdi_pago`, mismo estilo que `lector_respuesta.py`/
+  `facturas_proveedor/parser.py`: nunca lanza, `ok`/`motivo`, namespaces CFDI 3.3/4.0,
+  nodos `Pagos`/`Pago`/`DoctoRelacionado` buscados por NOMBRE LOCAL — agnóstico a si
+  el Complemento de Pago es 1.0 o 2.0, con los atributos de 2.0 primero y los de 1.0
+  como respaldo). Nuevo `ComplementoPagoService.validar_xml()` (`cobranza_factura.py`):
+  compara receptor (reusando `FacturaClienteService._datos_timbrado()` — mismo
+  precedente de cruzar servicios entre F2/F3 que ya usa la cascada de cobro),
+  forma/fecha/moneda/monto del pago (`PagoCliente`, con el monto esperado = suma de
+  TODO el grupo, no solo la porción PPD — una factura PUE del mismo pago no se
+  itemiza en el XML pero sí forma parte del monto total) y cada documento relacionado
+  (reusa `_documentos_relacionados_resueltos()`, ya separado de
+  `_documentos_relacionados()` en la corrección anterior) — acumula TODAS las
+  discrepancias en una lista, nunca se detiene en la primera. Nuevo endpoint
+  `POST /{pago_id}/complemento-pago/validar-xml` (reusa `leer_adjunto()`, mismo
+  patrón que `cfdi-timbrado/leer`). Frontend: `AdjuntoCobranzaInput.tsx` gana la prop
+  opcional `onArchivoParaValidar` (entrega el `File` crudo en paralelo a la subida,
+  mismo gate que `onArchivoXmlLeidoTimbre`); `RegistrarTimbradoComplementoPagoForm.tsx`
+  gana `pagoId` + un banner (verde "coincide"/ámbar con la lista de discrepancias) que
+  NUNCA deshabilita "Registrar timbrado". **Verificado:** backend — nuevo
+  `test_f3_05_validar_xml_complemento_pago.py` (9 pruebas: coincide exacto, RFC
+  distinto, Uso CFDI distinto de CP01, FormaDePagoP="99", monto distinto, importe
+  pagado de un documento distinto, falta un documento relacionado, XML sin estructura
+  de Comprobante, pago no elegible sin 409), suite completa de backend en verde,
+  `ruff` limpio, `mypy` sin errores nuevos (12 preexistentes). Frontend — 1 prueba
+  nueva en `PagosClientePage.test.tsx` (sube XML, llama `validarXml`, muestra
+  discrepancias sin deshabilitar el botón de guardar), 75/75 en `src/modules/cobranza`,
+  `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, detectado al construir un XML de prueba con
+  campos ausentes a propósito, a petición del usuario): un campo que no viene en el
+  XML mostraba el mensaje con el texto literal `None` de Python** (p. ej. "Régimen
+  fiscal del receptor 'None' no coincide…"), en vez de avisar claramente que el campo
+  simplemente no viene. **Fix:** nuevo helper `_valor_xml()` en `cobranza_factura.py`
+  — convierte `None` a `"(no viene en el XML)"` en todos los mensajes que interpolan
+  un valor LEÍDO DEL XML (nunca en los valores "capturado"/esperado, que siempre
+  existen); además se agregó un aviso dedicado cuando falta `FormaDePagoP` por
+  completo (antes solo se comparaba su valor, nunca se avisaba de su ausencia).
+  **Verificado:** nueva prueba en `test_f3_05_validar_xml_complemento_pago.py`
+  (`FormaDePagoP` ausente → mensaje claro, nunca aparece el texto "None"), 10/10 en
+  ese archivo. Probado también a mano con 2 archivos de ejemplo reales contra el
+  backend corriendo (uno que coincide exacto con un pago real de la base de dev →
+  `discrepancias: []`; otro con RFC/UsoCFDI/FormaDePago/Monto/un documento
+  relacionado deliberadamente mal o ausentes → 6 avisos, ninguno con "None").

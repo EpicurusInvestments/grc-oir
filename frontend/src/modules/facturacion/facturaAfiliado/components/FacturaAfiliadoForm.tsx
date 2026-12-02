@@ -1,19 +1,23 @@
 /** Alta/edición de FacturaAfiliado (React Hook Form + Zod).
  *
- * El IVA se CAPTURA, no se calcula: la factura de la emisora puede traer retenciones o
- * conceptos exentos, así que imponerle el 16% rechazaría facturas legítimas (la spec lo
- * marca "Manual"). El TOTAL sí lo calcula el backend — aquí solo se previsualiza.
+ * El IVA se CAPTURA, no se calcula por el backend: la factura de la emisora puede traer
+ * retenciones o conceptos exentos, así que imponerle el 16% a la fuerza rechazaría
+ * facturas legítimas (la spec lo marca "Manual"). El TOTAL sí lo calcula el backend —
+ * aquí solo se previsualiza.
  *
  * "Asignación a órdenes estación": permite elegir VARIAS OI del afiliado ya elegido (una
- * por una, con búsqueda) — cada una aporta su propio `importe_emisora` a la tarjeta
- * "Asignado". El Subtotal/IVA de la factura se siguen capturando a mano (no se
- * auto-llenan desde las OI elegidas: con varias seleccionadas no habría un solo monto
- * que copiar) — "Sin asignar" es solo la resta contra lo capturado, para que quien
- * factura verifique que cuadra, sin bloquear el guardado si no.
+ * por una, con búsqueda) — cada una aporta su propio `importe_emisora` (Subtotal real de
+ * esa OE, `OrdenEstacion.iva_emisora` siempre 16% exacto del suyo) al tablero de
+ * totales.
  *
- * Fix (petición del usuario): al cargar el XML del CFDI, se lee y precarga Subtotal/IVA
- * (`onArchivoXmlLeido` de `AdjuntoFacturaInput`) — siguen siendo editables después, el
- * usuario puede corregirlos si el XML no se pudo leer o si hace falta ajustarlos.
+ * Fix (petición del usuario, corregido 2026-12-02 — reportado con captura: "no está
+ * desmenuzando el costo"): Subtotal/IVA de la factura AHORA SÍ se auto-llenan con la
+ * suma de las OI elegidas — mismo criterio `tocado` que ya usan Agencia/Vendedor (ver
+ * su docstring): mientras el usuario no los edite a mano ni cargue el XML, siguen el
+ * cálculo en vivo; en cuanto toca cualquiera de los 2, o carga el XML real del
+ * afiliado, ese valor manda (puede traer retenciones/exentos, por eso sigue editable y
+ * nunca se fuerza al 16%). Al EDITAR arranca "tocado" desde el montaje — el valor ya
+ * guardado manda, no se reemplaza solo porque cambien las OE elegidas.
  *
  * La edición hace todo lo que hace el alta (petición del usuario): el afiliado se puede
  * reasignar y esta misma sección edita qué OI tiene asignadas — las que ya estaban
@@ -128,6 +132,15 @@ export function FacturaAfiliadoForm({
   const [archivoPdfPath, setArchivoPdfPath] = useState<string | null>(archivoPdfPathInicial);
   const [archivoXmlPath, setArchivoXmlPath] = useState<string | null>(archivoXmlPathInicial);
 
+  // Fix (petición del usuario, corregido 2026-12-02): mismo criterio exacto que
+  // `FacturaAgenciaForm.tsx` — mientras `tocado` sea `false`, Subtotal/IVA siguen el
+  // cálculo en vivo de las OE elegidas; en cuanto el usuario edita cualquiera de los 2
+  // a mano, o carga el XML, se congela. Al EDITAR arranca en `true` desde el montaje.
+  const tocado = useRef(isEdit);
+  const marcarTocado = () => {
+    tocado.current = true;
+  };
+
   const afiliadoId = watch("afiliado_id");
   const ordenesFacturables = useOrdenesFacturablesAfiliado(afiliadoId || null, facturaAfiliadoIdActual);
 
@@ -173,19 +186,32 @@ export function FacturaAfiliadoForm({
   const subtotalCapturado = Number(watch("monto_factura_afiliado")) || 0;
   const ivaCapturado = Number(watch("iva_factura_afiliado")) || 0;
 
-  // Fix (petición del usuario, homologación con Agencia/Vendedor): cada OI solo trae su
-  // Subtotal (`importe_emisora`), sin un IVA propio por orden — a diferencia de
-  // Agencia/Vendedor, que sí calculan comisión+IVA por orden. El IVA/Total asignados se
-  // PRORRATEAN proporcional al Subtotal asignado vs. el Subtotal capturado de la factura
-  // completa (decisión del usuario, confirmada antes de programar esto).
-  // Fix (bug real reportado con captura): `round2()` en cada paso — una división de
-  // flotantes como ésta casi siempre deja un residuo (`92.16` calculado como
-  // `92.160000000000004`), y sin redondear, la Diferencia de abajo terminaba un
-  // centavo mal ("$441.95" en vez de "$441.96") porque `fmtMoneda` trunca el string a
-  // propósito, no redondea (asume un Decimal ya limpio del backend, no un cálculo de
-  // punto flotante del propio frontend).
-  const ivaAsignado = subtotalCapturado !== 0 ? round2(ivaCapturado * (asignado / subtotalCapturado)) : 0;
+  // Fix (petición del usuario, corregido 2026-12-02 — reportado con captura que seguía
+  // sin cuadrar): cada OE YA trae su propio IVA real (`OrdenEstacion.iva_emisora`,
+  // siempre exactamente 16% de su propio `importe_emisora` — ver
+  // `orden_estacion.py:1914`, `iva_emisora = importe_emisora * IVA_RATE`), así que el
+  // IVA asignado NO se prorratea contra el Subtotal/IVA capturados arriba — eso
+  // distorsionaba el monto real de las órdenes si la factura del afiliado trae
+  // retenciones/exentos (IVA distinto al 16%, el propio hint de abajo lo advierte);
+  // justo ESE caso es el que la Diferencia debe DETECTAR, no esconder prorrateando.
+  // Se calcula directo: 16% del Subtotal asignado (matemáticamente igual a sumar el
+  // `iva_emisora` real de cada OE elegida, porque ese 16% es fijo por diseño del
+  // backend). `round2()`: una multiplicación de flotantes puede dejar un residuo
+  // (`92.16` calculado como `92.160000000000004`), y sin redondear, la Diferencia de
+  // abajo terminaba un centavo mal porque `fmtMoneda` trunca el string a propósito
+  // (asume un Decimal ya limpio del backend, no un cálculo de punto flotante del
+  // propio frontend).
+  const ivaAsignado = round2(asignado * 0.16);
   const totalAsignado = round2(asignado + ivaAsignado);
+
+  // Mientras no esté `tocado`, Subtotal/IVA siguen el cálculo en vivo de las OE
+  // elegidas — mismo criterio que Agencia/Vendedor.
+  useEffect(() => {
+    if (tocado.current) return;
+    setValue("monto_factura_afiliado", asignado.toFixed(2));
+    setValue("iva_factura_afiliado", ivaAsignado.toFixed(2));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [asignado, ivaAsignado]);
 
   const m = Number(watch("monto_factura_afiliado") ?? 0);
   const i = Number(watch("iva_factura_afiliado") ?? 0);
@@ -278,21 +304,31 @@ export function FacturaAfiliadoForm({
           <div className="r2">
             <div>
               <div className="fl fl-required">Subtotal</div>
-              <input className="fi" inputMode="decimal" {...register("monto_factura_afiliado")} />
+              <input
+                className="fi"
+                inputMode="decimal"
+                {...register("monto_factura_afiliado", { onChange: marcarTocado })}
+              />
               {errors.monto_factura_afiliado && (
                 <div className="fe">{errors.monto_factura_afiliado.message}</div>
               )}
             </div>
             <div>
               <div className="fl fl-required">IVA</div>
-              <input className="fi" inputMode="decimal" {...register("iva_factura_afiliado")} />
+              <input
+                className="fi"
+                inputMode="decimal"
+                {...register("iva_factura_afiliado", { onChange: marcarTocado })}
+              />
               {errors.iva_factura_afiliado && (
                 <div className="fe">{errors.iva_factura_afiliado.message}</div>
               )}
             </div>
           </div>
           <div className="derivado-hint" style={{ marginTop: -6, marginBottom: 10, display: "block" }}>
-            Se captura tal como viene en la factura: puede no ser el 16% (retenciones, exentos).
+            Se precargan con la suma de las órdenes elegidas abajo (editable); se puede
+            precargar también desde el XML de la factura. Se captura tal como viene en la
+            factura real: puede no ser el 16% (retenciones, exentos).
           </div>
 
           <div className="r2">
@@ -314,6 +350,7 @@ export function FacturaAfiliadoForm({
                 onChange={setArchivoXmlPath}
                 onArchivoXmlLeido={(r) => {
                   if (!r) return;
+                  marcarTocado();
                   if (r.subtotal != null) setValue("monto_factura_afiliado", r.subtotal);
                   if (r.iva != null) setValue("iva_factura_afiliado", r.iva);
                   if (r.folio != null) setValue("factura_emisora", r.folio);

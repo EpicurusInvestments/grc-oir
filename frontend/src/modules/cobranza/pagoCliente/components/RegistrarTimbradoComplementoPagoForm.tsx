@@ -14,6 +14,7 @@ import { DateInput } from "@/shared/ui";
 
 import type { LecturaTimbre } from "@/modules/facturacion/api";
 
+import { complementoPagoApi } from "../../api";
 import { AdjuntoCobranzaInput } from "../../cobranzaFactura/components/AdjuntoCobranzaInput";
 
 const FOLIO_FISCAL_REGEX =
@@ -26,6 +27,9 @@ function aplicarMascaraFolio(crudo: string): string {
 }
 
 interface Props {
+  /** Petición del usuario (2026-12-02): para poder validar el XML cargado contra lo
+   *  que el sistema ya tiene capturado de ESTE pago (`complementoPagoApi.validarXml`). */
+  pagoId: string;
   submitting?: boolean;
   submitError?: string | null;
   onConfirm: (data: {
@@ -41,6 +45,7 @@ interface Props {
 const hoy = () => new Date().toISOString().slice(0, 10);
 
 export function RegistrarTimbradoComplementoPagoForm({
+  pagoId,
   submitting = false,
   submitError,
   onConfirm,
@@ -52,6 +57,20 @@ export function RegistrarTimbradoComplementoPagoForm({
   const [xmlPath, setXmlPath] = useState<string | null>(null);
   const [pdfPath, setPdfPath] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Petición del usuario (2026-12-02): discrepancias entre el XML cargado y lo que el
+  // sistema ya tiene capturado — SOLO informa, nunca bloquea "Registrar timbrado".
+  const [discrepancias, setDiscrepancias] = useState<string[] | null>(null);
+  const [validando, setValidando] = useState(false);
+
+  const onArchivoParaValidar = (archivo: File) => {
+    setValidando(true);
+    setDiscrepancias(null);
+    complementoPagoApi
+      .validarXml(pagoId, archivo)
+      .then(setDiscrepancias)
+      .catch(() => setDiscrepancias(null))
+      .finally(() => setValidando(false));
+  };
 
   const onXmlTimbreLeido = (resultado: LecturaTimbre | null) => {
     if (!resultado) return;
@@ -148,6 +167,7 @@ export function RegistrarTimbradoComplementoPagoForm({
                   value={xmlPath}
                   onChange={setXmlPath}
                   onArchivoXmlLeidoTimbre={onXmlTimbreLeido}
+                  onArchivoParaValidar={onArchivoParaValidar}
                 />
               </div>
               <div>
@@ -160,6 +180,41 @@ export function RegistrarTimbradoComplementoPagoForm({
                 />
               </div>
             </div>
+            {!validando &&
+              discrepancias !== null &&
+              (discrepancias.length === 0 ? (
+                <div
+                  style={{
+                    background: "var(--green-bg)",
+                    color: "var(--green-text)",
+                    borderRadius: "var(--r)",
+                    padding: "8px 11px",
+                    fontSize: 12,
+                    marginTop: 8,
+                  }}
+                >
+                  ✓ El XML coincide con los datos capturados.
+                </div>
+              ) : (
+                <div
+                  style={{
+                    background: "var(--amber-bg)",
+                    color: "var(--amber-text)",
+                    borderRadius: "var(--r)",
+                    padding: "8px 11px",
+                    fontSize: 12,
+                    marginTop: 8,
+                  }}
+                >
+                  <strong>El XML no coincide en {discrepancias.length} punto(s)</strong> (esto no
+                  bloquea registrar el timbrado, solo avisa):
+                  <ul style={{ margin: "4px 0 0", paddingLeft: 18 }}>
+                    {discrepancias.map((d, i) => (
+                      <li key={i}>{d}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
             {error && <div className="fe">{error}</div>}
           </div>
 

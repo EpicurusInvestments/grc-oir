@@ -191,7 +191,51 @@ export const complementoPagoApi = {
     );
     return data;
   },
+  /** Descarga el archivo plano del Complemento de Pago — HOY es un EJEMPLO/PRUEBA, no
+   *  el layout real del PAC (ADR-301, falta un ejemplo real de producción; ver
+   *  `TimbradoExportPagoEjemplo` en el backend). Devuelve los campos que el PAC
+   *  exigiría y que el sistema todavía no puede llenar (cabecera
+   *  `X-Campos-Faltantes`), mismo patrón que `facturaClienteApi.descargarArchivoPlano`.
+   */
+  async descargarArchivoPlano(pagoId: string, numeroPago: string): Promise<string[]> {
+    const respuesta = await apiClient.get(`${BASE}/pagos/${pagoId}/complemento-pago/archivo-plano`, {
+      responseType: "blob",
+    });
+    const data = respuesta.data;
+    const url = URL.createObjectURL(data as Blob);
+    const enlace = document.createElement("a");
+    enlace.href = url;
+    enlace.download =
+      leerNombreDeContentDisposition(respuesta.headers) ?? `EJEMPLO_PRUEBA_PAGO_${numeroPago}.txt`;
+    document.body.appendChild(enlace);
+    enlace.click();
+    enlace.remove();
+    URL.revokeObjectURL(url);
+
+    const faltantes = String(respuesta.headers["x-campos-faltantes"] ?? "").trim();
+    return faltantes ? faltantes.split(";").map((f) => f.trim()) : [];
+  },
+  /** Compara el XML cargado en "Registrar respuesta del timbrado" contra lo que el
+   *  sistema ya tiene capturado del pago/factura (petición del usuario, 2026-12-02) —
+   *  receptor, forma/fecha/moneda/monto, documentos relacionados. SOLO informa: una
+   *  lista vacía significa que no hay ninguna discrepancia, nunca lanza error. */
+  async validarXml(pagoId: string, archivo: File): Promise<string[]> {
+    const fd = new FormData();
+    fd.append("archivo", archivo);
+    const { data } = await apiClient.post<{ discrepancias: string[] }>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/validar-xml`,
+      fd,
+    );
+    return data.discrepancias;
+  },
 };
+
+/** Extrae `filename="..."` de la cabecera, si el navegador la expone. */
+function leerNombreDeContentDisposition(cabeceras: unknown): string | null {
+  const valor = (cabeceras as Record<string, string> | undefined)?.["content-disposition"];
+  const m = valor?.match(/filename="([^"]+)"/);
+  return m ? m[1] : null;
+}
 
 // ── Adjuntos de Cobranza (comprobante de pago, estado de cuenta, Complemento de Pago) ──
 export type TipoAdjuntoCobranza =
