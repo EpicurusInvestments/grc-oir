@@ -12764,6 +12764,22 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   285,600.00/45,696.00), 27 pruebas en verde entre `FacturaAfiliadoForm.test.tsx`/
   `FacturasAfiliadoPage.test.tsx`, 152 en verde en todo `src/modules/facturacion`,
   `tsc`/`eslint` limpios.
+- **Investigación cerrada sin cambio de código (2026-12-02):** el usuario, tras la
+  corrección #4, reportó con captura que el reparto de una OE de $1,334.00 "está mal" —
+  esperaba que $1,334.00 se tratara como Total (con IVA) y se desglosara hacia abajo
+  (como se hizo en la corrección #2 para Agencia/Vendedor), no que se le sumara 16%
+  encima para llegar a un Total mayor ($1,547.44). Se investigó si el caso era análogo
+  al de Agencia/Vendedor: la comisión de Agencia/Vendedor sale de
+  `OrdenCliente.total * % / 100` (`total` del cliente, confirmado CON IVA) — por eso
+  SÍ había que desglosarla. En cambio `OrdenEstacion.importe_estacion` sale de
+  `spots_facturables * precio_spot` (`orden_estacion.py:1910/2098/2343`), una tarifa por
+  spot, NO del Total de ninguna orden. Se confirmó con el usuario (pregunta explícita)
+  que `precio_spot` se captura SIN IVA, igual que `OrdenCliente.precio_unitario` — por lo
+  tanto `importe_estacion`/`importe_emisora` SÍ son Subtotal limpio por diseño, y
+  sumarles 16% para llegar a `iva_emisora`/`total_emisora` (F1) es correcto. Conclusión:
+  el caso NO es análogo al de Agencia/Vendedor — la pantalla de Afiliado (correcciones
+  #3/#4) ya calcula bien; no se tocó ni F1 (`orden_estacion.py`) ni el form de Afiliado.
+  Se deja este registro para no reabrir la misma duda en una sesión futura.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 
