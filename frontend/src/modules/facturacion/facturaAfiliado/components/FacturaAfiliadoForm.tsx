@@ -173,18 +173,22 @@ export function FacturaAfiliadoForm({
   const subtotalCapturado = Number(watch("monto_factura_afiliado")) || 0;
   const ivaCapturado = Number(watch("iva_factura_afiliado")) || 0;
 
-  // Fix (petición del usuario, homologación con Agencia/Vendedor): cada OI solo trae su
-  // Subtotal (`importe_emisora`), sin un IVA propio por orden — a diferencia de
-  // Agencia/Vendedor, que sí calculan comisión+IVA por orden. El IVA/Total asignados se
-  // PRORRATEAN proporcional al Subtotal asignado vs. el Subtotal capturado de la factura
-  // completa (decisión del usuario, confirmada antes de programar esto).
-  // Fix (bug real reportado con captura): `round2()` en cada paso — una división de
-  // flotantes como ésta casi siempre deja un residuo (`92.16` calculado como
-  // `92.160000000000004`), y sin redondear, la Diferencia de abajo terminaba un
-  // centavo mal ("$441.95" en vez de "$441.96") porque `fmtMoneda` trunca el string a
-  // propósito, no redondea (asume un Decimal ya limpio del backend, no un cálculo de
-  // punto flotante del propio frontend).
-  const ivaAsignado = subtotalCapturado !== 0 ? round2(ivaCapturado * (asignado / subtotalCapturado)) : 0;
+  // Fix (petición del usuario, corregido 2026-12-02 — reportado con captura que seguía
+  // sin cuadrar): cada OE YA trae su propio IVA real (`OrdenEstacion.iva_emisora`,
+  // siempre exactamente 16% de su propio `importe_emisora` — ver
+  // `orden_estacion.py:1914`, `iva_emisora = importe_emisora * IVA_RATE`), así que el
+  // IVA asignado NO se prorratea contra el Subtotal/IVA capturados arriba — eso
+  // distorsionaba el monto real de las órdenes si la factura del afiliado trae
+  // retenciones/exentos (IVA distinto al 16%, el propio hint de abajo lo advierte);
+  // justo ESE caso es el que la Diferencia debe DETECTAR, no esconder prorrateando.
+  // Se calcula directo: 16% del Subtotal asignado (matemáticamente igual a sumar el
+  // `iva_emisora` real de cada OE elegida, porque ese 16% es fijo por diseño del
+  // backend). `round2()`: una multiplicación de flotantes puede dejar un residuo
+  // (`92.16` calculado como `92.160000000000004`), y sin redondear, la Diferencia de
+  // abajo terminaba un centavo mal porque `fmtMoneda` trunca el string a propósito
+  // (asume un Decimal ya limpio del backend, no un cálculo de punto flotante del
+  // propio frontend).
+  const ivaAsignado = round2(asignado * 0.16);
   const totalAsignado = round2(asignado + ivaAsignado);
 
   const m = Number(watch("monto_factura_afiliado") ?? 0);

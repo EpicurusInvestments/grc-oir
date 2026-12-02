@@ -12719,6 +12719,32 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   no cuadran contra el nuevo → aparece el diálogo de confirmación, que antes no se
   disparaba ahí). 152 pruebas en verde en `src/modules/facturacion`, `tsc`/`eslint`
   limpios.
+- **Corrección posterior #3 (2026-12-02, reportado por el usuario con captura: "sigue
+  sin cuadrar" en Afiliado después de la corrección #1): el IVA de Afiliado se
+  prorrateaba cuando en realidad YA existe el dato real.** Al investigar por qué el
+  ejemplo del usuario (una sola OE de $562.90, factura capturada 957.00/153.12) seguía
+  dando una Diferencia de $457.16, se encontró que `OrdenEstacion` (F1) YA persiste
+  `iva_emisora`/`total_emisora` por cada Orden de Estación —
+  `iva_emisora = importe_emisora * IVA_RATE` (`orden_estacion.py:1914`), siempre
+  exactamente 16% — y que el tipo `OrdenEstacionFacturableAfiliado` del combo YA los
+  expone. El prorrateo de la corrección anterior (ADR-300, texto original) partía de una
+  premisa incorrecta ("cada OE solo trae su Subtotal, sin IVA propio") descubierta
+  durante la investigación previa a ADR-300 — nunca se verificó contra el modelo real de
+  F1, solo contra el tipo LOCAL del form (`OrdenSeleccionada`), que en efecto no
+  guardaba el IVA de la OE (aunque el dato SÍ venía en la respuesta del combo). Prorratear
+  contra el Subtotal/IVA capturados además era conceptualmente incorrecto: si la factura
+  del afiliado trae retenciones (IVA real distinto al 16%, caso que el propio hint del
+  formulario ya advertía), el prorrateo distorsionaba el monto real de las órdenes en vez
+  de dejar que la Diferencia detectara ese desajuste de verdad. **Fix:**
+  `ivaAsignado = round2(asignado * 0.16)` directo (matemáticamente idéntico a sumar el
+  `iva_emisora` real de cada OE elegida, porque ese 16% es fijo por diseño del backend) —
+  ya no se consulta el Subtotal/IVA capturados para este cálculo, solo para la
+  Diferencia final. **Verificado:** 5 pruebas actualizadas en `FacturaAfiliadoForm.
+  test.tsx` (nuevos valores IVA/Total — ahora coinciden exacto con `iva_emisora`/
+  `total_emisora` de los fixtures OE_A/OE_B; nuevo conteo de coincidencias de texto; 2
+  de ellas ahora necesitan capturar también el IVA real para que la Diferencia dé 0,
+  antes bastaba el Subtotal porque el IVA se prorrateaba solo). 152 pruebas en verde en
+  `src/modules/facturacion`, `tsc`/`eslint` limpios.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 
