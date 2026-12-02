@@ -33,6 +33,20 @@ export function fmtMoneda(valor: string | null | undefined): string {
   return n < 0 ? texto.replace("$", "$-") : texto;
 }
 
+/** Redondea (SÍ redondea, a diferencia de `fmtMoneda`) un cálculo hecho en JS a
+ * centavos — petición del usuario, bug real reportado con captura: una resta de
+ * flotantes como `957 + 153.12 - 668.16` puede dar `441.9599999999999` en vez de
+ * `441.96`; como `fmtMoneda` trunca el string a propósito (asume un Decimal ya
+ * limpio que viene del backend, ver su docstring), ese residuo se mostraba como
+ * "$441.95" — un centavo de menos. Los cálculos del tablero de totales (Subtotal/
+ * IVA/Total/Diferencia de órdenes asignadas) se hacen en el FRONTEND, a diferencia
+ * del resto de los montos de F2 — por eso necesitan este redondeo antes de
+ * convertirse a string, que los demás montos (ya strings "Decimal" del backend)
+ * nunca necesitan. */
+export function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
 export function fmtPorcentaje(valor: string | null | undefined): string {
   if (valor == null || valor === "") return "—";
   const n = Number(valor);

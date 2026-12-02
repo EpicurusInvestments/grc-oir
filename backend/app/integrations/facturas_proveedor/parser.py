@@ -17,6 +17,7 @@ siempre puede seguir capturando Subtotal/IVA a mano (`ok=False` + `motivo` legib
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree
 
@@ -41,6 +42,7 @@ class ResultadoLecturaCfdi:
     total: Decimal | None = None
     rfc_emisor: str | None = None
     folio: str | None = None
+    fecha: date | None = None
 
 
 def _no_se_pudo_leer(motivo: str) -> ResultadoLecturaCfdi:
@@ -53,6 +55,18 @@ def _decimal(valor: str | None) -> Decimal | None:
     try:
         return Decimal(valor)
     except InvalidOperation:
+        return None
+
+
+def _fecha(valor: str | None) -> date | None:
+    # `Comprobante/@Fecha` es un `dateTime` SAT ("2026-11-30T12:34:56", sin zona) —
+    # solo interesa la parte de fecha para los forms, que capturan "Fecha de la
+    # factura" como fecha simple.
+    if valor is None:
+        return None
+    try:
+        return date.fromisoformat(valor[:10])
+    except ValueError:
         return None
 
 
@@ -90,6 +104,7 @@ def parsear_cfdi(contenido: bytes) -> ResultadoLecturaCfdi:
     emisor = comprobante.find("cfdi:Emisor", ns_map)
     rfc_emisor = emisor.get("Rfc") if emisor is not None else None
     folio = comprobante.get("Folio")
+    fecha = _fecha(comprobante.get("Fecha"))
 
     return ResultadoLecturaCfdi(
         ok=True,
@@ -98,4 +113,5 @@ def parsear_cfdi(contenido: bytes) -> ResultadoLecturaCfdi:
         total=total,
         rfc_emisor=rfc_emisor,
         folio=folio,
+        fecha=fecha,
     )

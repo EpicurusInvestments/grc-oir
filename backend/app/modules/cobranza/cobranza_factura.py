@@ -71,8 +71,8 @@ from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, Query, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
@@ -86,6 +86,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from app.core.config import settings
 from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import ConflictError, DomainError, NotFoundError
 from app.core.security import CurrentUser, requiere_permiso
@@ -294,6 +295,77 @@ class PagoCliente(Base):
         ),
     )
     created_at: Mapped[datetime] = mapped_column(datetime2(), default=datetime.now)
+
+
+class EstatusComplementoPago(StrEnum):
+    """Máquina de estados propia del Complemento de Pago (CFDI tipo "P", ADR-301,
+    petición del usuario) — mismo espíritu que `EstadoFacturacion` de F2: `preparado` =
+    listo para mandarse al timbrado externo; `timbrado` = ya se recibió el folio fiscal
+    de vuelta. El sistema NUNCA timbra (CLAUDE.md §6)."""
+
+    PREPARADO = "preparado"
+    ENVIADO_A_TIMBRADO = "enviado_a_timbrado"
+    TIMBRADO = "timbrado"
+
+
+_ESTADOS_COMPLEMENTO_PAGO_SQL = ", ".join(f"'{e.value}'" for e in EstatusComplementoPago)
+
+
+class ComplementoPago(Base):
+    """Complemento de Pago (CFDI "P") de UN pago "global" a cliente (ADR-301, petición
+    del usuario) — solo aplica a pagos que cubren factura(s) con `metodo_pago_clave ==
+    'PPD'` (Pago en Parcialidades o Diferido). 1:1 con el REPRESENTANTE del grupo de
+    `PagoCliente` (`pago_cliente_id`, la fila con el id más chico — mismo criterio que
+    `PagoGrupoRead`/`PagoClienteService._resolver_grupo`), no con cada fila: un pago
+    múltiple que cubre varias facturas PPD es UN solo CFDI de Pago con varios
+    "Documentos Relacionados", no uno por factura.
+
+    Sin tabla propia de "documentos relacionados": esos datos (folio fiscal, número de
+    parcialidad, saldo anterior/insoluto) se DERIVAN en cada lectura de `PagoCliente`/
+    `CobranzaFactura`/`FacturaCliente` ya existentes (`ComplementoPagoService.
+    _documentos_relacionados`) — mismo criterio que F3 ya usa para `importe_cobrado`/
+    `importe_pendiente_cobro` (derivados, no columnas que puedan desincronizarse).
+    """
+
+    __tablename__ = "complemento_pago"
+    __table_args__ = (
+        CheckConstraint(
+            f"estatus_complemento_pago IN ({_ESTADOS_COMPLEMENTO_PAGO_SQL})",
+            name="ck_complemento_pago_estatus",
+        ),
+    )
+
+    complemento_pago_id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid4)
+    # UNIQUE: un pago global tiene a lo más UN Complemento de Pago.
+    pago_cliente_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey(
+            "pago_cliente.pago_cliente_id",
+            name="fk_complemento_pago_pago_cliente",
+            ondelete="NO ACTION",
+        ),
+        unique=True,
+    )
+    estatus_complemento_pago: Mapped[str] = mapped_column(
+        Unicode(30), default=EstatusComplementoPago.PREPARADO.value
+    )
+    # NULL hasta timbrar; los llena la transición a `timbrado`.
+    folio_fiscal_sat: Mapped[str | None] = mapped_column(Unicode(50), default=None)
+    fecha_timbrado: Mapped[date | None] = mapped_column(fecha_sql(), default=None)
+    serie_timbrado: Mapped[str | None] = mapped_column(Unicode(50), default=None)
+    xml_path: Mapped[str | None] = mapped_column(Unicode(500), default=None)
+    pdf_path: Mapped[str | None] = mapped_column(Unicode(500), default=None)
+
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid(),
+        ForeignKey(
+            "usuario.usuario_id", name="fk_complemento_pago_created_by", ondelete="NO ACTION"
+        ),
+    )
+    created_at: Mapped[datetime] = mapped_column(datetime2(), default=datetime.now)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        datetime2(), default=None, onupdate=datetime.now
+    )
 
 
 # ── Schemas de lectura ────────────────────────────────────────────────────────
@@ -547,6 +619,67 @@ class PagoGrupoDetalleRead(BaseModel):
     estatus_pago: EstatusPago
     #: ADR-286: motivo capturado al cancelar — `None` si el pago sigue vigente.
     motivo_cancelacion: str | None = None
+
+
+# ── Complemento de Pago (ADR-301, petición del usuario) ───────────────────────
+class DocumentoRelacionadoPagoRead(BaseModel):
+    """Una factura PPD cubierta por el pago — "Documento Relacionado" del CFDI de Pago.
+    Todo derivado en el momento de leer (ver docstring de `ComplementoPago`), nunca
+    guardado: si se cancelara/recapturara un pago previo de la misma factura, estos
+    números reflejan siempre el estado real, no una foto vieja."""
+
+    cobranza_id: uuid.UUID
+    numero_factura: str
+    #: `None` si la factura de origen todavía no está timbrada (no hay UUID que mandar
+    #: — se reporta como campo faltante al generar el archivo plano).
+    folio_fiscal_sat: str | None = None
+    numero_parcialidad: int
+    importe_saldo_anterior: Decimal
+    importe_pagado: Decimal
+    importe_saldo_insoluto: Decimal
+
+
+class ElegibilidadComplementoPagoRead(BaseModel):
+    """Para decidir si mostrar el botón "Archivo Plano" en el panel de un pago (ADR-301):
+    elegible solo si NINGUNA fila del grupo está `pagado_en_sistema_externo` y AL MENOS
+    una factura cubierta es PPD (las facturas PUE del mismo pago, si las hay, se
+    excluyen de `documentos_relacionados` — no requieren este CFDI)."""
+
+    elegible: bool
+    documentos_relacionados: list[DocumentoRelacionadoPagoRead]
+
+
+class ComplementoPagoRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    complemento_pago_id: uuid.UUID
+    pago_cliente_id: uuid.UUID
+    estatus_complemento_pago: str
+    folio_fiscal_sat: str | None = None
+    fecha_timbrado: date | None = None
+    serie_timbrado: str | None = None
+    xml_path: str | None = None
+    pdf_path: str | None = None
+
+
+class TimbrarComplementoPagoIn(BaseModel):
+    """Datos que DEVUELVE el timbrador externo — el sistema no los genera (CLAUDE.md §6,
+    "El sistema NUNCA timbra")."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    folio_fiscal_sat: str = Field(min_length=1, max_length=50)
+    fecha_timbrado: date
+    serie_timbrado: str | None = Field(default=None, max_length=50)
+    xml_path: str | None = Field(default=None, max_length=500)
+    pdf_path: str | None = Field(default=None, max_length=500)
+
+    @field_validator("folio_fiscal_sat")
+    @classmethod
+    def _valida_folio_fiscal_sat(cls, v: str) -> str:
+        from app.modules.facturacion.factura_cliente import _valida_folio_fiscal
+
+        return _valida_folio_fiscal(v)
 
 
 # ── Repositorios ──────────────────────────────────────────────────────────────
@@ -1537,6 +1670,194 @@ def get_pago_cliente_service(db: Session = Depends(get_db)) -> PagoClienteServic
     )
 
 
+class ComplementoPagoRepository(BaseRepository[ComplementoPago]):
+    pass
+
+
+class ComplementoPagoService:
+    """Complemento de Pago (CFDI "P", ADR-301, petición del usuario) — mismo patrón
+    anti-corrupción de timbrado que F2 (`FacturaClienteService`): el sistema NUNCA
+    timbra (CLAUDE.md §6), solo prepara el archivo plano y recibe/captura el folio
+    fiscal de vuelta.
+
+    Layout del archivo plano PENDIENTE (petición del usuario, 2026-12-01): a diferencia
+    de la factura normal (V40, reconstruido de un ejemplo real de producción, ADR-048),
+    no existe todavía un ejemplo real del PAC para un CFDI de Pago — construirlo a
+    ciegas desde la especificación del SAT arriesgaba producir un archivo que el PAC
+    rechazara. El resto del flujo (botón, estados, captura de folio fiscal/XML/PDF) SÍ
+    se puede usar ya: lo único pendiente es `archivo_plano()` (ver abajo).
+    """
+
+    def __init__(self, repo: ComplementoPagoRepository) -> None:
+        self._repo = repo
+
+    # ── Resolución del grupo (mismo criterio que `PagoClienteService._resolver_grupo`,
+    # duplicado aquí para no acoplar este servicio a métodos "privados" de otro) ──
+    def _resolver_grupo(self, pago_id: uuid.UUID) -> list[PagoCliente]:
+        pago = self._repo.db.get(PagoCliente, pago_id)
+        if pago is None:
+            raise NotFoundError(
+                "PagoCliente no encontrado.", detalles={"pago_cliente_id": str(pago_id)}
+            )
+        if pago.pago_multiple_id is None:
+            return [pago]
+        return list(
+            self._repo.db.scalars(
+                select(PagoCliente).where(PagoCliente.pago_multiple_id == pago.pago_multiple_id)
+            ).all()
+        )
+
+    def _representante(self, pago_id: uuid.UUID) -> uuid.UUID:
+        """El id del REPRESENTANTE del grupo (el más chico, mismo criterio que
+        `PagoGrupoRead.pago_cliente_id`) — así da igual con cuál fila del grupo se llame
+        cualquier método de este servicio, siempre resuelve al mismo `ComplementoPago`."""
+        return min(p.pago_cliente_id for p in self._resolver_grupo(pago_id))
+
+    def _documentos_relacionados(
+        self, grupo: list[PagoCliente]
+    ) -> list[DocumentoRelacionadoPagoRead]:
+        """Por cada fila PAGADA del grupo cuya factura sea PPD: folio fiscal de esa
+        factura, la parcialidad REAL (posición cronológica entre todos los pagos
+        PAGADOS de esa factura — petición del usuario: no confiar en `numero_pago`,
+        texto libre) y el saldo anterior/insoluto, derivados de `total_factura` y los
+        pagos previos. Las facturas PUE del mismo pago (si las hay) se omiten — no
+        requieren este CFDI."""
+        from app.modules.facturacion.factura_cliente import FacturaCliente
+
+        db = self._repo.db
+        resultado: list[DocumentoRelacionadoPagoRead] = []
+        for p in grupo:
+            if p.cobranza_id is None or p.estatus_pago != EstatusPago.PAGADO.value:
+                continue
+            cobranza = db.get(CobranzaFactura, p.cobranza_id)
+            if cobranza is None:
+                continue
+            factura = db.get(FacturaCliente, cobranza.factura_id)
+            if factura is None or factura.metodo_pago_clave != "PPD":
+                continue
+            pagos_de_la_factura = db.scalars(
+                select(PagoCliente)
+                .where(
+                    PagoCliente.cobranza_id == p.cobranza_id,
+                    PagoCliente.estatus_pago == EstatusPago.PAGADO.value,
+                )
+                .order_by(PagoCliente.fecha_pago_cliente, PagoCliente.created_at)
+            ).all()
+            posicion = next(
+                i
+                for i, x in enumerate(pagos_de_la_factura)
+                if x.pago_cliente_id == p.pago_cliente_id
+            )
+            saldo_anterior = (
+                factura.total_factura
+                - sum((x.monto_aplicado for x in pagos_de_la_factura[:posicion]), Decimal("0"))
+            ).quantize(CENTAVOS)
+            saldo_insoluto = (saldo_anterior - p.monto_aplicado).quantize(CENTAVOS)
+            resultado.append(
+                DocumentoRelacionadoPagoRead(
+                    cobranza_id=p.cobranza_id,
+                    numero_factura=factura.numero_factura,
+                    folio_fiscal_sat=factura.folio_fiscal_sat,
+                    numero_parcialidad=posicion + 1,
+                    importe_saldo_anterior=saldo_anterior,
+                    importe_pagado=p.monto_aplicado,
+                    importe_saldo_insoluto=saldo_insoluto,
+                )
+            )
+        return resultado
+
+    def elegibilidad(self, pago_id: uuid.UUID) -> ElegibilidadComplementoPagoRead:
+        grupo = self._resolver_grupo(pago_id)
+        documentos = self._documentos_relacionados(grupo)
+        # Decisión del usuario: si ALGUNA fila del grupo ya se registró en sistema
+        # externo, no se ofrece el Complemento de Pago para nada del grupo.
+        elegible = bool(documentos) and not any(p.pagado_en_sistema_externo for p in grupo)
+        return ElegibilidadComplementoPagoRead(
+            elegible=elegible, documentos_relacionados=documentos
+        )
+
+    def _get_por_pago(self, pago_id: uuid.UUID) -> ComplementoPago | None:
+        representante = self._representante(pago_id)
+        return self._repo.db.scalar(
+            select(ComplementoPago).where(ComplementoPago.pago_cliente_id == representante)
+        )
+
+    def obtener(self, pago_id: uuid.UUID) -> ComplementoPagoRead:
+        obj = self._get_por_pago(pago_id)
+        if obj is None:
+            raise NotFoundError(
+                "Este pago todavía no tiene un Complemento de Pago preparado.",
+                detalles={"pago_cliente_id": str(pago_id)},
+            )
+        return ComplementoPagoRead.model_validate(obj)
+
+    def crear(self, pago_id: uuid.UUID, usuario: CurrentUser) -> ComplementoPagoRead:
+        elegibilidad = self.elegibilidad(pago_id)
+        if not elegibilidad.elegible:
+            raise ConflictError(
+                "Este pago no es elegible para un Complemento de Pago: no cubre ninguna "
+                "factura PPD (sin contar facturas en sistema externo)."
+            )
+        if self._get_por_pago(pago_id) is not None:
+            raise ConflictError("Este pago ya tiene un Complemento de Pago preparado.")
+        from app.modules.usuarios.lookup import resolver_usuario_id
+
+        db = self._repo.db
+        obj = ComplementoPago(
+            complemento_pago_id=uuid4(),
+            pago_cliente_id=self._representante(pago_id),
+            created_by=resolver_usuario_id(db, usuario.username),
+        )
+        db.add(obj)
+        db.commit()
+        db.refresh(obj)
+        return ComplementoPagoRead.model_validate(obj)
+
+    def archivo_plano(self, pago_id: uuid.UUID) -> tuple[bytes, str, list[str]]:
+        """Pendiente (petición del usuario, 2026-12-01): no hay todavía un ejemplo real
+        del PAC para el layout de un CFDI de Pago — ver docstring de la clase."""
+        raise ConflictError(
+            "Exportación a archivo plano del Complemento de Pago todavía no disponible: "
+            "falta un ejemplo real del PAC para este layout (ver "
+            "docs/modulos/f2-facturacion/f2-facturacion.md, ADR-301). Mientras tanto, "
+            "registra el timbrado a mano con el folio fiscal, XML y PDF que regrese "
+            "el PAC."
+        )
+
+    def enviar_a_timbrado(self, pago_id: uuid.UUID, usuario: CurrentUser) -> ComplementoPagoRead:
+        obj = self._get_por_pago(pago_id)
+        if obj is None:
+            raise NotFoundError("Este pago todavía no tiene un Complemento de Pago preparado.")
+        if obj.estatus_complemento_pago == EstatusComplementoPago.PREPARADO.value:
+            obj.estatus_complemento_pago = EstatusComplementoPago.ENVIADO_A_TIMBRADO.value
+            self._repo.db.commit()
+            self._repo.db.refresh(obj)
+        return ComplementoPagoRead.model_validate(obj)
+
+    def timbrar(
+        self, pago_id: uuid.UUID, input_: TimbrarComplementoPagoIn, usuario: CurrentUser
+    ) -> ComplementoPagoRead:
+        obj = self._get_por_pago(pago_id)
+        if obj is None:
+            raise NotFoundError("Este pago todavía no tiene un Complemento de Pago preparado.")
+        if obj.estatus_complemento_pago != EstatusComplementoPago.TIMBRADO.value:
+            obj.folio_fiscal_sat = input_.folio_fiscal_sat
+            obj.fecha_timbrado = input_.fecha_timbrado
+            obj.serie_timbrado = input_.serie_timbrado
+            if input_.xml_path is not None:
+                obj.xml_path = input_.xml_path
+            if input_.pdf_path is not None:
+                obj.pdf_path = input_.pdf_path
+            obj.estatus_complemento_pago = EstatusComplementoPago.TIMBRADO.value
+            self._repo.db.commit()
+            self._repo.db.refresh(obj)
+        return ComplementoPagoRead.model_validate(obj)
+
+
+def get_complemento_pago_service(db: Session = Depends(get_db)) -> ComplementoPagoService:
+    return ComplementoPagoService(ComplementoPagoRepository(db, ComplementoPago))
+
+
 # ADR-277 (petición del usuario): respuesta de "¿este anunciante tiene adeudo
 # vencido?" — consumida por Ventas al seleccionar el anunciante en el alta de
 # OrdenCliente (alerta) y por `OrdenClienteService` (bloqueo real, ver `orden_cliente.py`).
@@ -1682,6 +2003,89 @@ def cancelar_pago_cliente(
     """ADR-271/286: cancela TODO el pago global (ver `PagoClienteService.cancelar`),
     con motivo obligatorio."""
     svc.cancelar(pago_id, usuario, payload.motivo)
+
+
+# ── Complemento de Pago (ADR-301, petición del usuario) ───────────────────────
+@router_pagos_cliente_por_id.get(
+    "/{pago_id}/complemento-pago/elegibilidad", response_model=ElegibilidadComplementoPagoRead
+)
+def elegibilidad_complemento_pago(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:leer")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ElegibilidadComplementoPagoRead:
+    """Si mostrar el botón "Archivo Plano" (elegible = al menos 1 factura PPD cubierta,
+    sin ninguna fila del grupo en sistema externo) + preview de los "Documentos
+    Relacionados" calculados en vivo."""
+    return svc.elegibilidad(pago_id)
+
+
+@router_pagos_cliente_por_id.get(
+    "/{pago_id}/complemento-pago", response_model=ComplementoPagoRead
+)
+def obtener_complemento_pago(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:leer")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    """404 si este pago todavía no tiene un Complemento de Pago preparado."""
+    return svc.obtener(pago_id)
+
+
+@router_pagos_cliente_por_id.post(
+    "/{pago_id}/complemento-pago", response_model=ComplementoPagoRead, status_code=201
+)
+def crear_complemento_pago(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    """409 si el pago no es elegible, o si ya tiene uno preparado."""
+    return svc.crear(pago_id, usuario)
+
+
+@router_pagos_cliente_por_id.get("/{pago_id}/complemento-pago/archivo-plano")
+def descargar_archivo_plano_complemento_pago(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:leer")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> Response:
+    """409 por ahora SIEMPRE: pendiente un ejemplo real del PAC para este layout (ver
+    `ComplementoPagoService.archivo_plano`, ADR-301)."""
+    contenido, nombre, faltantes = svc.archivo_plano(pago_id)
+    return Response(  # pragma: no cover — inalcanzable hasta que exista el layout real
+        content=contenido,
+        media_type=f"text/plain; charset={settings.timbrado_encoding}",
+        headers={
+            "Content-Disposition": f'attachment; filename="{nombre}"',
+            "X-Campos-Faltantes": "; ".join(faltantes),
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Campos-Faltantes",
+        },
+    )
+
+
+@router_pagos_cliente_por_id.post(
+    "/{pago_id}/complemento-pago/enviar-a-timbrado", response_model=ComplementoPagoRead
+)
+def enviar_a_timbrado_complemento_pago(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    return svc.enviar_a_timbrado(pago_id, usuario)
+
+
+@router_pagos_cliente_por_id.post(
+    "/{pago_id}/complemento-pago/timbrar", response_model=ComplementoPagoRead
+)
+def timbrar_complemento_pago(
+    pago_id: uuid.UUID,
+    payload: TimbrarComplementoPagoIn,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    """Registra la respuesta del PAC (folio fiscal, XML, PDF)."""
+    return svc.timbrar(pago_id, payload, usuario)
 
 
 @router_pagos_cliente_por_id.get("/no-asignados", response_model=Page[PagoClienteRead])

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from app.integrations.almacenamiento.documentos import EXTENSIONES_ADJUNTO_FACTURACION
 from app.shared.adjuntos_router import build_adjuntos_router
 
 
@@ -32,11 +33,17 @@ class TipoAdjuntoCobranza(StrEnum):
     COMPROBANTE_PAGO = "comprobante_pago"
     #: Estado de cuenta / soporte del movimiento bancario (`MovimientoBancario.archivo_path`).
     ESTADO_CUENTA = "estado_cuenta"
+    #: XML del CFDI de Pago devuelto por el PAC (`ComplementoPago.xml_path`, ADR-301).
+    COMPLEMENTO_PAGO_XML = "complemento_pago_xml"
+    #: PDF impreso del Complemento de Pago (`ComplementoPago.pdf_path`, ADR-301).
+    COMPLEMENTO_PAGO_PDF = "complemento_pago_pdf"
 
 
 _PREFIJOS: dict[TipoAdjuntoCobranza, str] = {
     TipoAdjuntoCobranza.COMPROBANTE_PAGO: "cobranza/pagos/comprobante/",
     TipoAdjuntoCobranza.ESTADO_CUENTA: "cobranza/bancario/estado_cuenta/",
+    TipoAdjuntoCobranza.COMPLEMENTO_PAGO_XML: "cobranza/pagos/complemento/xml/",
+    TipoAdjuntoCobranza.COMPLEMENTO_PAGO_PDF: "cobranza/pagos/complemento/pdf/",
 }
 
 router = build_adjuntos_router(
@@ -47,4 +54,9 @@ router = build_adjuntos_router(
     permiso_descargar="cobranza:leer",
     content_disposition="attachment",
     quitar_prefijo_uuid_en_descarga=True,
+    # ADR-301: el Complemento de Pago necesita subir XML (el CFDI que regresa el PAC),
+    # igual que F2 ya permite para su propio `cfdi_xml` — mismo criterio, se amplía a
+    # TODO el router (los otros 2 tipos ya aceptaban PDF/imagen/Office; XML de más no
+    # rompe nada, el backend sigue validando magic bytes).
+    extensiones_permitidas=EXTENSIONES_ADJUNTO_FACTURACION,
 )

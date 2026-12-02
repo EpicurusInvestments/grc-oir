@@ -11,12 +11,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { facturaAfiliadoApi, facturaAgenciaApi, facturaVendedorApi } from "@/modules/facturacion/api";
+import { ApiRequestError } from "@/shared/lib/apiClient";
 
 import {
   afiliadosInfo,
   agenciasInfo,
   anunciantesInfo,
   cobranzaFacturaApi,
+  complementoPagoApi,
   facturaClienteResumen,
   facturasAfiliadoInfo,
   facturasAfiliadoPagables,
@@ -41,6 +43,7 @@ import type {
   PagoClienteCreate,
   PagoMultipleCreate,
   RequisicionUpdate,
+  TimbrarComplementoPagoInput,
 } from "./types";
 
 const K_COBRANZA = "cobranza:facturas";
@@ -174,6 +177,62 @@ export function useCancelarPago() {
       qc.invalidateQueries({ queryKey: [K_FACTURACION_CLIENTES] });
       qc.invalidateQueries({ queryKey: [K_ORDENES] });
     },
+  });
+}
+
+// ── Complemento de Pago (CFDI "P", ADR-301, petición del usuario) ─────────────
+const K_COMPLEMENTO_PAGO = "cobranza:complemento-pago";
+
+/** Si mostrar el botón "Archivo Plano" + preview de los "Documentos Relacionados"
+ *  calculados en vivo — se recalcula fresco en cada montaje (sin `staleTime` propio),
+ *  mismo criterio que el resto del módulo. */
+export function useElegibilidadComplementoPago(pagoId: string | null) {
+  return useQuery({
+    queryKey: [K_COMPLEMENTO_PAGO, "elegibilidad", pagoId],
+    queryFn: () => complementoPagoApi.elegibilidad(pagoId as string),
+    enabled: pagoId != null,
+  });
+}
+
+/** `null` (no 404 propagado) si este pago todavía no tiene un Complemento de Pago
+ *  preparado — la pantalla usa eso para decidir qué botón mostrar. */
+export function useComplementoPago(pagoId: string | null) {
+  return useQuery({
+    queryKey: [K_COMPLEMENTO_PAGO, "get", pagoId],
+    queryFn: async () => {
+      try {
+        return await complementoPagoApi.obtener(pagoId as string);
+      } catch (e) {
+        if (e instanceof ApiRequestError && e.status === 404) return null;
+        throw e;
+      }
+    },
+    enabled: pagoId != null,
+  });
+}
+
+export function useCrearComplementoPago() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (pagoId: string) => complementoPagoApi.crear(pagoId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
+  });
+}
+
+export function useEnviarATimbradoComplementoPago() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (pagoId: string) => complementoPagoApi.enviarATimbrado(pagoId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
+  });
+}
+
+export function useTimbrarComplementoPago() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pagoId, data }: { pagoId: string; data: TimbrarComplementoPagoInput }) =>
+      complementoPagoApi.timbrar(pagoId, data),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
   });
 }
 

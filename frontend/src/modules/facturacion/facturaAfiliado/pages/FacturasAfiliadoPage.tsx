@@ -486,7 +486,7 @@ export function FacturasAfiliadoPage() {
             setSubmitError(null);
           }}
         >
-          <i className="pi pi-plus" aria-hidden="true" /> Nueva factura
+          <i className="pi pi-plus" aria-hidden="true" /> Recibir factura
         </button>
       </div>
 

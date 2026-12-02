@@ -40,6 +40,7 @@ def test_parsear_cfdi_de_ejemplo_extrae_subtotal_iva_total_rfc_folio() -> None:
     assert str(r.total) == "1110.12"
     assert r.rfc_emisor == "PBA260101XX1"
     assert r.folio == "0071"
+    assert r.fecha.isoformat() == "2026-11-24"
 
 
 def test_parsear_cfdi_xml_no_es_comprobante_regresa_ok_false_sin_excepcion() -> None:
@@ -65,6 +66,7 @@ def test_parsear_cfdi_sin_impuestos_trasladados_precarga_iva_en_cero() -> None:
     r = parsear_cfdi(xml)
     assert r.ok
     assert str(r.iva) == "0"
+    assert r.fecha is None
 
 
 # ══════════════════════════════════════════════════════════════════════════════════
@@ -87,6 +89,7 @@ def test_endpoint_lee_el_xml_de_ejemplo(api) -> None:  # type: ignore[no-untyped
     assert body["subtotal"] == "957.00"
     assert body["iva"] == "153.12"
     assert body["rfc_emisor"] == "PBA260101XX1"
+    assert body["fecha"] == "2026-11-24"
 
 
 def test_endpoint_xml_no_cfdi_regresa_200_ok_false_no_bloquea(api) -> None:  # type: ignore[no-untyped-def]

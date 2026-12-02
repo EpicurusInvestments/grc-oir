@@ -246,6 +246,10 @@ describe("FacturasAfiliadoPage — rediseño del detalle", () => {
     await screen.findByText("Editar factura de afiliado");
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar cambios" }));
+    // El Subtotal/IVA capturados (334904.00/53584.64) no cuadran con las OI asignadas
+    // (264384.00 entre las 2) — aparece el diálogo de confirmación antes de guardar
+    // (fix: avisar si los totales no cuadran).
+    fireEvent.click(await screen.findByRole("button", { name: "Guardar de todos modos" }));
 
     await waitFor(() => expect(actualizarMock).toHaveBeenCalledTimes(1));
     const [id, payload] = actualizarMock.mock.calls[0];
