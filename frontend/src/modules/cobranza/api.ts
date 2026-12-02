@@ -20,6 +20,8 @@ import type {
   AnuncianteInfo,
   CobranzaFactura,
   CobranzaFacturaUpdate,
+  ComplementoPago,
+  ElegibilidadComplementoPago,
   EstatusRequisicion,
   FacturaAfiliadoInfo,
   FacturaAgenciaInfo,
@@ -37,6 +39,7 @@ import type {
   Requisicion,
   RequisicionCreate,
   RequisicionUpdate,
+  TimbrarComplementoPagoInput,
   VendedorInfo,
 } from "./types";
 
@@ -150,8 +153,52 @@ export const pagoClienteApi = {
   },
 };
 
-// ── Adjuntos de Cobranza (comprobante de pago, estado de cuenta) ──────────────
-export type TipoAdjuntoCobranza = "comprobante_pago" | "estado_cuenta";
+// ── Complemento de Pago (CFDI "P", ADR-301, petición del usuario) ─────────────
+export const complementoPagoApi = {
+  /** Si mostrar el botón "Archivo Plano" + preview de los "Documentos Relacionados"
+   *  calculados en vivo (nunca guardados). */
+  async elegibilidad(pagoId: string) {
+    const { data } = await apiClient.get<ElegibilidadComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/elegibilidad`,
+    );
+    return data;
+  },
+  /** 404 si este pago todavía no tiene un Complemento de Pago preparado. */
+  async obtener(pagoId: string) {
+    const { data } = await apiClient.get<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago`,
+    );
+    return data;
+  },
+  /** 409 si el pago no es elegible, o si ya tiene uno preparado. */
+  async crear(pagoId: string) {
+    const { data } = await apiClient.post<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago`,
+    );
+    return data;
+  },
+  async enviarATimbrado(pagoId: string) {
+    const { data } = await apiClient.post<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/enviar-a-timbrado`,
+    );
+    return data;
+  },
+  /** Registra la respuesta del PAC (folio fiscal, XML, PDF). */
+  async timbrar(pagoId: string, payload: TimbrarComplementoPagoInput) {
+    const { data } = await apiClient.post<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/timbrar`,
+      payload,
+    );
+    return data;
+  },
+};
+
+// ── Adjuntos de Cobranza (comprobante de pago, estado de cuenta, Complemento de Pago) ──
+export type TipoAdjuntoCobranza =
+  | "comprobante_pago"
+  | "estado_cuenta"
+  | "complemento_pago_xml"
+  | "complemento_pago_pdf";
 
 export interface AdjuntoCobranzaSubido {
   ref: string;

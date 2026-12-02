@@ -37,18 +37,25 @@ import {
   useAsignarPago,
   useCancelarPago,
   useCobranzaFacturas,
+  useComplementoPago,
+  useCrearComplementoPago,
   useCrearPagoNoAsignado,
+  useElegibilidadComplementoPago,
+  useEnviarATimbradoComplementoPago,
   useGruposPagoCliente,
   useNoAsignados,
   usePagoGrupoDetalle,
+  useTimbrarComplementoPago,
 } from "../../hooks";
 import {
+  ESTATUS_COMPLEMENTO_PAGO_LABEL,
   ESTATUS_PAGO_LABEL,
   type PagoClienteConCobranza,
   type PagoClienteCreate,
   type PagoGrupo,
 } from "../../types";
 import { PagoSinAsignarForm } from "../components/PagoSinAsignarForm";
+import { RegistrarTimbradoComplementoPagoForm } from "../components/RegistrarTimbradoComplementoPagoForm";
 
 type Orden = "fecha_referencia" | "fecha_cantidad";
 
@@ -99,6 +106,16 @@ export function PagosClientePage() {
   const detalleGrupo = usePagoGrupoDetalle(
     selected?.tipo === "grupo" ? selected.data.pago_cliente_id : null,
   );
+
+  // ADR-301 (petición del usuario): Complemento de Pago (CFDI "P") del pago seleccionado.
+  const pagoIdSeleccionado = selected?.tipo === "grupo" ? selected.data.pago_cliente_id : null;
+  const elegibilidadComplemento = useElegibilidadComplementoPago(pagoIdSeleccionado);
+  const complemento = useComplementoPago(pagoIdSeleccionado);
+  const crearComplemento = useCrearComplementoPago();
+  const enviarATimbradoComplemento = useEnviarATimbradoComplementoPago();
+  const timbrarComplemento = useTimbrarComplementoPago();
+  const [registrandoTimbradoComplemento, setRegistrandoTimbradoComplemento] = useState(false);
+  const [errorComplemento, setErrorComplemento] = useState<string | null>(null);
   const anunciantes = useAnunciantesInfo();
   const anuncianteMap = useMemo(
     () => new Map((anunciantes.data ?? []).map((a) => [a.anunciante_id, a])),
@@ -567,6 +584,106 @@ export function PagosClientePage() {
             </>
           )}
 
+          {/* ADR-301 (petición del usuario): Complemento de Pago — solo si el pago NO
+              está cancelado y cubre al menos 1 factura PPD (o ya tiene uno preparado). */}
+          {selected.data.estatus_pago !== "cancelado" &&
+            (elegibilidadComplemento.data?.elegible || complemento.data) && (
+              <>
+                <div className="sec">Complemento de Pago</div>
+                {elegibilidadComplemento.data?.documentos_relacionados.map((d) => (
+                  <div
+                    key={d.cobranza_id}
+                    style={{
+                      border: "1px solid var(--border)",
+                      borderRadius: "var(--r)",
+                      padding: "9px 12px",
+                      marginBottom: 6,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <span className="mono" style={{ fontWeight: 600 }}>{d.numero_factura}</span>
+                      <span className="mono" style={{ fontWeight: 600 }}>{fmtMoneda(d.importe_pagado)}</span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text3)", display: "flex", justifyContent: "space-between" }}>
+                      <span>Parcialidad {d.numero_parcialidad}</span>
+                      <span>
+                        Saldo anterior {fmtMoneda(d.importe_saldo_anterior)} · insoluto{" "}
+                        {fmtMoneda(d.importe_saldo_insoluto)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+                {complemento.data && (
+                  <>
+                    <div className="fl">Estatus</div>
+                    <div className="fv">
+                      <span className="badge b-amber">
+                        {ESTATUS_COMPLEMENTO_PAGO_LABEL[complemento.data.estatus_complemento_pago]}
+                      </span>
+                    </div>
+                    {complemento.data.folio_fiscal_sat && (
+                      <>
+                        <div className="fl">Folio fiscal</div>
+                        <div className="fv mono" style={{ fontSize: 11 }}>
+                          {complemento.data.folio_fiscal_sat}
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                  {!complemento.data && elegibilidadComplemento.data?.elegible && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={crearComplemento.isPending}
+                      title="Prepara el Complemento de Pago para timbrarlo (el archivo plano real está pendiente de un ejemplo del PAC)"
+                      onClick={() => {
+                        setErrorComplemento(null);
+                        crearComplemento.mutate(pagoIdSeleccionado as string, {
+                          onError: (e) => setErrorComplemento(mensajeDeError(e)),
+                        });
+                      }}
+                    >
+                      <i className="pi pi-download" aria-hidden="true" /> Archivo Plano
+                    </button>
+                  )}
+                  {complemento.data?.estatus_complemento_pago === "preparado" && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={enviarATimbradoComplemento.isPending}
+                      onClick={() => {
+                        setErrorComplemento(null);
+                        enviarATimbradoComplemento.mutate(pagoIdSeleccionado as string, {
+                          onError: (e) => setErrorComplemento(mensajeDeError(e)),
+                        });
+                      }}
+                    >
+                      Marcar enviada a timbrado →
+                    </button>
+                  )}
+                  {complemento.data?.estatus_complemento_pago === "enviado_a_timbrado" && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => {
+                        setErrorComplemento(null);
+                        setRegistrandoTimbradoComplemento(true);
+                      }}
+                    >
+                      Registrar respuesta del timbrado →
+                    </button>
+                  )}
+                </div>
+                {errorComplemento && (
+                  <div className="state-msg error" style={{ textAlign: "left", marginTop: 8 }}>
+                    {errorComplemento}
+                  </div>
+                )}
+              </>
+            )}
+
           <div style={{ marginTop: 14 }}>
             <button
               type="button"
@@ -607,6 +724,22 @@ export function PagosClientePage() {
           setRepartiendoHuerfano(null);
           setSelected(null);
         }}
+      />
+    );
+  }
+
+  if (registrandoTimbradoComplemento && pagoIdSeleccionado) {
+    return (
+      <RegistrarTimbradoComplementoPagoForm
+        submitting={timbrarComplemento.isPending}
+        submitError={timbrarComplemento.error ? mensajeDeError(timbrarComplemento.error) : null}
+        onCancel={() => setRegistrandoTimbradoComplemento(false)}
+        onConfirm={(data) =>
+          timbrarComplemento.mutate(
+            { pagoId: pagoIdSeleccionado, data },
+            { onSuccess: () => setRegistrandoTimbradoComplemento(false) },
+          )
+        }
       />
     );
   }

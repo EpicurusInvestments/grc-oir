@@ -458,3 +458,56 @@ export interface OrdenInfo {
   vendedor_principal_id: string;
   total: string;
 }
+
+// ── Complemento de Pago (CFDI "P", ADR-301, petición del usuario) ─────────────
+export const ESTATUS_COMPLEMENTO_PAGO = [
+  "preparado",
+  "enviado_a_timbrado",
+  "timbrado",
+] as const;
+export type EstatusComplementoPago = (typeof ESTATUS_COMPLEMENTO_PAGO)[number];
+
+export const ESTATUS_COMPLEMENTO_PAGO_LABEL: Record<EstatusComplementoPago, string> = {
+  preparado: "Preparado",
+  enviado_a_timbrado: "Enviado a timbrado",
+  timbrado: "Timbrado",
+};
+
+/** Una factura PPD cubierta por el pago — "Documento Relacionado" del CFDI de Pago.
+ *  Todo calculado por el backend en cada lectura, nunca guardado. */
+export interface DocumentoRelacionadoPago {
+  cobranza_id: string;
+  numero_factura: string;
+  /** `null` si la factura de origen todavía no está timbrada. */
+  folio_fiscal_sat: string | null;
+  numero_parcialidad: number;
+  importe_saldo_anterior: string;
+  importe_pagado: string;
+  importe_saldo_insoluto: string;
+}
+
+/** Para decidir si mostrar el botón "Archivo Plano" en el panel de un pago. */
+export interface ElegibilidadComplementoPago {
+  elegible: boolean;
+  documentos_relacionados: DocumentoRelacionadoPago[];
+}
+
+export interface ComplementoPago {
+  complemento_pago_id: string;
+  pago_cliente_id: string;
+  estatus_complemento_pago: EstatusComplementoPago;
+  folio_fiscal_sat: string | null;
+  fecha_timbrado: string | null;
+  serie_timbrado: string | null;
+  xml_path: string | null;
+  pdf_path: string | null;
+}
+
+/** Datos que DEVUELVE el timbrador externo — el sistema no los genera. */
+export interface TimbrarComplementoPagoInput {
+  folio_fiscal_sat: string;
+  fecha_timbrado: string;
+  serie_timbrado?: string | null;
+  xml_path?: string | null;
+  pdf_path?: string | null;
+}

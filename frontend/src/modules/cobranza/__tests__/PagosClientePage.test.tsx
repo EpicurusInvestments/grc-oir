@@ -23,6 +23,12 @@ const asignarPagoMutate = vi.fn();
 const cobranzasMock = vi.fn();
 const anunciantesMock = vi.fn();
 const crearMultipleMutate = vi.fn();
+// ADR-301: Complemento de Pago.
+const elegibilidadMock = vi.fn();
+const complementoMock = vi.fn();
+const crearComplementoMutate = vi.fn();
+const enviarATimbradoComplementoMutate = vi.fn();
+const timbrarComplementoMutate = vi.fn();
 
 vi.mock("../hooks", () => ({
   useGruposPagoCliente: () => gruposMock(),
@@ -40,6 +46,19 @@ vi.mock("../hooks", () => ({
   // ADR-230: `PagoMultipleForm` (abierto desde "Repartir con Pago Múltiple") usa estos.
   useAgenciasInfo: () => ({ data: [] }),
   useCrearPagoMultiple: () => ({ mutate: crearMultipleMutate, isPending: false, isError: false }),
+  // ADR-301: Complemento de Pago.
+  useElegibilidadComplementoPago: (pagoId: string | null) => elegibilidadMock(pagoId),
+  useComplementoPago: (pagoId: string | null) => complementoMock(pagoId),
+  useCrearComplementoPago: () => ({ mutate: crearComplementoMutate, isPending: false }),
+  useEnviarATimbradoComplementoPago: () => ({
+    mutate: enviarATimbradoComplementoMutate,
+    isPending: false,
+  }),
+  useTimbrarComplementoPago: () => ({
+    mutate: timbrarComplementoMutate,
+    isPending: false,
+    error: null,
+  }),
 }));
 
 const cobranzaBase: CobranzaFactura = {
@@ -148,6 +167,13 @@ describe("PagosClientePage", () => {
     cobranzasMock.mockReset();
     anunciantesMock.mockReset();
     crearMultipleMutate.mockReset();
+    // ADR-301: por default no elegible/sin preparar, para no afectar las pruebas que
+    // no ejercitan el Complemento de Pago.
+    elegibilidadMock.mockReset().mockReturnValue({ data: undefined, isLoading: false });
+    complementoMock.mockReset().mockReturnValue({ data: undefined, isLoading: false });
+    crearComplementoMutate.mockReset();
+    enviarATimbradoComplementoMutate.mockReset();
+    timbrarComplementoMutate.mockReset();
   });
 
   it("la tabla tiene las columnas Fecha/Referencia/Monto/Factura/Estatus", () => {
@@ -514,5 +540,143 @@ describe("PagosClientePage", () => {
       expect.objectContaining({ monto_total_pago: "3000.00", pago_origen_id: "sa-3" }),
       expect.anything(),
     );
+  });
+
+  // ── Complemento de Pago (CFDI "P", ADR-301, petición del usuario) ───────────
+  describe("Complemento de Pago", () => {
+    it("si el pago no es elegible (sin facturas PPD), no muestra la sección", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: false, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+      expect(screen.queryByText("Complemento de Pago")).toBeNull();
+    });
+
+    it("si es elegible, muestra los documentos relacionados y el botón 'Archivo Plano'", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: {
+          elegible: true,
+          documentos_relacionados: [
+            {
+              cobranza_id: "cb-1",
+              numero_factura: "FMEX-1001",
+              folio_fiscal_sat: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
+              numero_parcialidad: 1,
+              importe_saldo_anterior: "1000.00",
+              importe_pagado: "1000.00",
+              importe_saldo_insoluto: "0.00",
+            },
+          ],
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+
+      expect(screen.getByText("Complemento de Pago")).toBeInTheDocument();
+      expect(screen.getByText("FMEX-1001")).toBeInTheDocument();
+      expect(screen.getByText("Parcialidad 1")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Archivo Plano/ })).toBeInTheDocument();
+    });
+
+    it("al hacer clic en 'Archivo Plano', prepara el Complemento de Pago (lo crea)", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: {
+          elegible: true,
+          documentos_relacionados: [
+            {
+              cobranza_id: "cb-1",
+              numero_factura: "FMEX-1001",
+              folio_fiscal_sat: null,
+              numero_parcialidad: 1,
+              importe_saldo_anterior: "1000.00",
+              importe_pagado: "1000.00",
+              importe_saldo_insoluto: "0.00",
+            },
+          ],
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+      fireEvent.click(screen.getByRole("button", { name: /Archivo Plano/ }));
+
+      expect(crearComplementoMutate).toHaveBeenCalledWith(
+        grupoA.pago_cliente_id,
+        expect.anything(),
+      );
+    });
+
+    it("en estatus 'preparado', muestra 'Marcar enviada a timbrado →' en vez de 'Archivo Plano'", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          estatus_complemento_pago: "preparado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+
+      expect(screen.queryByRole("button", { name: /Archivo Plano/ })).toBeNull();
+      const boton = screen.getByRole("button", { name: "Marcar enviada a timbrado →" });
+      fireEvent.click(boton);
+      expect(enviarATimbradoComplementoMutate).toHaveBeenCalledWith(
+        grupoA.pago_cliente_id,
+        expect.anything(),
+      );
+    });
+
+    it("en estatus 'enviado_a_timbrado', el botón abre el formulario de registro", async () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          estatus_complemento_pago: "enviado_a_timbrado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Registrar respuesta del timbrado →" }));
+      expect(await screen.findByText("Registrar respuesta del timbrado")).toBeInTheDocument();
+
+      fireEvent.change(screen.getByPlaceholderText("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"), {
+        target: { value: "11111111222233334444555555555555" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Registrar timbrado" }));
+
+      expect(timbrarComplementoMutate).toHaveBeenCalledWith(
+        {
+          pagoId: grupoA.pago_cliente_id,
+          data: expect.objectContaining({
+            folio_fiscal_sat: "11111111-2222-3333-4444-555555555555",
+          }),
+        },
+        expect.anything(),
+      );
+    });
   });
 });

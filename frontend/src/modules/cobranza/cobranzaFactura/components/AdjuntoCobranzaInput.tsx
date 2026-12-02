@@ -8,6 +8,8 @@ import { useRef, useState } from "react";
 
 import { ApiRequestError } from "@/shared/lib/apiClient";
 
+import { cfdiTimbradoApi, type LecturaTimbre } from "@/modules/facturacion/api";
+
 import { adjuntosCobranzaApi, nombreDeAdjuntoCobranzaRef, type TipoAdjuntoCobranza } from "../../api";
 import {
   ADJUNTO_COBRANZA_ACCEPT,
@@ -22,6 +24,13 @@ interface AdjuntoCobranzaInputProps {
   value: string | null | undefined;
   onChange: (ref: string) => void;
   disabled?: boolean;
+  /** ADR-301 (petición del usuario): al elegir un XML (nunca un PDF), lee el Timbre
+   *  Fiscal Digital (folio fiscal/fecha de timbrado/certificado) en PARALELO a la
+   *  subida — usada por `RegistrarTimbradoComplementoPagoForm.tsx`. Mismo mecanismo
+   *  que `AdjuntoFacturaInput.onArchivoXmlLeidoTimbre` de F2 (endpoint compartido,
+   *  format-agnóstico entre tipos de CFDI). Opcional: sin ella, el campo se comporta
+   *  exactamente como antes. */
+  onArchivoXmlLeidoTimbre?: (resultado: LecturaTimbre | null) => void;
 }
 
 export function AdjuntoCobranzaInput({
@@ -30,6 +39,7 @@ export function AdjuntoCobranzaInput({
   value,
   onChange,
   disabled,
+  onArchivoXmlLeidoTimbre,
 }: AdjuntoCobranzaInputProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [subiendo, setSubiendo] = useState(false);
@@ -54,6 +64,16 @@ export function AdjuntoCobranzaInput({
       );
       if (inputRef.current) inputRef.current.value = "";
       return;
+    }
+
+    // ADR-301: en paralelo a la subida, independiente de ella — un fallo aquí nunca
+    // debe tumbar la subida normal del archivo (se traga el error, `null` sigue
+    // permitiendo capturar a mano).
+    if (tipo.endsWith("_xml") && onArchivoXmlLeidoTimbre) {
+      cfdiTimbradoApi
+        .leer(archivo)
+        .then((r) => onArchivoXmlLeidoTimbre(r.ok ? r : null))
+        .catch(() => onArchivoXmlLeidoTimbre(null));
     }
 
     setSubiendo(true);

@@ -12622,3 +12622,192 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   `filter_definition = '([factura_egreso_id] IS NOT NULL)'`; suite completa de pytest
   en verde (incluye el viaje redondo `downgrade`/`upgrade` de la última migración sobre
   SQLite, `test_migraciones_sqlite.py`).
+
+### ADR-300 — Homologación de Agencia/Vendedor/Afiliado: recepción de facturas de proveedor
+
+- **Estado:** aceptada · **Fecha:** 2026-12-01 (petición del usuario, con capturas de
+  pantalla de las 3 pantallas: diferencias de etiqueta y de comportamiento entre
+  Agencia/Vendedor/Afiliado que no tenían ninguna razón de negocio para existir).
+- **Contexto:** las 3 pantallas de recepción de factura de proveedor
+  (`FacturaAgenciaForm`/`FacturaVendedorForm`/`FacturaAfiliadoForm`) habían evolucionado
+  cada una por su lado (ADR-079/239/240 para Agencia-Vendedor, otro historial para
+  Afiliado) y divergían en textos y en qué tan completo era el resumen de totales de la
+  sección "Asignación a órdenes...", sin que la spec exigiera esa diferencia.
+- **Cambios (frontend, los 3 módulos):**
+  1. Botón de lista "+ Nueva factura" → **"Recibir factura"**
+     (`FacturasAgenciaPage.tsx`/`FacturasVendedorPage.tsx`/`FacturasAfiliadoPage.tsx`).
+  2. El combo de folio (antes "Folio externo" en Agencia/Vendedor, "Folio de la
+     emisora" en Afiliado) dice en los 3 **"Folio de la factura"** — el nombre del
+     campo en el payload no cambia, solo la etiqueta visible.
+  3. Autocarga del XML (`onArchivoXmlLeido`): además de Subtotal/IVA (ya existía),
+     ahora también precarga **folio y fecha** del CFDI en los 3 formularios.
+  4. Nuevo componente compartido `facturacion/components/TableroTotalesAsignacion.tsx`
+     — reemplaza el resumen de totales de la sección "Asignación a órdenes..." en los
+     3 forms con 4 tarjetas: Subtotal/IVA/Total asignados (de las órdenes/OE elegidas)
+     y Diferencia contra el Total de la factura capturado arriba (verde si cuadra,
+     rojo si no). Antes Agencia/Vendedor no tenían ningún resumen ahí y Afiliado solo
+     tenía 2 tarjetas ("Asignado"/"Sin asignar", solo de Subtotal).
+     - Agencia/Vendedor: Subtotal/IVA asignados = la comisión calculada de cada orden
+       elegida + IVA al 16% (mismo cálculo que ya hacían, ahora también mostrado aquí).
+     - Afiliado: cada OE solo trae su propio Subtotal (`importe_emisora`), sin IVA
+       propio por fila — decisión del usuario (confirmada antes de programar): el IVA
+       asignado se **prorratea** proporcional al Subtotal asignado vs. el Subtotal
+       capturado de la factura completa (`ivaAsignado = ivaCapturado * (asignado /
+       subtotalCapturado)`).
+  5. Etiquetas de la sección "Asignación a órdenes...": se quita la etiqueta visual
+     "Derivado" (`FieldTag origin="derivado"`) y el texto genérico "Folio de la Orden
+     Interna" pasa a ser explícito según el tipo de proveedor: Afiliado → **"Folio de
+     la Orden de Transmisión (OT)"**; Agencia/Vendedor → **"Folio de la Orden de
+     Servicio (OS)"**.
+  6. Al guardar (los 3 forms): si el Total de la factura capturado no coincide con el
+     Total asignado (`Math.abs(diferencia) >= 0.01`), aparece un `ConfirmDialog`
+     ("Los totales no cuadran") en vez de guardar directo — "Guardar de todos modos"
+     procede; "Seguir editando" solo cierra el diálogo, deja el formulario abierto tal
+     como estaba. Validación 100% de frontend (el backend nunca exigió que cuadraran).
+- **Cambios (backend):** `parsear_cfdi` (`app/integrations/facturas_proveedor/parser.py`)
+  ahora también extrae `Comprobante/@Fecha` (nuevo campo `fecha: date | None` en
+  `ResultadoLecturaCfdi`); `LecturaCfdiRead`/endpoint `POST /facturacion/cfdi/leer`
+  (`app/modules/facturacion/cfdi.py`) lo expone como `fecha: str | None` (ISO, solo la
+  parte de fecha — el `dateTime` del CFDI no trae zona horaria relevante para esto).
+- **Verificado:** backend — `pytest app/tests/test_facturas_proveedor_cfdi.py` (8/8,
+  incluye la fecha nueva), `ruff`/`mypy` limpios en los archivos tocados, suite completa
+  en verde. Frontend — `tsc --noEmit`/`eslint` limpios; 151 pruebas en verde en
+  `src/modules/facturacion` (actualizadas las que asumían el resumen de 2
+  tarjetas/etiquetas viejas o un guardado directo sin diálogo de confirmación).
+- **Corrección posterior (2026-12-01, reportado por el usuario con captura): la
+  Diferencia del tablero perdía un centavo por residuo de punto flotante.** Caso real:
+  Subtotal/IVA capturados 957.00/153.12, una sola OE de Afiliado asignada por 576.00 —
+  el IVA prorrateado (`153.12 * 576/957`) y la Diferencia resultante dejan un residuo de
+  JS (`92.160000000000004`, `441.9599999999999` en vez de `92.16`/`441.96` exactos);
+  como `fmtMoneda` TRUNCA el string a propósito (asume un `Decimal` ya limpio que viene
+  del backend, no un cálculo de punto flotante hecho en el propio frontend — ver su
+  docstring), el residuo se mostraba truncado como "$441.95", un centavo de menos.
+  Afecta por igual a Agencia/Vendedor (`comisionTotal`/`ivaPreview` = suma/producto de
+  flotantes) aunque no se reportó ahí. **Fix:** nuevo `round2()` en
+  `facturacion/format.ts` (SÍ redondea, a diferencia de `fmtMoneda`) aplicado a todo
+  valor calculado en JS antes de convertirlo a string en los 3 forms (`asignado`/
+  `ivaAsignado`/`totalAsignado`/`diferenciaAsignacion`/`totalPreview` en Afiliado;
+  `comisionTotal`/`ivaPreview`/`totalAsignado`/`diferenciaAsignacion`/`totalPreview` en
+  Agencia/Vendedor) — los montos que YA llegan como string del backend (`comision`/
+  `importe_emisora` de cada orden, antes de sumarlos) no lo necesitan, solo los
+  resultados de sumas/productos/divisiones hechos aquí. Prueba de regresión nueva en
+  `FacturaAfiliadoForm.test.tsx` que reproduce el caso EXACTO reportado (576.00 asignado
+  contra 957.00/153.12 capturados → Diferencia "$441.96", confirmada que falla sin el
+  fix). 152 pruebas en verde en `src/modules/facturacion`, `tsc`/`eslint` limpios.
+- **Corrección posterior #2 (2026-12-02, reportado por el usuario con captura): la
+  comisión de Agencia/Vendedor YA incluye IVA — el tablero le sumaba 16% encima, de
+  más.** `comision_calculada = OrdenCliente.total * porcentaje_comision / 100`
+  (`factura_agencia.py:161`) — "Total de la orden" YA trae el IVA del cliente incluido,
+  así que la comisión resultante TAMBIÉN. El form (desde antes de ADR-300, ADR-239/240)
+  trataba esa comisión como Subtotal LIMPIO y le sumaba 16% encima
+  (`ivaPreview = comisionTotal * 0.16`), inflando el Total asignado por encima de lo que
+  de verdad suman las órdenes elegidas — el caso del usuario: comisión $313.20, el
+  tablero mostraba Total $363.31 en vez de los mismos $313.20 de la orden. Confirmado
+  con el usuario antes de programar (no se asumió): la comisión es un monto YA CON IVA,
+  hay que desglosarla al revés. **Fix:** en Agencia y Vendedor,
+  `subtotalAsignado = comisionTotal / 1.16`, `ivaPreview = comisionTotal - subtotalAsignado`,
+  `totalAsignado = comisionTotal` (tal cual, ya no se le suma `ivaPreview` otra vez — eso
+  lo hubiera contado doble). El `useEffect` que precarga Subtotal/IVA capturados
+  (mientras no esté `tocado`) ahora usa `subtotalAsignado`/`ivaPreview` en vez de
+  `comisionTotal`/el viejo `ivaPreview`. Afiliado no se toca (su IVA ya se prorratea
+  distinto, sin relación con este cálculo). **Verificado:** 7 pruebas actualizadas entre
+  `FacturaAgenciaForm.test.tsx`/`FacturaVendedorForm.test.tsx` (nuevos valores
+  Subtotal/IVA desglosados, nuevo conteo de coincidencias de texto — el "Total
+  CALCULADO" de arriba ahora SÍ reconstruye exacto la comisión cuando nada se tocó a
+  mano, antes no coincidía) + 2 en `FacturasAgenciaPage.test.tsx`/
+  `FacturasVendedorPage.test.tsx` (datos de edición guardados con el criterio viejo ya
+  no cuadran contra el nuevo → aparece el diálogo de confirmación, que antes no se
+  disparaba ahí). 152 pruebas en verde en `src/modules/facturacion`, `tsc`/`eslint`
+  limpios.
+
+### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
+
+- **Estado:** aceptada (parcial — ver "Fuera de alcance") · **Fecha:** 2026-12-01
+  (petición del usuario, "Algo Nuevo": Complementos de Pago para facturas en
+  parcialidades/diferido, mismo espíritu de preparación/timbrado externo que F2).
+- **Contexto:** una factura con `metodo_pago_clave == 'PPD'` (Pago en Parcialidades o
+  Diferido) requiere, por cada pago que recibe, un CFDI de tipo "Pago" (Complemento de
+  Pago/REP) separado — el sistema debía ofrecer prepararlo (mismo patrón anti-corrupción
+  de timbrado que F2: **nunca** timbra, solo prepara y recibe/captura el folio fiscal de
+  vuelta) desde "Pagos recibidos" de F3.
+- **Decisión — entidad y alcance de los datos:**
+  - **`ComplementoPago`** (tabla nueva, `backend/app/modules/cobranza/
+    cobranza_factura.py`): 1:1 con el REPRESENTANTE de un pago "global" (`pago_cliente_id`
+    — mismo criterio que `PagoGrupoRead`/`PagoClienteService._resolver_grupo`: la fila
+    con el id más chico), **no** con cada fila — un pago múltiple que cubre varias
+    facturas PPD es UN solo CFDI de Pago con varios "Documentos Relacionados", no uno
+    por factura. Campos: `estatus_complemento_pago` (`preparado → enviado_a_timbrado →
+    timbrado`, espejo de `EstadoFacturacion`), `folio_fiscal_sat`/`fecha_timbrado`/
+    `serie_timbrado`/`xml_path`/`pdf_path` (llenos solo al timbrar).
+  - **Sin tabla de "documentos relacionados"**: folio fiscal, número de parcialidad,
+    saldo anterior/insoluto se DERIVAN en cada lectura (`ComplementoPagoService.
+    _documentos_relacionados`), mismo criterio que F3 ya usa para
+    `importe_cobrado`/`importe_pendiente_cobro` — nunca se guardan, así que no pueden
+    desincronizarse si se cancela/recaptura un pago previo.
+  - **Número de parcialidad REAL** (decisión del usuario, confirmada antes de
+    programar): NO se confía en `PagoCliente.numero_pago` (texto libre, puede venir mal
+    capturado o vacío) — se cuenta cronológicamente la posición de este pago entre
+    TODOS los pagos `pagado` de esa factura (`fecha_pago_cliente`, `created_at` como
+    desempate), sin importar si se capturaron en lotes distintos de pago múltiple.
+  - **Elegibilidad**: elegible si al menos 1 factura cubierta por el pago es PPD, Y
+    ninguna fila del grupo está `pagado_en_sistema_externo` (decisión del usuario,
+    confirmada antes de programar: si el pago ya se registró en sistema externo, no se
+    ofrece el Complemento de Pago para nada del grupo). Las facturas PUE del mismo pago
+    (si las hay, decisión del usuario) se excluyen de "Documentos Relacionados" — no
+    requieren este CFDI.
+- **Decisión — archivo plano real: FUERA DE ALCANCE de esta ronda (decisión del
+  usuario).** A diferencia de la factura normal (layout V40, reconstruido de un ejemplo
+  real de producción, ADR-048), no existe todavía un ejemplo real del PAC para un CFDI
+  de tipo "Pago" — construirlo a ciegas desde la especificación del SAT (CFDI de Pagos
+  1.0/2.0) arriesgaba producir un archivo que el PAC rechazara o pidiera en otro
+  orden/formato. Decisión explícita del usuario: pausar la construcción del layout real
+  hasta conseguir un ejemplo de producción, y avanzar con el resto del flujo mientras
+  tanto. `ComplementoPagoService.archivo_plano()` rechaza SIEMPRE con 409 (mismo mensaje
+  claro explicando por qué), y el endpoint `GET .../archivo-plano` lo hereda — el botón
+  "Archivo Plano" del frontend, en la práctica, PREPARA el `ComplementoPago` (lo crea en
+  `preparado`) en vez de descargar un archivo; de ahí se puede seguir el flujo completo
+  (enviar a timbrado, registrar folio fiscal/XML/PDF capturados a mano) sin bloquear la
+  operación.
+- **Cambios — backend:**
+  - `backend/app/modules/cobranza/cobranza_factura.py`: modelo `ComplementoPago` +
+    enum `EstatusComplementoPago`; schemas `DocumentoRelacionadoPagoRead`/
+    `ElegibilidadComplementoPagoRead`/`ComplementoPagoRead`/`TimbrarComplementoPagoIn`;
+    servicio `ComplementoPagoService` (resuelve el grupo con la MISMA lógica que
+    `PagoClienteService._resolver_grupo`, duplicada a propósito para no acoplar un
+    servicio a un método "privado" de otro); endpoints nuevos bajo
+    `router_pagos_cliente_por_id`: `GET .../complemento-pago/elegibilidad`,
+    `GET`/`POST .../complemento-pago`, `GET .../complemento-pago/archivo-plano` (409
+    siempre), `POST .../complemento-pago/enviar-a-timbrado`,
+    `POST .../complemento-pago/timbrar`.
+  - `backend/app/modules/cobranza/adjuntos.py`: nuevos tipos
+    `complemento_pago_xml`/`complemento_pago_pdf`; el router de adjuntos de F3 gana
+    soporte de extensión `.xml` para TODO el router (antes solo F2 lo aceptaba para su
+    propio CFDI) — reutiliza `EXTENSIONES_ADJUNTO_FACTURACION`.
+  - Migración `46c08d0e4213`: tabla `complemento_pago` nueva (FK a `pago_cliente`,
+    `UNIQUE` en `pago_cliente_id`, CHECK de estatus) — revisada a mano: el autogenerate
+    también detectó deriva preexistente de índices/tablas de F0 en la BD local, sin
+    relación con este cambio, descartada del archivo final.
+- **Cambios — frontend:** botón "Archivo Plano" en el panel de detalle de "Pagos
+  recibidos" (`PagosClientePage.tsx`), condicionado a la elegibilidad; preview de
+  "Documentos Relacionados" calculados en vivo; botones de estado
+  ("Marcar enviada a timbrado →", "Registrar respuesta del timbrado →");
+  `RegistrarTimbradoComplementoPagoForm.tsx` (mismo patrón que
+  `RegistrarTimbradoForm.tsx` de F2, reutiliza `POST /facturacion/clientes/
+  cfdi-timbrado/leer` — format-agnóstico entre tipos de CFDI — para precargar folio
+  fiscal/fecha al cargar el XML); `AdjuntoCobranzaInput.tsx` gana la misma prop opcional
+  `onArchivoXmlLeidoTimbre` que `AdjuntoFacturaInput` de F2.
+- **Verificado:** backend — 10 pruebas nuevas (`test_f3_04_complemento_pago.py`: factura
+  PPD elegible con 1 documento relacionado, factura PUE no elegible, pago en sistema
+  externo no elegible, pago múltiple con 2 facturas PPD trae 2 documentos, parcialidad
+  real contada entre pagos separados — no el texto libre, crear sobre no-elegible
+  rechaza, crear duplicado rechaza, archivo plano siempre rechaza con 409, flujo
+  completo enviar-a-timbrado + timbrar, obtener sin crear da 404), `ruff`/`mypy` sin
+  errores nuevos (12 preexistentes confirmados sin cambio vía `git stash`), suite
+  completa de backend en verde, viaje redondo de la migración en SQLite. Frontend —
+  `tsc --noEmit`/`eslint` limpios; 5 pruebas nuevas en `PagosClientePage.test.tsx`
+  (sección oculta si no elegible, preview de documentos + botón "Archivo Plano",
+  clic prepara el Complemento, estatus "preparado" ofrece "Marcar enviada a timbrado",
+  estatus "enviado_a_timbrado" abre el formulario y manda el folio fiscal capturado);
+  suite completa de frontend en verde.
+- **Fuera de alcance de esta ronda:** el layout real del archivo plano del PAC para
+  "Pago" (ver arriba — bloqueado por falta de un ejemplo real de producción).
