@@ -12918,3 +12918,16 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   en `PagosClientePage.test.tsx` (botón de crear renombrado, botón de descarga
   aparece/descarga/muestra campos faltantes), 73/73 en `src/modules/cobranza`,
   `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura: faltaban
+  los botones para bajar la factura ya timbrada): el detalle de "Pagos recibidos" no
+  ofrecía descargar el XML/PDF del Complemento de Pago una vez timbrado.** El backend
+  YA los guarda (`ComplementoPago.xml_path`/`pdf_path`, capturados al "Registrar
+  respuesta del timbrado") y ya existe el router genérico de adjuntos de F3
+  (`adjuntosCobranzaApi.ver()`, con soporte de `complemento_pago_xml`/
+  `complemento_pago_pdf` desde el propio ADR-301) — solo faltaba el botón en la
+  pantalla, mismo patrón que `FacturasClientePage.tsx` ya tiene para la factura normal.
+  **Fix:** en `PagosClientePage.tsx`, si `complemento.data.pdf_path`/`xml_path` existen,
+  se muestran "Descargar PDF"/"Descargar XML" junto al folio fiscal. **Verificado:** 1
+  prueba nueva en `PagosClientePage.test.tsx` (estatus "timbrado" con XML/PDF ofrece
+  ambos botones y llama `adjuntosCobranzaApi.ver()` con la ref correcta), 24/24 en ese
+  archivo, 74/74 en `src/modules/cobranza`, `tsc`/`eslint` limpios.

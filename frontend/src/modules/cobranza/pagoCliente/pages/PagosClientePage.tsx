@@ -30,7 +30,7 @@ import { useNavigate } from "react-router-dom";
 import { ApiRequestError } from "@/shared/lib/apiClient";
 import { ConfirmDialog, DetailEmpty, ListDetailLayout, SearchableSelect } from "@/shared/ui";
 
-import { complementoPagoApi } from "../../api";
+import { adjuntosCobranzaApi, complementoPagoApi } from "../../api";
 import { PagoMultipleForm } from "../../cobranzaFactura/components/PagoMultipleForm";
 import { fmtFecha, fmtMoneda, oGuion } from "../../format";
 import {
@@ -656,6 +656,28 @@ export function PagosClientePage() {
                           {complemento.data.folio_fiscal_sat}
                         </div>
                       </>
+                    )}
+                    {(complemento.data.pdf_path || complemento.data.xml_path) && (
+                      <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
+                        {complemento.data.pdf_path && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void adjuntosCobranzaApi.ver(complemento.data!.pdf_path!)}
+                          >
+                            <i className="pi pi-download" aria-hidden="true" /> Descargar PDF
+                          </button>
+                        )}
+                        {complemento.data.xml_path && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => void adjuntosCobranzaApi.ver(complemento.data!.xml_path!)}
+                          >
+                            <i className="pi pi-download" aria-hidden="true" /> Descargar XML
+                          </button>
+                        )}
+                      </div>
                     )}
                   </>
                 )}

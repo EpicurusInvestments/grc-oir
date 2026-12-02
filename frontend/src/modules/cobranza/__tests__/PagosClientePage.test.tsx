@@ -30,9 +30,11 @@ const crearComplementoMutate = vi.fn();
 const enviarATimbradoComplementoMutate = vi.fn();
 const timbrarComplementoMutate = vi.fn();
 const descargarArchivoPlanoComplementoMock = vi.fn();
+const verAdjuntoCobranzaMock = vi.fn();
 
 vi.mock("../api", () => ({
   complementoPagoApi: { descargarArchivoPlano: (...args: unknown[]) => descargarArchivoPlanoComplementoMock(...args) },
+  adjuntosCobranzaApi: { ver: (...args: unknown[]) => verAdjuntoCobranzaMock(...args) },
 }));
 
 vi.mock("../hooks", () => ({
@@ -180,6 +182,7 @@ describe("PagosClientePage", () => {
     enviarATimbradoComplementoMutate.mockReset();
     timbrarComplementoMutate.mockReset();
     descargarArchivoPlanoComplementoMock.mockReset().mockResolvedValue([]);
+    verAdjuntoCobranzaMock.mockReset();
   });
 
   it("la tabla tiene las columnas Fecha/Referencia/Monto/Factura/Estatus", () => {
@@ -677,6 +680,33 @@ describe("PagosClientePage", () => {
         await screen.findByText(/Archivo de EJEMPLO generado, pero INCOMPLETO/),
       ).toBeInTheDocument();
       expect(screen.getByText(/RFC del emisor/)).toBeInTheDocument();
+    });
+
+    it("fix: en estatus 'timbrado' con XML/PDF capturados, ofrece descargarlos", async () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          estatus_complemento_pago: "timbrado",
+          folio_fiscal_sat: "11111111-2222-3333-4444-555555555555",
+          fecha_timbrado: "2026-03-10",
+          serie_timbrado: null,
+          xml_path: "cobranza/complemento-pago/xml/abc.xml",
+          pdf_path: "cobranza/complemento-pago/pdf/abc.pdf",
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+
+      fireEvent.click(screen.getByRole("button", { name: /Descargar PDF/ }));
+      expect(verAdjuntoCobranzaMock).toHaveBeenCalledWith("cobranza/complemento-pago/pdf/abc.pdf");
+      fireEvent.click(screen.getByRole("button", { name: /Descargar XML/ }));
+      expect(verAdjuntoCobranzaMock).toHaveBeenCalledWith("cobranza/complemento-pago/xml/abc.xml");
     });
 
     it("en estatus 'enviado_a_timbrado', el botón abre el formulario de registro", async () => {
