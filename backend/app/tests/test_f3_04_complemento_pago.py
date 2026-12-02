@@ -5,9 +5,10 @@ Pago" de un pago recibido que cubra factura(s) PPD, y recibe/captura el folio fi
 de vuelta — mismo patrón anti-corrupción que ya existe para `FacturaCliente`.
 
 El layout real del archivo plano está PENDIENTE (no hay todavía un ejemplo real del
-PAC para un CFDI de Pago) — `archivo_plano()` siempre rechaza con 409, a propósito;
-el resto del flujo (elegibilidad, crear, enviar a timbrado, registrar folio fiscal) sí
-se prueba completo.
+PAC para un CFDI de Pago) — mientras tanto `archivo_plano()` genera un archivo de
+EJEMPLO/PRUEBA (`TimbradoExportPagoEjemplo`, ADR-301, petición del usuario
+2026-12-02), NO el layout real; el resto del flujo (elegibilidad, crear, enviar a
+timbrado, registrar folio fiscal) se prueba completo.
 """
 
 from __future__ import annotations
@@ -418,7 +419,7 @@ def test_crear_dos_veces_el_mismo_pago_se_rechaza(
     assert r2.status_code == 409, r2.text
 
 
-def test_archivo_plano_rechaza_siempre_layout_pendiente(
+def test_archivo_plano_genera_un_ejemplo_de_prueba_no_el_layout_real(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
     factura_id = _crear_y_timbrar_factura(client, db, cat, "FMEX-1005", "PPD")
@@ -429,8 +430,27 @@ def test_archivo_plano_rechaza_siempre_layout_pendiente(
     r = client.get(
         f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/archivo-plano", headers=_hdr("cxc")
     )
+    assert r.status_code == 200, r.text
+    assert r.headers["content-disposition"].startswith('attachment; filename="EJEMPLO_PRUEBA_PAGO_')
+    cuerpo = r.text
+    assert "EJEMPLO DE PRUEBA, NO ES EL LAYOUT REAL DEL PAC" in cuerpo
+    assert "A1B2C3D4-E5F6-7890-ABCD-EF1234567890" in cuerpo  # IdDocumento = folio fiscal
+    assert "11600.00" in cuerpo
+    # La factura ya está timbrada y el catálogo trae RFC emisor/receptor: no falta nada.
+    assert r.headers["x-campos-faltantes"] == ""
+
+
+def test_archivo_plano_sobre_pago_no_elegible_se_rechaza(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    factura_id = _crear_y_timbrar_factura(client, db, cat, "FMEX-2003", "PUE")
+    cobranza_id = _cobranza_id(client, factura_id)
+    pago_id = _pagar(client, cobranza_id, "11600.00", cat, "2026-03-05")
+
+    r = client.get(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/archivo-plano", headers=_hdr("cxc")
+    )
     assert r.status_code == 409, r.text
-    assert "ejemplo real del PAC" in r.json()["error"]["mensaje"]
 
 
 def test_flujo_completo_enviar_a_timbrado_y_timbrar(

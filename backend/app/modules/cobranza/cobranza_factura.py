@@ -68,7 +68,7 @@ import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Query, Response
@@ -93,6 +93,9 @@ from app.core.security import CurrentUser, requiere_permiso
 from app.shared.base_repository import BaseRepository
 from app.shared.base_service import BaseService
 from app.shared.schemas import ListParams, Page
+
+if TYPE_CHECKING:
+    from app.modules.facturacion.factura_cliente import FacturaCliente
 
 CENTAVOS = Decimal("0.01")
 #: ADR-270: tope del "Ajuste" por renglón del pago múltiple (+/- $10). ADR-273 quitó el
@@ -1680,12 +1683,14 @@ class ComplementoPagoService:
     timbra (CLAUDE.md §6), solo prepara el archivo plano y recibe/captura el folio
     fiscal de vuelta.
 
-    Layout del archivo plano PENDIENTE (petición del usuario, 2026-12-01): a diferencia
-    de la factura normal (V40, reconstruido de un ejemplo real de producción, ADR-048),
-    no existe todavía un ejemplo real del PAC para un CFDI de Pago — construirlo a
-    ciegas desde la especificación del SAT arriesgaba producir un archivo que el PAC
-    rechazara. El resto del flujo (botón, estados, captura de folio fiscal/XML/PDF) SÍ
-    se puede usar ya: lo único pendiente es `archivo_plano()` (ver abajo).
+    Layout del archivo plano DE EJEMPLO, no el real (petición del usuario, 2026-12-01 y
+    2026-12-02): a diferencia de la factura normal (V40, reconstruido de un ejemplo real
+    de producción, ADR-048), no existe todavía un ejemplo real del PAC para un CFDI de
+    Pago — construirlo a ciegas desde la especificación del SAT arriesgaba producir un
+    archivo que el PAC rechazara. Mientras tanto, `archivo_plano()` genera un archivo de
+    EJEMPLO/PRUEBA (`TimbradoExportPagoEjemplo`, ver su docstring) para no dejar el botón
+    sin nada que bajar — en cuanto llegue un ejemplo real, se reemplaza ese adaptador
+    igual que se hizo con la factura normal.
     """
 
     def __init__(self, repo: ComplementoPagoRepository) -> None:
@@ -1716,16 +1721,28 @@ class ComplementoPagoService:
     def _documentos_relacionados(
         self, grupo: list[PagoCliente]
     ) -> list[DocumentoRelacionadoPagoRead]:
+        """Igual que `_documentos_relacionados_resueltos()`, sin la `FacturaCliente` de
+        cada uno — lo que `elegibilidad()` necesita para la pantalla."""
+        return [d for _, d in self._documentos_relacionados_resueltos(grupo)]
+
+    def _documentos_relacionados_resueltos(
+        self, grupo: list[PagoCliente]
+    ) -> list[tuple[FacturaCliente, DocumentoRelacionadoPagoRead]]:
         """Por cada fila PAGADA del grupo cuya factura sea PPD: folio fiscal de esa
         factura, la parcialidad REAL (posición cronológica entre todos los pagos
         PAGADOS de esa factura — petición del usuario: no confiar en `numero_pago`,
         texto libre) y el saldo anterior/insoluto, derivados de `total_factura` y los
         pagos previos. Las facturas PUE del mismo pago (si las hay) se omiten — no
-        requieren este CFDI."""
+        requieren este CFDI.
+
+        Devuelve también la `FacturaCliente` de cada una (no solo el schema): el
+        archivo de ejemplo del Complemento de Pago (`archivo_plano()`) necesita
+        `empresa_facturadora_id`/`moneda_sat`/`rfc_facturacion`, que el schema de
+        pantalla no expone."""
         from app.modules.facturacion.factura_cliente import FacturaCliente
 
         db = self._repo.db
-        resultado: list[DocumentoRelacionadoPagoRead] = []
+        resultado: list[tuple[FacturaCliente, DocumentoRelacionadoPagoRead]] = []
         for p in grupo:
             if p.cobranza_id is None or p.estatus_pago != EstatusPago.PAGADO.value:
                 continue
@@ -1754,14 +1771,17 @@ class ComplementoPagoService:
             ).quantize(CENTAVOS)
             saldo_insoluto = (saldo_anterior - p.monto_aplicado).quantize(CENTAVOS)
             resultado.append(
-                DocumentoRelacionadoPagoRead(
-                    cobranza_id=p.cobranza_id,
-                    numero_factura=factura.numero_factura,
-                    folio_fiscal_sat=factura.folio_fiscal_sat,
-                    numero_parcialidad=posicion + 1,
-                    importe_saldo_anterior=saldo_anterior,
-                    importe_pagado=p.monto_aplicado,
-                    importe_saldo_insoluto=saldo_insoluto,
+                (
+                    factura,
+                    DocumentoRelacionadoPagoRead(
+                        cobranza_id=p.cobranza_id,
+                        numero_factura=factura.numero_factura,
+                        folio_fiscal_sat=factura.folio_fiscal_sat,
+                        numero_parcialidad=posicion + 1,
+                        importe_saldo_anterior=saldo_anterior,
+                        importe_pagado=p.monto_aplicado,
+                        importe_saldo_insoluto=saldo_insoluto,
+                    ),
                 )
             )
         return resultado
@@ -1814,14 +1834,63 @@ class ComplementoPagoService:
         return ComplementoPagoRead.model_validate(obj)
 
     def archivo_plano(self, pago_id: uuid.UUID) -> tuple[bytes, str, list[str]]:
-        """Pendiente (petición del usuario, 2026-12-01): no hay todavía un ejemplo real
-        del PAC para el layout de un CFDI de Pago — ver docstring de la clase."""
-        raise ConflictError(
-            "Exportación a archivo plano del Complemento de Pago todavía no disponible: "
-            "falta un ejemplo real del PAC para este layout (ver "
-            "docs/modulos/f2-facturacion/f2-facturacion.md, ADR-301). Mientras tanto, "
-            "registra el timbrado a mano con el folio fiscal, XML y PDF que regrese "
-            "el PAC."
+        """Genera el archivo de EJEMPLO/PRUEBA del Complemento de Pago (petición del
+        usuario, 2026-12-02): todavía no hay un ejemplo real del PAC para el layout de
+        un CFDI de Pago (ver `adapter_ejemplo_rep.py`), así que `get_timbrado_export_pago()`
+        regresa un adaptador que NO es el layout real — sirve para probar el flujo
+        completo mientras llega un ejemplo real de producción (mismo criterio que la
+        factura normal ya resolvió, ADR-048)."""
+        from app.integrations.timbrado import get_timbrado_export_pago
+        from app.integrations.timbrado.port import DatosPagoTimbrado, DocumentoRelacionadoTimbrado
+        from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
+
+        grupo = self._resolver_grupo(pago_id)
+        documentos_resueltos = self._documentos_relacionados_resueltos(grupo)
+        if not documentos_resueltos:
+            raise ConflictError(
+                "Este pago no es elegible para un Complemento de Pago: no cubre "
+                "ninguna factura PPD (sin contar facturas en sistema externo)."
+            )
+        representante = self._repo.db.get(PagoCliente, self._representante(pago_id))
+        assert representante is not None  # _resolver_grupo ya lo validó
+        primera_factura = documentos_resueltos[0][0]
+        emisor = self._repo.db.get(EmpresaFacturadora, primera_factura.empresa_facturadora_id)
+
+        datos = DatosPagoTimbrado(
+            numero_pago=(
+                representante.referencia_pago
+                or representante.numero_pago
+                or str(representante.pago_cliente_id)
+            ),
+            fecha_pago=representante.fecha_pago_cliente,
+            forma_pago_clave=representante.forma_pago_clave,
+            moneda=primera_factura.moneda_sat or "MXN",
+            monto_total=sum(
+                (d.importe_pagado for _, d in documentos_resueltos), Decimal("0")
+            ).quantize(CENTAVOS),
+            emisor_nombre=emisor.nombre_empresa if emisor else "",
+            emisor_rfc=emisor.rfc_empresa if emisor else "",
+            receptor_nombre=primera_factura.razon_social_facturacion,
+            receptor_rfc=primera_factura.rfc_facturacion,
+            documentos=tuple(
+                DocumentoRelacionadoTimbrado(
+                    numero_factura=d.numero_factura,
+                    folio_fiscal_sat=d.folio_fiscal_sat,
+                    serie=None,
+                    moneda=factura.moneda_sat or "MXN",
+                    numero_parcialidad=d.numero_parcialidad,
+                    importe_saldo_anterior=d.importe_saldo_anterior,
+                    importe_pagado=d.importe_pagado,
+                    importe_saldo_insoluto=d.importe_saldo_insoluto,
+                )
+                for factura, d in documentos_resueltos
+            ),
+        )
+        exportador = get_timbrado_export_pago()
+        return (
+            exportador.exportar(datos),
+            exportador.nombre_archivo(datos),
+            exportador.campos_faltantes(datos),
         )
 
     def enviar_a_timbrado(self, pago_id: uuid.UUID, usuario: CurrentUser) -> ComplementoPagoRead:
@@ -2050,10 +2119,11 @@ def descargar_archivo_plano_complemento_pago(
     usuario: CurrentUser = Depends(requiere_permiso("cobranza:leer")),
     svc: ComplementoPagoService = Depends(get_complemento_pago_service),
 ) -> Response:
-    """409 por ahora SIEMPRE: pendiente un ejemplo real del PAC para este layout (ver
-    `ComplementoPagoService.archivo_plano`, ADR-301)."""
+    """Archivo de EJEMPLO/PRUEBA, no el layout real del PAC todavía (ver
+    `ComplementoPagoService.archivo_plano`, ADR-301). 409 si el pago no cubre ninguna
+    factura PPD."""
     contenido, nombre, faltantes = svc.archivo_plano(pago_id)
-    return Response(  # pragma: no cover — inalcanzable hasta que exista el layout real
+    return Response(
         content=contenido,
         media_type=f"text/plain; charset={settings.timbrado_encoding}",
         headers={

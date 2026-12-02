@@ -12882,3 +12882,39 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   suite completa de frontend en verde.
 - **Fuera de alcance de esta ronda:** el layout real del archivo plano del PAC para
   "Pago" (ver arriba — bloqueado por falta de un ejemplo real de producción).
+- **Corrección posterior (2026-12-02, reportado por el usuario: "le das clic y no lo
+  baja"): el botón "Archivo Plano" no descargaba nada — solo preparaba el
+  `ComplementoPago`.** `archivo_plano()` rechazaba SIEMPRE con 409 (decisión original
+  de este ADR) y el frontend nunca tenía un botón que de verdad llamara al endpoint de
+  descarga — el ícono de "Archivo Plano" engañaba, el clic solo creaba el registro.
+  Petición explícita del usuario al explicárselo: generar un archivo de EJEMPLO/PRUEBA
+  mientras llega el ejemplo real del PAC, para no dejar el botón sin nada que bajar.
+  **Fix:** nuevo adaptador `TimbradoExportPagoEjemplo`
+  (`app/integrations/timbrado/adapter_ejemplo_rep.py`) — construido desde los nodos
+  CFDI «Pagos 2.0» que documenta el SAT (`Pago`/`DoctoRelacionado`), **no** de un
+  ejemplo real de este PAC; el archivo lleva un banner explícito marcándolo como
+  EJEMPLO/PRUEBA y el nombre `EJEMPLO_PRUEBA_PAGO_*.txt`. Nuevo puerto
+  `TimbradoExportPagoPort`/`DatosPagoTimbrado`/`DocumentoRelacionadoTimbrado` en
+  `port.py` (mismo patrón anti-corrupción que `TimbradoExportPort` de factura) y
+  `get_timbrado_export_pago()` en `__init__.py` como único punto de selección — en
+  cuanto llegue el ejemplo real, se reemplaza ahí, igual que ya se hizo con la factura
+  (ADR-048). `ComplementoPagoService.archivo_plano()` ahora arma `DatosPagoTimbrado`
+  (emisor desde `EmpresaFacturadora` de la primera factura relacionada, receptor desde
+  `FacturaCliente.rfc_facturacion`/`razon_social_facturacion`, un `DoctoRelacionado`
+  por factura PPD cubierta) y lo exporta; sigue rechazando con 409 solo si el pago no
+  cubre ninguna factura PPD (sin cambio ahí). `_documentos_relacionados()` se separó en
+  `_documentos_relacionados_resueltos()` (con la `FacturaCliente` de cada una) +
+  wrapper delgado para la pantalla, sin cambiar lo que ya consumía `elegibilidad()`.
+  Frontend: el botón viejo se reparte en dos — "Preparar Complemento de Pago" (crea el
+  registro, antes decía "Archivo Plano" sin bajar nada) y, en cuanto existe el
+  Complemento, "Archivo Plano (ejemplo)" (si descarga, con el mismo aviso de campos
+  faltantes que ya usa `FacturasClientePage.tsx` para la factura normal, y el
+  recordatorio de que es un ejemplo en el banner de éxito). **Verificado:** backend —
+  2 pruebas reescritas en `test_f3_04_complemento_pago.py` (ya no se prueba "rechaza
+  siempre"; se prueba que genera el archivo con el folio fiscal/monto reales y que
+  sigue rechazando 409 si el pago no es elegible), 11/11 en ese archivo, suite completa
+  de backend en verde, `ruff` limpio, `mypy` sin errores nuevos (12 preexistentes
+  confirmados sin cambio vía `git stash`). Frontend — 3 pruebas actualizadas + 1 nueva
+  en `PagosClientePage.test.tsx` (botón de crear renombrado, botón de descarga
+  aparece/descarga/muestra campos faltantes), 73/73 en `src/modules/cobranza`,
+  `tsc`/`eslint` limpios.

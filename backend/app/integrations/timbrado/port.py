@@ -160,6 +160,63 @@ class DatosTimbrado:
     no_resueltos: tuple[str, ...] = field(default_factory=tuple)
 
 
+@dataclass(frozen=True)
+class DocumentoRelacionadoTimbrado:
+    """Un `DoctoRelacionado` del Complemento de Pago (CFDI "P") — una factura PPD
+    cubierta por este pago (ADR-301, petición del usuario)."""
+
+    numero_factura: str
+    #: `None` si la factura de origen todavía no está timbrada (no hay folio fiscal
+    #: que mandar) — se reporta en `campos_faltantes()`, nunca se inventa.
+    folio_fiscal_sat: str | None
+    serie: str | None
+    moneda: str
+    numero_parcialidad: int
+    importe_saldo_anterior: Decimal
+    importe_pagado: Decimal
+    importe_saldo_insoluto: Decimal
+
+
+@dataclass(frozen=True)
+class DatosPagoTimbrado:
+    """Todo lo que el Complemento de Pago (CFDI "P") necesita, resuelto por el
+    servicio — mismo criterio que `DatosTimbrado`: el adaptador no consulta la base,
+    solo serializa (ADR-301, petición del usuario)."""
+
+    numero_pago: str
+    fecha_pago: date
+    moneda: str
+    monto_total: Decimal
+    forma_pago_clave: str | None = None
+    emisor_nombre: str = ""
+    emisor_rfc: str = ""
+    receptor_nombre: str = ""
+    receptor_rfc: str = ""
+    documentos: tuple[DocumentoRelacionadoTimbrado, ...] = ()
+    no_resueltos: tuple[str, ...] = field(default_factory=tuple)
+
+
+class TimbradoExportPagoPort(Protocol):
+    """Exportación de un Complemento de Pago (CFDI "P") al formato que espera el PAC —
+    mismo patrón anti-corrupción que `TimbradoExportPort`, para un documento distinto."""
+
+    nombre_formato: str
+
+    def exportar(self, datos: DatosPagoTimbrado) -> bytes:
+        """Serializa el Complemento de Pago al archivo plano. Devuelve BYTES, no
+        `str`: la codificación es decisión del adaptador, no del dominio."""
+        ...
+
+    def nombre_archivo(self, datos: DatosPagoTimbrado) -> str:
+        """Nombre sugerido del archivo exportado."""
+        ...
+
+    def campos_faltantes(self, datos: DatosPagoTimbrado) -> list[str]:
+        """Campos que el PAC exige y que NO se pudieron llenar. Lista vacía = archivo
+        completo."""
+        ...
+
+
 class TimbradoExportPort(Protocol):
     """Exportación de una factura al formato que espera el timbrador."""
 
