@@ -12562,6 +12562,24 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   tarjetas Monto/Estado/Fecha pago. **Verificado:** 2 pruebas nuevas en
   `RequisicionesPage.test.tsx` (se muestra con motivo capturado; no aparece la sección
   si es null), 15/15 en ese archivo, `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, reportado por el usuario: "le da autorizar y
+  luego generar requisición, pero ahí marca error" — después de cancelar un "Pago a
+  Proveedor").** La factura revierte a `recibida` y queda vacía (como diseñó este
+  ADR, justo para poder reusarse), pero al reasignar/reautorizar esa MISMA factura y
+  tratar de generarle una Requisicion nueva, seguía rechazando con 409 "ya tiene una
+  requisición registrada" — porque `_validar_factura_disponible()` y los 3 combos
+  `facturas_*_disponibles()` (`requisicion.py`) contaban CUALQUIER `Requisicion` ligada
+  a esa factura, incluida la que se acababa de **cancelar**. El usuario lo diagnosticó
+  correctamente: "debe ser una requisición que no esté cancelada". **Fix:** las 4
+  consultas (`_validar_factura_disponible` + `facturas_afiliado_disponibles`/
+  `facturas_agencia_disponibles`/`facturas_vendedor_disponibles`) ahora excluyen
+  `Requisicion.estatus_requisicion == "cancelada"` al decidir si una factura "ya está
+  usada". **Verificado:** nueva prueba en `test_f3_03_requisiciones_pagos.py`
+  (cancelar un Pago a Proveedor, reautorizar la misma factura, confirmar que reaparece
+  en el combo `facturas-afiliado-disponibles` y que generarle una Requisicion nueva da
+  201 — confirmado que la prueba SÍ falla sin el fix, vía `git stash`), 41/41 en ese
+  archivo, suite completa de backend en verde, `ruff` limpio, `mypy` sin errores nuevos
+  (11 preexistentes, confirmados sin cambio).
 
 ### ADR-294 — F4 Reportes: `PeriodoResultados` no se persiste; módulo 100% de solo lectura, agregado en SQL
 

@@ -761,6 +761,66 @@ def test_cancelar_requisicion_pagada_con_motivo_revierte_la_factura_afiliado_a_r
     assert db.get(FacturaAfiliado, factura_id).monto_factura_afiliado == Decimal("43103.45")
 
 
+def test_fix_tras_cancelar_requisicion_pagada_la_factura_puede_generar_una_nueva(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """Bug reportado por el usuario: cancelar el "Pago a Proveedor" revierte la
+    FacturaAfiliado a 'recibida' (vacía, reutilizable — ADR-292) pero al volver a
+    autorizarla y "Generar requisición" seguía rechazando con 409 "ya tiene una
+    requisición registrada", porque la validación contaba la Requisicion CANCELADA de
+    antes. Debe permitir generar una nueva."""
+    factura_id = _factura_afiliado(db, cat, Decimal("50000.00"))
+    db.commit()
+    r = client.post(
+        "/api/v1/cobranza/requisiciones",
+        json={
+            "tipo_requisicion": "pago_afiliado",
+            "afiliado_id": str(cat["afiliado_id"]),
+            "factura_afiliado_id": str(factura_id),
+            "monto_requisicion": "50000.00",
+        },
+        headers=_hdr("cxp"),
+    )
+    req_id = r.json()["requisicion_id"]
+    client.post(f"/api/v1/cobranza/requisiciones/{req_id}/autorizar", headers=_hdr("direccion"))
+    client.post(
+        f"/api/v1/cobranza/requisiciones/{req_id}/estatus",
+        json={"estatus": "pagada"},
+        headers=_hdr("cxp"),
+    )
+    r = client.post(
+        f"/api/v1/cobranza/requisiciones/{req_id}/estatus",
+        json={"estatus": "cancelada", "motivo": "Pago duplicado, se cancela."},
+        headers=_hdr("cxp"),
+    )
+    assert r.status_code == 200, r.text
+
+    # El usuario reasigna/reautoriza la misma factura (ya vacía y en 'recibida').
+    db.expire_all()
+    factura = db.get(FacturaAfiliado, factura_id)
+    factura.estatus_factura_afiliado = EstatusFacturaProveedor.AUTORIZADA.value
+    db.commit()
+
+    # Aparece de nuevo en el combo de facturas disponibles (no solo la de prueba).
+    r = client.get(
+        "/api/v1/cobranza/requisiciones/facturas-afiliado-disponibles", headers=_hdr("cxp")
+    )
+    assert r.status_code == 200, r.text
+    assert str(factura_id) in [f["factura_afiliado_id"] for f in r.json()]
+
+    r = client.post(
+        "/api/v1/cobranza/requisiciones",
+        json={
+            "tipo_requisicion": "pago_afiliado",
+            "afiliado_id": str(cat["afiliado_id"]),
+            "factura_afiliado_id": str(factura_id),
+            "monto_requisicion": "50000.00",
+        },
+        headers=_hdr("cxp"),
+    )
+    assert r.status_code == 201, r.text
+
+
 def test_cancelar_requisicion_autorizada_tambien_revierte_la_factura_relacionada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:

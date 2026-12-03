@@ -724,16 +724,25 @@ class RequisicionService(
         factura_id: uuid.UUID,
     ) -> None:
         """Mismo criterio que antes solo aplicaban los combos `facturas_*_disponibles`:
-        la factura debe estar `autorizada` y no tener ya otra Requisicion ligada (de
-        cualquier estatus) — reforzado aquí porque el formulario embebido ya no pasa por
-        esos combos."""
+        la factura debe estar `autorizada` y no tener ya otra Requisicion ligada que NO
+        esté `cancelada` — reforzado aquí porque el formulario embebido ya no pasa por
+        esos combos. Fix (petición del usuario, reportado con captura): una Requisicion
+        `cancelada` NO cuenta — al cancelar un "Pago a Proveedor" la factura vuelve a
+        `recibida` y queda vacía justo para poder generarle una requisición nueva
+        (ADR-292); si esta validación seguía contando la cancelada, esa factura quedaba
+        bloqueada para siempre."""
         if estatus_actual != estatus_requerido:
             raise DomainError(
                 f"Solo se puede generar una requisición de una {nombre} '{estatus_requerido}'.",
                 detalles={"estatus_actual": estatus_actual},
             )
         ya_usada = self._repo.db.scalar(
-            select(Requisicion.requisicion_id).where(columna_fk == factura_id).limit(1)
+            select(Requisicion.requisicion_id)
+            .where(
+                columna_fk == factura_id,
+                Requisicion.estatus_requisicion != EstatusRequisicion.CANCELADA.value,
+            )
+            .limit(1)
         )
         if ya_usada is not None:
             raise ConflictError(
@@ -945,9 +954,12 @@ class RequisicionService(
 
     # ── Combos "disponibles" del alta ─────────────────────────────────────────────
     def facturas_afiliado_disponibles(self) -> list[FacturaAfiliadoDisponibleRead]:
-        """`FacturaAfiliado` `autorizada` que NINGUNA `Requisicion` (de cualquier
-        estatus) tiene ligada todavía — petición del usuario: una factura ya usada en
-        una requisición no debe volver a ofrecerse para otra nueva."""
+        """`FacturaAfiliado` `autorizada` que NINGUNA `Requisicion` sin cancelar tiene
+        ligada todavía — petición del usuario: una factura ya usada en una requisición
+        no debe volver a ofrecerse para otra nueva. Fix (reportado con captura): una
+        Requisicion `cancelada` NO cuenta como "ya usada" — la factura vuelve a
+        `recibida` al cancelar el Pago a Proveedor (ADR-292) justo para poder generarle
+        una requisición nueva."""
         from app.modules.facturacion.factura_afiliado import (
             EstatusFacturaProveedor,
             FacturaAfiliado,
@@ -955,7 +967,8 @@ class RequisicionService(
 
         db = self._repo.db
         ya_usadas = select(Requisicion.factura_afiliado_id).where(
-            Requisicion.factura_afiliado_id.is_not(None)
+            Requisicion.factura_afiliado_id.is_not(None),
+            Requisicion.estatus_requisicion != EstatusRequisicion.CANCELADA.value,
         )
         autorizada = EstatusFacturaProveedor.AUTORIZADA.value
         filas = db.scalars(
@@ -975,7 +988,8 @@ class RequisicionService(
 
         db = self._repo.db
         ya_usadas = select(Requisicion.factura_agencia_id).where(
-            Requisicion.factura_agencia_id.is_not(None)
+            Requisicion.factura_agencia_id.is_not(None),
+            Requisicion.estatus_requisicion != EstatusRequisicion.CANCELADA.value,
         )
         filas = db.scalars(
             select(FacturaAgencia)
@@ -994,7 +1008,8 @@ class RequisicionService(
 
         db = self._repo.db
         ya_usadas = select(Requisicion.factura_vendedor_id).where(
-            Requisicion.factura_vendedor_id.is_not(None)
+            Requisicion.factura_vendedor_id.is_not(None),
+            Requisicion.estatus_requisicion != EstatusRequisicion.CANCELADA.value,
         )
         autorizada = EstatusFacturaProveedor.AUTORIZADA.value
         filas = db.scalars(
