@@ -819,23 +819,11 @@ export function PagosClientePage() {
     );
   }
 
-  if (registrandoTimbradoComplemento && pagoIdSeleccionado) {
-    return (
-      <RegistrarTimbradoComplementoPagoForm
-        pagoId={pagoIdSeleccionado}
-        submitting={timbrarComplemento.isPending}
-        submitError={timbrarComplemento.error ? mensajeDeError(timbrarComplemento.error) : null}
-        onCancel={() => setRegistrandoTimbradoComplemento(false)}
-        onConfirm={(data) =>
-          timbrarComplemento.mutate(
-            { pagoId: pagoIdSeleccionado, data },
-            { onSuccess: () => setRegistrandoTimbradoComplemento(false) },
-          )
-        }
-      />
-    );
-  }
-
+  // Fix (petición del usuario, con captura): este formulario vivía en un `return`
+  // temprano que se saltaba `ListDetailLayout` — salía a pantalla completa, sin la
+  // lista al lado, a diferencia del timbrado de factura normal (que sí va dentro del
+  // panel derecho, lista visible). Se mueve al mismo ternario de `detailNode` que ya
+  // usa `capturando`, para que se comporte igual.
   const detailNode = capturando ? (
     <PagoSinAsignarForm
       submitting={crearNoAsignado.isPending}
@@ -843,6 +831,19 @@ export function PagosClientePage() {
       onCancel={() => setCapturando(false)}
       onConfirm={(data: PagoClienteCreate) =>
         crearNoAsignado.mutate(data, { onSuccess: () => setCapturando(false) })
+      }
+    />
+  ) : registrandoTimbradoComplemento && pagoIdSeleccionado ? (
+    <RegistrarTimbradoComplementoPagoForm
+      pagoId={pagoIdSeleccionado}
+      submitting={timbrarComplemento.isPending}
+      submitError={timbrarComplemento.error ? mensajeDeError(timbrarComplemento.error) : null}
+      onCancel={() => setRegistrandoTimbradoComplemento(false)}
+      onConfirm={(data) =>
+        timbrarComplemento.mutate(
+          { pagoId: pagoIdSeleccionado, data },
+          { onSuccess: () => setRegistrandoTimbradoComplemento(false) },
+        )
       }
     />
   ) : (

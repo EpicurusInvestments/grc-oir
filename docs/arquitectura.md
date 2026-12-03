@@ -13038,3 +13038,17 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   backend corriendo (uno que coincide exacto con un pago real de la base de dev →
   `discrepancias: []`; otro con RFC/UsoCFDI/FormaDePago/Monto/un documento
   relacionado deliberadamente mal o ausentes → 6 avisos, ninguno con "None").
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura, descrito
+  como "notas de crédito" pero confirmado por el texto exacto de la pantalla que era
+  ESTE formulario): "Registrar respuesta del timbrado" del Complemento de Pago salía a
+  pantalla COMPLETA, sin la lista de pagos al lado — a diferencia del timbrado de
+  factura normal (`FacturasClientePage.tsx`), que siempre lo muestra dentro del panel
+  derecho con la lista visible.** Causa: `PagosClientePage.tsx` tenía este formulario
+  en un `return` temprano que se saltaba `ListDetailLayout` por completo (mismo patrón
+  que ya usaba `PagoMultipleForm`/`repartiendoHuerfano`, no tocado aquí — el usuario
+  solo reportó este caso). **Fix:** se mueve al mismo ternario de `detailNode` que ya
+  usa `capturando`, para que se comporte igual que el resto de la pantalla y que el
+  timbrado de factura normal. **Verificado:** 1 prueba actualizada en
+  `PagosClientePage.test.tsx` (confirma que la tabla `tbody tr` sigue visible con el
+  formulario abierto — se probó que SÍ falla sin el fix, vía `git stash`), 25/25 en ese
+  archivo, 75/75 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
