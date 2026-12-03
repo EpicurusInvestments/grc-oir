@@ -12811,6 +12811,22 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   el caso NO es análogo al de Agencia/Vendedor — la pantalla de Afiliado (correcciones
   #3/#4) ya calcula bien; no se tocó ni F1 (`orden_estacion.py`) ni el form de Afiliado.
   Se deja este registro para no reabrir la misma duda en una sesión futura.
+- **Corrección posterior #5 (2026-12-02, reportado por el usuario con captura: "por
+  consistencia debe estar con IVA").** Esta sí era una inconsistencia real, pero en
+  OTRA pantalla: el **detalle** de Facturas de Afiliado (`FacturasAfiliadoPage.tsx`,
+  sección "Asignación a órdenes estación", NO el form de alta/edición que corrigieron
+  #3/#4) mostraba en cada renglón el `monto_asignado` de la OE TAL CUAL — que es una
+  porción del SUBTOTAL (así reconcilia correctamente contra `monto_factura_afiliado`,
+  el Subtotal capturado, en las tarjetas "Asignado"/"Sin asignar" de arriba) — mientras
+  que el detalle de Agencia/Vendedor (`comision_calculada`, confirmado CON IVA desde la
+  corrección #2) sí muestra el monto con IVA en su lista de "Órdenes asignadas". **Fix:**
+  el renglón de cada OE en Afiliado ahora muestra `round2(monto_asignado * 1.16)` —
+  mismo criterio que correcciones #3/#4 (el IVA por OE siempre es exactamente 16%). NO
+  se tocó `monto_asignado` en sí ni la reconciliación "Asignado"/"Sin asignar" contra el
+  Subtotal (sigue siendo correcta y necesaria tal cual estaba). **Verificado:** 1 prueba
+  nueva en `FacturasAfiliadoPage.test.tsx` (el renglón muestra el monto con IVA,
+  200,000.00→232,000.00 y 64,384.00→74,685.44; ya no aparece el Subtotal sin IVA),
+  13/13 en ese archivo, 153/153 en `src/modules/facturacion`, `tsc`/`eslint` limpios.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 

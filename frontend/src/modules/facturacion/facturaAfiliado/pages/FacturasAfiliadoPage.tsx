@@ -15,7 +15,7 @@ import { CatalogToolbar, DetailEmpty, ListDetailLayout, Paginator } from "@/shar
 import { adjuntosFacturacionApi, nombreDeAdjuntoFacturacionRef } from "../../api";
 import { RequisicionInlineForm } from "../../components/RequisicionInlineForm";
 import { FacturaAfiliadoForm } from "../components/FacturaAfiliadoForm";
-import { badgeEstatusProveedor, fmtFecha, fmtMoneda, oGuion } from "../../format";
+import { badgeEstatusProveedor, fmtFecha, fmtMoneda, oGuion, round2 } from "../../format";
 import { useAsignacionesAfiliado, useFacturasAfiliado } from "../../hooks";
 import {
   ESTATUS_PROVEEDOR,
@@ -331,7 +331,15 @@ export function FacturasAfiliadoPage() {
                   {a.folio_orden_estacion || a.orden_estacion_id.slice(0, 8) + "…"}
                 </span>
                 <span style={{ fontFamily: "var(--mono)", fontSize: 13, fontWeight: 600 }}>
-                  {fmtMoneda(a.monto_asignado)}
+                  {/* Fix (petición del usuario, con captura): `monto_asignado` es la
+                      porción del SUBTOTAL de esta OE (así es como se reconcilia contra
+                      `monto_factura_afiliado`, arriba) — pero el resto de la pantalla
+                      (Agencia/Vendedor incluidos) siempre muestra el monto CON IVA. El
+                      IVA de Afiliado por OE es siempre exactamente 16%
+                      (`OrdenEstacion.iva_emisora`), así que se desglosa igual aquí solo
+                      para mostrar: no cambia `monto_asignado` ni la reconciliación de
+                      "Asignado"/"Sin asignar" contra el Subtotal capturado. */}
+                  {fmtMoneda(String(round2(Number(a.monto_asignado) * 1.16)))}
                 </span>
               </div>
               {a.nombre_estacion && (
