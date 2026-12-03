@@ -203,6 +203,18 @@ describe("FacturasAfiliadoPage — rediseño del detalle", () => {
     expect(screen.getByText("$70,520.00")).toBeInTheDocument();
   });
 
+  it("fix: cada asignación muestra su monto CON IVA (16%), no el Subtotal de la OE", async () => {
+    await abrirDetalle(base);
+    // monto_asignado es el SUBTOTAL de cada OE (así reconcilia "Asignado" contra el
+    // Subtotal capturado de la factura) — pero el renglón, igual que Agencia/Vendedor,
+    // debe mostrar el monto CON IVA: 200,000.00 * 1.16 = 232,000.00;
+    // 64,384.00 * 1.16 = 74,685.44.
+    expect(screen.getByText("$232,000.00")).toBeInTheDocument();
+    expect(screen.getByText("$74,685.44")).toBeInTheDocument();
+    expect(screen.queryByText("$200,000.00")).toBeNull();
+    expect(screen.queryByText("$64,384.00")).toBeNull();
+  });
+
   it("fix: cada asignación muestra folio y estación de la OE, no el UUID crudo", async () => {
     await abrirDetalle(base);
     expect(screen.getByText("OE-2025-0041A")).toBeInTheDocument();

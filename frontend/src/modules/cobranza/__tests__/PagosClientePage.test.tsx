@@ -745,6 +745,11 @@ describe("PagosClientePage", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Registrar respuesta del timbrado →" }));
       expect(await screen.findByText("Registrar respuesta del timbrado")).toBeInTheDocument();
+      // Fix (reportado por el usuario con captura): este formulario vivía en un
+      // `return` que se saltaba `ListDetailLayout` — la lista desaparecía por
+      // completo. Ahora va dentro del panel derecho, igual que el timbrado de
+      // factura normal: la tabla sigue visible al lado.
+      expect(container.querySelectorAll("tbody tr").length).toBeGreaterThan(0);
 
       fireEvent.change(screen.getByPlaceholderText("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"), {
         target: { value: "11111111222233334444555555555555" },

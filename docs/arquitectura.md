@@ -12562,6 +12562,24 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   tarjetas Monto/Estado/Fecha pago. **Verificado:** 2 pruebas nuevas en
   `RequisicionesPage.test.tsx` (se muestra con motivo capturado; no aparece la sección
   si es null), 15/15 en ese archivo, `tsc`/`eslint` limpios.
+- **Corrección posterior (2026-12-02, reportado por el usuario: "le da autorizar y
+  luego generar requisición, pero ahí marca error" — después de cancelar un "Pago a
+  Proveedor").** La factura revierte a `recibida` y queda vacía (como diseñó este
+  ADR, justo para poder reusarse), pero al reasignar/reautorizar esa MISMA factura y
+  tratar de generarle una Requisicion nueva, seguía rechazando con 409 "ya tiene una
+  requisición registrada" — porque `_validar_factura_disponible()` y los 3 combos
+  `facturas_*_disponibles()` (`requisicion.py`) contaban CUALQUIER `Requisicion` ligada
+  a esa factura, incluida la que se acababa de **cancelar**. El usuario lo diagnosticó
+  correctamente: "debe ser una requisición que no esté cancelada". **Fix:** las 4
+  consultas (`_validar_factura_disponible` + `facturas_afiliado_disponibles`/
+  `facturas_agencia_disponibles`/`facturas_vendedor_disponibles`) ahora excluyen
+  `Requisicion.estatus_requisicion == "cancelada"` al decidir si una factura "ya está
+  usada". **Verificado:** nueva prueba en `test_f3_03_requisiciones_pagos.py`
+  (cancelar un Pago a Proveedor, reautorizar la misma factura, confirmar que reaparece
+  en el combo `facturas-afiliado-disponibles` y que generarle una Requisicion nueva da
+  201 — confirmado que la prueba SÍ falla sin el fix, vía `git stash`), 41/41 en ese
+  archivo, suite completa de backend en verde, `ruff` limpio, `mypy` sin errores nuevos
+  (11 preexistentes, confirmados sin cambio).
 
 ### ADR-294 — F4 Reportes: `PeriodoResultados` no se persiste; módulo 100% de solo lectura, agregado en SQL
 
@@ -12811,6 +12829,22 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   el caso NO es análogo al de Agencia/Vendedor — la pantalla de Afiliado (correcciones
   #3/#4) ya calcula bien; no se tocó ni F1 (`orden_estacion.py`) ni el form de Afiliado.
   Se deja este registro para no reabrir la misma duda en una sesión futura.
+- **Corrección posterior #5 (2026-12-02, reportado por el usuario con captura: "por
+  consistencia debe estar con IVA").** Esta sí era una inconsistencia real, pero en
+  OTRA pantalla: el **detalle** de Facturas de Afiliado (`FacturasAfiliadoPage.tsx`,
+  sección "Asignación a órdenes estación", NO el form de alta/edición que corrigieron
+  #3/#4) mostraba en cada renglón el `monto_asignado` de la OE TAL CUAL — que es una
+  porción del SUBTOTAL (así reconcilia correctamente contra `monto_factura_afiliado`,
+  el Subtotal capturado, en las tarjetas "Asignado"/"Sin asignar" de arriba) — mientras
+  que el detalle de Agencia/Vendedor (`comision_calculada`, confirmado CON IVA desde la
+  corrección #2) sí muestra el monto con IVA en su lista de "Órdenes asignadas". **Fix:**
+  el renglón de cada OE en Afiliado ahora muestra `round2(monto_asignado * 1.16)` —
+  mismo criterio que correcciones #3/#4 (el IVA por OE siempre es exactamente 16%). NO
+  se tocó `monto_asignado` en sí ni la reconciliación "Asignado"/"Sin asignar" contra el
+  Subtotal (sigue siendo correcta y necesaria tal cual estaba). **Verificado:** 1 prueba
+  nueva en `FacturasAfiliadoPage.test.tsx` (el renglón muestra el monto con IVA,
+  200,000.00→232,000.00 y 64,384.00→74,685.44; ya no aparece el Subtotal sin IVA),
+  13/13 en ese archivo, 153/153 en `src/modules/facturacion`, `tsc`/`eslint` limpios.
 
 ### ADR-301 — Complemento de Pago (CFDI "P") para pagos PPD, sin layout real del PAC todavía
 
@@ -13004,3 +13038,17 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   backend corriendo (uno que coincide exacto con un pago real de la base de dev →
   `discrepancias: []`; otro con RFC/UsoCFDI/FormaDePago/Monto/un documento
   relacionado deliberadamente mal o ausentes → 6 avisos, ninguno con "None").
+- **Corrección posterior (2026-12-02, reportado por el usuario con captura, descrito
+  como "notas de crédito" pero confirmado por el texto exacto de la pantalla que era
+  ESTE formulario): "Registrar respuesta del timbrado" del Complemento de Pago salía a
+  pantalla COMPLETA, sin la lista de pagos al lado — a diferencia del timbrado de
+  factura normal (`FacturasClientePage.tsx`), que siempre lo muestra dentro del panel
+  derecho con la lista visible.** Causa: `PagosClientePage.tsx` tenía este formulario
+  en un `return` temprano que se saltaba `ListDetailLayout` por completo (mismo patrón
+  que ya usaba `PagoMultipleForm`/`repartiendoHuerfano`, no tocado aquí — el usuario
+  solo reportó este caso). **Fix:** se mueve al mismo ternario de `detailNode` que ya
+  usa `capturando`, para que se comporte igual que el resto de la pantalla y que el
+  timbrado de factura normal. **Verificado:** 1 prueba actualizada en
+  `PagosClientePage.test.tsx` (confirma que la tabla `tbody tr` sigue visible con el
+  formulario abierto — se probó que SÍ falla sin el fix, vía `git stash`), 25/25 en ese
+  archivo, 75/75 en `src/modules/cobranza`, `tsc`/`eslint` limpios.

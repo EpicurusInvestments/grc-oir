@@ -174,7 +174,10 @@ export function RegistrarTimbradoComplementoPagoForm({
                 <div className="fl">Archivo PDF</div>
                 <AdjuntoCobranzaInput
                   tipo="complemento_pago_pdf"
-                  placeholder="Cargar PDF del Complemento"
+                  // Fix (petición del usuario, con captura): "Cargar PDF del
+                  // Complemento" no cabía en el ancho angosto del panel de detalle
+                  // (~420px) y se desbordaba — se acorta, igual de claro en contexto.
+                  placeholder="Cargar PDF"
                   value={pdfPath}
                   onChange={setPdfPath}
                 />
