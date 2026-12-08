@@ -21,23 +21,19 @@ output "nat_gateway_id" {
 
 # ---- Security Groups ----
 output "alb_sg_id" {
-  description = "SG del ALB."
-  value       = aws_security_group.alb.id
+  value = aws_security_group.alb.id
 }
 
 output "backend_sg_id" {
-  description = "SG del backend (ECS)."
-  value       = aws_security_group.backend.id
+  value = aws_security_group.backend.id
 }
 
 output "rds_sg_id" {
-  description = "SG de la RDS."
-  value       = aws_security_group.rds.id
+  value = aws_security_group.rds.id
 }
 
 output "bastion_sg_id" {
-  description = "SG del bastion."
-  value       = aws_security_group.bastion.id
+  value = aws_security_group.bastion.id
 }
 
 # ---- Datos (RDS) ----
@@ -47,37 +43,60 @@ output "rds_endpoint" {
 }
 
 output "rds_port" {
-  description = "Puerto de la RDS (1433)."
-  value       = aws_db_instance.this.port
+  value = aws_db_instance.this.port
 }
 
 output "rds_identifier" {
-  description = "Identificador de la instancia RDS."
-  value       = aws_db_instance.this.identifier
+  value = aws_db_instance.this.identifier
 }
 
 output "db_subnet_group_name" {
-  description = "Nombre del DB subnet group (subredes privadas)."
-  value       = aws_db_subnet_group.this.name
+  value = aws_db_subnet_group.this.name
 }
 
 # ---- Secretos y logs ----
 output "db_secret_arn" {
-  description = "ARN del secreto de BD (grc-oir/<env>/db)."
-  value       = aws_secretsmanager_secret.db.arn
+  value = aws_secretsmanager_secret.db.arn
 }
 
 output "jwt_secret_arn" {
-  description = "ARN del secreto JWT (grc-oir/<env>/jwt)."
-  value       = aws_secretsmanager_secret.jwt.arn
+  value = aws_secretsmanager_secret.jwt.arn
 }
 
 output "backend_log_group" {
-  description = "Log group del backend en CloudWatch."
-  value       = aws_cloudwatch_log_group.backend.name
+  value = aws_cloudwatch_log_group.backend.name
+}
+
+# ---- ALB ----
+output "alb_dns_name" {
+  description = "DNS del ALB. Crea en GoDaddy un CNAME api-<env>-grcoir -> este valor."
+  value       = aws_lb.this.dns_name
+}
+
+output "alb_arn" {
+  value = aws_lb.this.arn
+}
+
+output "target_group_arn" {
+  description = "ARN del target group del backend (lo usa el service de ECS)."
+  value       = aws_lb_target_group.backend.arn
+}
+
+output "acm_api_cert_arn" {
+  value = aws_acm_certificate.api.arn
+}
+
+output "acm_api_validation_records" {
+  description = "CNAME de validación del certificado de la API — agrégalos en GoDaddy para que el cert pase a ISSUED."
+  value = [
+    for o in aws_acm_certificate.api.domain_validation_options : {
+      name  = o.resource_record_name
+      type  = o.resource_record_type
+      value = o.resource_record_value
+    }
+  ]
 }
 
 # ---- Próximas tandas (placeholder) ----
-# output "alb_dns_name" { ... }
 # output "cloudfront_domain_name" { ... }
-# output "acm_validation_records" { ... }  # CNAME a pegar en GoDaddy
+# output "acm_frontend_validation_records" { ... }  # CNAME a pegar en GoDaddy (us-east-1)
