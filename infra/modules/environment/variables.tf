@@ -45,6 +45,19 @@ variable "rds_engine_version" {
   type        = string
 }
 
+variable "rds_master_username" {
+  description = "Usuario maestro de la RDS. Debe coincidir con DB_USER del secreto del entorno."
+  type        = string
+  default     = "grcoiradmin"
+}
+
+variable "rds_master_password" {
+  description = "Contraseña maestra de la RDS. Pasar al apply vía TF_VAR_rds_master_password (no en el repo). ignore_changes evita que TF la revierta."
+  type        = string
+  sensitive   = true
+  default     = "" # se exige SOLO en el primer apply; luego se ignora
+}
+
 variable "backend_desired_count" {
   description = "Número de tareas Fargate del backend."
   type        = number

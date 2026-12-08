@@ -40,8 +40,28 @@ output "bastion_sg_id" {
   value       = aws_security_group.bastion.id
 }
 
+# ---- Datos (RDS) ----
+output "rds_endpoint" {
+  description = "Host/endpoint de la RDS (para DB_HOST del secreto)."
+  value       = aws_db_instance.this.address
+}
+
+output "rds_port" {
+  description = "Puerto de la RDS (1433)."
+  value       = aws_db_instance.this.port
+}
+
+output "rds_identifier" {
+  description = "Identificador de la instancia RDS."
+  value       = aws_db_instance.this.identifier
+}
+
+output "db_subnet_group_name" {
+  description = "Nombre del DB subnet group (subredes privadas)."
+  value       = aws_db_subnet_group.this.name
+}
+
 # ---- Próximas tandas (placeholder) ----
-# output "rds_endpoint" { ... }
 # output "alb_dns_name" { ... }
 # output "cloudfront_domain_name" { ... }
 # output "acm_validation_records" { ... }  # CNAME a pegar en GoDaddy
