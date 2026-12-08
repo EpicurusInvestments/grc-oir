@@ -10,3 +10,7 @@ output "rds_endpoint" { value = module.environment.rds_endpoint }
 output "rds_port" { value = module.environment.rds_port }
 output "rds_identifier" { value = module.environment.rds_identifier }
 output "db_subnet_group_name" { value = module.environment.db_subnet_group_name }
+
+output "db_secret_arn" { value = module.environment.db_secret_arn }
+output "jwt_secret_arn" { value = module.environment.jwt_secret_arn }
+output "backend_log_group" { value = module.environment.backend_log_group }
