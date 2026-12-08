@@ -7,6 +7,14 @@ variable "domain_api" { type = string }
 variable "rds_instance_class" { type = string }
 variable "rds_allocated_storage" { type = number }
 variable "rds_engine_version" { type = string }
+
+variable "rds_master_username" { type = string }
+variable "rds_master_password" {
+  type      = string
+  sensitive = true
+  default   = "" # pasar vía TF_VAR_rds_master_password en el primer apply
+}
+
 variable "backend_desired_count" { type = number }
 variable "backend_cpu" { type = number }
 variable "backend_memory" { type = number }

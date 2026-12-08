@@ -10,6 +10,7 @@ domain_api            = "api-test-grcoir.pointwise.com.mx"
 rds_instance_class    = "db.t3.small"
 rds_allocated_storage = 200
 rds_engine_version    = "16.00.4295.3.v1" # puedes relajar a "16.00" para tomar el último parche de 2022
+rds_master_username = "saBDGRCOIRtest"
 
 # Backend igual a DEV (1 tarea)
 backend_desired_count = 1

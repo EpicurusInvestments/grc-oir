@@ -16,6 +16,8 @@ module "environment" {
   rds_instance_class    = var.rds_instance_class
   rds_allocated_storage = var.rds_allocated_storage
   rds_engine_version    = var.rds_engine_version
+  rds_master_username   = var.rds_master_username
+  rds_master_password   = var.rds_master_password
   backend_desired_count = var.backend_desired_count
   backend_cpu           = var.backend_cpu
   backend_memory        = var.backend_memory
