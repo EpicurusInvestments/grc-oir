@@ -50,6 +50,25 @@ output "backend_task_family" { value = aws_ecs_task_definition.backend.family }
 output "ecs_execution_role_arn" { value = aws_iam_role.ecs_execution.arn }
 output "ecs_task_role_arn" { value = aws_iam_role.ecs_task.arn }
 
-# ---- Próximas tandas (placeholder) ----
-# output "cloudfront_domain_name" { ... }
-# output "acm_frontend_validation_records" { ... }  # CNAME a pegar en GoDaddy (us-east-1)
+# ---- Frontend (S3 + CloudFront) ----
+output "frontend_bucket" { value = aws_s3_bucket.frontend.bucket }
+output "adjuntos_bucket" { value = aws_s3_bucket.adjuntos.bucket }
+output "cloudfront_domain_name" {
+  description = "Dominio de CloudFront. Crea en GoDaddy un CNAME <env>-grcoir -> este valor."
+  value       = aws_cloudfront_distribution.frontend.domain_name
+}
+output "cloudfront_distribution_id" {
+  description = "ID de la distribución (para invalidaciones del pipeline)."
+  value       = aws_cloudfront_distribution.frontend.id
+}
+output "acm_frontend_cert_arn" { value = aws_acm_certificate.frontend.arn }
+output "acm_frontend_validation_records" {
+  description = "CNAME de validación del certificado de CloudFront (us-east-1) — agrégalos en GoDaddy."
+  value = [
+    for o in aws_acm_certificate.frontend.domain_validation_options : {
+      name  = o.resource_record_name
+      type  = o.resource_record_type
+      value = o.resource_record_value
+    }
+  ]
+}

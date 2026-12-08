@@ -25,3 +25,10 @@ output "ecs_service_name" { value = module.environment.ecs_service_name }
 output "backend_task_family" { value = module.environment.backend_task_family }
 output "ecs_execution_role_arn" { value = module.environment.ecs_execution_role_arn }
 output "ecs_task_role_arn" { value = module.environment.ecs_task_role_arn }
+
+output "frontend_bucket" { value = module.environment.frontend_bucket }
+output "adjuntos_bucket" { value = module.environment.adjuntos_bucket }
+output "cloudfront_domain_name" { value = module.environment.cloudfront_domain_name }
+output "cloudfront_distribution_id" { value = module.environment.cloudfront_distribution_id }
+output "acm_frontend_cert_arn" { value = module.environment.acm_frontend_cert_arn }
+output "acm_frontend_validation_records" { value = module.environment.acm_frontend_validation_records }
