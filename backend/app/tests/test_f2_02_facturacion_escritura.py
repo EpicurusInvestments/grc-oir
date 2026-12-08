@@ -3069,6 +3069,12 @@ def _timbrar(client: TestClient, factura_id: str) -> None:
 def test_cancelar_una_timbrada_regresa_la_orden_a_cerrada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una
+    factura YA TIMBRADA ya no es instantáneo — primero EGRID confirma (ver
+    `app/jobs/consultar_estatus_cancelacion.py`); el mock reporta "En proceso" en la
+    primera consulta y "Cancelado" en la segunda, igual que simularía el SAT real."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-9016")
     _timbrar(client, factura_id)
     db.expire_all()
@@ -3080,16 +3086,38 @@ def test_cancelar_una_timbrada_regresa_la_orden_a_cerrada(
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 200
-    assert r.json()["estado_facturacion"] == "cancelada"
+    assert r.json()["estado_facturacion"] == "pendiente_cancelado_pac"
 
     db.expire_all()
-    assert db.get(OrdenCliente, orden_id).estatus_orden == "orden_cerrada"
+    assert db.get(OrdenCliente, orden_id).estatus_orden == "facturada"  # aún no revierte
+
+    consultar_estatus_cancelacion.ejecutar(db)  # 1a corrida: EGRID reporta "En proceso"
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == "pendiente_cancelado_pac"
+
+    consultar_estatus_cancelacion.ejecutar(db)  # 2a corrida: EGRID confirma "Cancelado"
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    orden = db.get(OrdenCliente, orden_id)
+    assert factura is not None and orden is not None
+    assert factura.estado_facturacion == "cancelada"
+    assert orden.estatus_orden == "orden_cerrada"
 
 
 def test_tras_cancelar_se_puede_facturar_de_nuevo_la_misma_orden(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
-    """Lo que habilita el índice único FILTRADO: la cancelada no bloquea a la nueva."""
+    """Lo que habilita el índice único FILTRADO: la cancelada no bloquea a la nueva.
+
+    Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una factura
+    ya timbrada queda `pendiente_cancelado_pac` hasta que el job confirme con EGRID
+    (el mock lo hace a la 2a consulta) — ver `test_cancelar_una_timbrada_regresa_la_
+    orden_a_cerrada` para el detalle paso a paso.
+    """
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-1")
     _timbrar(client, factura_id)
     client.post(
@@ -3097,6 +3125,9 @@ def test_tras_cancelar_se_puede_facturar_de_nuevo_la_misma_orden(
         json={"motivo": "Cancelacion de prueba."},
         headers=_hdr("facturacion"),
     )
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
+    db.expire_all()
 
     r = client.post(
         "/api/v1/facturacion/clientes",
@@ -3118,6 +3149,11 @@ def test_tras_cancelar_se_puede_facturar_de_nuevo_la_misma_orden(
 def test_la_factura_cancelada_no_se_borra_y_sigue_listandose(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID: cancelar una factura ya timbrada queda `pendiente_
+    cancelado_pac` hasta que el job confirme (ver `test_cancelar_una_timbrada_regresa_
+    la_orden_a_cerrada` para el detalle paso a paso)."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-9017")
     _timbrar(client, factura_id)
     client.post(
@@ -3125,6 +3161,9 @@ def test_la_factura_cancelada_no_se_borra_y_sigue_listandose(
         json={"motivo": "Cancelacion de prueba."},
         headers=_hdr("facturacion"),
     )
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
+    db.expire_all()
     client.post(
         "/api/v1/facturacion/clientes",
         json=_payload_factura(orden_id, cat["cuenta_id"], "FMEX-9018"),
@@ -3157,7 +3196,12 @@ def test_cancelar_la_factura_de_una_orden_ya_cobrada_ya_no_se_rechaza(
     a propósito: aísla el candado de F1/F2 del de la cascada de pagos de F3, que ya se
     prueba en `test_f3_02_cobranza_escritura.py`) — sin ningún pago real que revertir,
     la orden se queda `cobrada` (no hay nada que cascada pueda deshacer), pero la
-    factura sí cancela."""
+    factura sí cancela.
+
+    Timbrado real vía EGRID: queda `pendiente_cancelado_pac` hasta que el job
+    confirme — ver `test_cancelar_una_timbrada_regresa_la_orden_a_cerrada`."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-9019")
     _timbrar(client, factura_id)
     oc = db.get(OrdenCliente, orden_id)
@@ -3171,10 +3215,14 @@ def test_cancelar_la_factura_de_una_orden_ya_cobrada_ya_no_se_rechaza(
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 200, r.text
-    assert r.json()["estado_facturacion"] == "cancelada"
+    assert r.json()["estado_facturacion"] == "pendiente_cancelado_pac"
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
-    assert db.get(FacturaCliente, uuid.UUID(factura_id)).estado_facturacion == "cancelada"
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == "cancelada"
 
 
 def test_cancelar_desde_preparada_no_toca_la_orden(
@@ -3196,6 +3244,8 @@ def test_la_orden_reaparece_en_la_bandeja_tras_cancelar(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
     """Sin el filtro de canceladas en el JOIN, sería re-facturable pero invisible."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-9021")
     assert (
         client.get("/api/v1/facturacion/ordenes-por-facturar", headers=_hdr("facturacion")).json()[
@@ -3210,6 +3260,9 @@ def test_la_orden_reaparece_en_la_bandeja_tras_cancelar(
         json={"motivo": "Cancelacion de prueba."},
         headers=_hdr("facturacion"),
     )
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
+    db.expire_all()
 
     cuerpo = client.get(
         "/api/v1/facturacion/ordenes-por-facturar", headers=_hdr("facturacion")
@@ -3371,7 +3424,12 @@ def test_alta_deduplica_la_misma_orden_repetida(
 def test_timbrar_y_cancelar_mueven_todas_las_ordenes(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
-    """El handoff con F1 recorre las N órdenes, en los dos sentidos."""
+    """El handoff con F1 recorre las N órdenes, en los dos sentidos.
+
+    Timbrado real vía EGRID: cancelar queda `pendiente_cancelado_pac` hasta que el
+    job confirme — ver `test_cancelar_una_timbrada_regresa_la_orden_a_cerrada`."""
+    from app.jobs import consultar_estatus_cancelacion
+
     a = _orden(db, cat, "orden_cerrada", "OC-H1")
     b = _orden(db, cat, "orden_cerrada", "OC-H2")
     db.commit()
@@ -3402,6 +3460,8 @@ def test_timbrar_y_cancelar_mueven_todas_las_ordenes(
         json={"motivo": "Cancelacion de prueba."},
         headers=_hdr("facturacion"),
     )
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     assert [db.get(OrdenCliente, o).estatus_orden for o in (a, b)] == ["orden_cerrada"] * 2
 

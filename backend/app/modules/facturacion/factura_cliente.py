@@ -47,6 +47,7 @@ from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import ConflictError, DomainError, StateTransitionError
 from app.core.security import CurrentUser, requiere_permiso
 from app.integrations.almacenamiento.documentos import leer_adjunto
+from app.integrations.egrid import DatosCancelacionCfdi, get_timbrado_egrid
 from app.integrations.timbrado import (
     DatosTimbrado,
     DomicilioFiscal,
@@ -73,6 +74,11 @@ class EstadoFacturacion(StrEnum):
     ENVIADA_A_TIMBRADO = "enviada_a_timbrado"
     TIMBRADA = "timbrada"
     ENTREGADA = "entregada"
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una factura
+    # YA TIMBRADA deja de ser instantáneo — EGRID cancela de forma asíncrona (puede
+    # quedar "en proceso" o "rechazada" si el receptor no acepta). Una factura que
+    # nunca se timbró se sigue cancelando igual que siempre (local, instantáneo).
+    PENDIENTE_CANCELADO_PAC = "pendiente_cancelado_pac"
     COBRADA = "cobrada"
     CANCELADA = "cancelada"
 
@@ -521,6 +527,12 @@ class FacturaCliente(Base):
     # quedó `cobrada` — ahora revierte en cascada (igual que ADR-286 hizo con
     # "Cancelar pago") y exige motivo, igual que `PagoCliente.motivo_cancelacion`.
     motivo_cancelacion: Mapped[str | None] = mapped_column(Unicode(255), default=None)
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-05): el `descripcion`/
+    # `motivo` exacto que EGRID regresó la última vez que rechazó un envío a timbrar o
+    # una solicitud de cancelación — para mostrárselo al usuario tal cual, sin
+    # inventar una traducción. `None` mientras no haya habido ningún rechazo.
+    ultimo_error_timbrado: Mapped[str | None] = mapped_column(Unicode(500), default=None)
+    ultimo_error_cancelacion: Mapped[str | None] = mapped_column(Unicode(500), default=None)
 
     created_by: Mapped[uuid.UUID] = mapped_column(
         Uuid(),
@@ -668,6 +680,8 @@ class FacturaClienteRead(BaseModel):
     pdf_path: str | None = None
     facturado_en_sistema_externo: bool = False
     motivo_cancelacion: str | None = None
+    ultimo_error_timbrado: str | None = None
+    ultimo_error_cancelacion: str | None = None
     created_by: uuid.UUID
     created_at: datetime
     updated_at: datetime | None = None
@@ -715,11 +729,23 @@ TRANSICIONES: dict[str, set[str]] = {
     EstadoFacturacion.TIMBRADA.value: {
         EstadoFacturacion.ENTREGADA.value,
         EstadoFacturacion.COBRADA.value,  # la dispara F3 (ver nota abajo), no F2
+        EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value,
         EstadoFacturacion.CANCELADA.value,
     },
     EstadoFacturacion.ENTREGADA.value: {
         EstadoFacturacion.COBRADA.value,  # la dispara F3, no F2
+        EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value,
         EstadoFacturacion.CANCELADA.value,
+    },
+    # EGRID confirma o rechaza la cancelación de forma asíncrona (ver el job del
+    # scheduler): si confirma, avanza a `cancelada`; si rechaza ("Solicitud
+    # Rechazada"), regresa al estado de origen — `entregada`/`timbrada`, distinguido
+    # por `fecha_entrega_factura` (mismo criterio que ya usa `revertir_cobro`, no hace
+    # falta una columna nueva para "recordarlo").
+    EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value: {
+        EstadoFacturacion.CANCELADA.value,
+        EstadoFacturacion.TIMBRADA.value,
+        EstadoFacturacion.ENTREGADA.value,
     },
     EstadoFacturacion.COBRADA.value: set(),  # terminal
     EstadoFacturacion.CANCELADA.value: set(),  # terminal
@@ -1838,6 +1864,42 @@ class FacturaClienteService(
             self._repo.db.refresh(obj)
         return self._enriquecida(self._to_read(obj))
 
+    def timbrar_via_egrid(self, factura_id: uuid.UUID, usuario: CurrentUser) -> FacturaClienteRead:
+        """Botón "Timbrar" (petición del usuario, 2026-12-05): reemplaza, de cara al
+        usuario, tanto "Archivo plano" (descargar el V40 para subirlo a mano) como
+        "Marcar enviada a timbrado" (solo cambiaba el estado) — ahora el sistema le
+        manda los datos DIRECTO a EGRID (`sending`/`SendFileDB`).
+
+        Si EGRID acepta el envío, la factura pasa a `enviada_a_timbrado` — el folio
+        fiscal real todavía no llega aquí: lo trae el job del scheduler
+        (`app/jobs/consultar_estatus_timbrado.py`), que consulta `searching` y llama a
+        `timbrar()` (el método de abajo) tal cual, con el mismo handoff de siempre. Si
+        EGRID rechaza, la factura se queda en `preparada` y el motivo exacto queda en
+        `ultimo_error_timbrado`, para que el usuario lo vea y corrija lo que haga falta.
+        """
+        obj = self._get_or_404(factura_id)
+        if obj.estado_facturacion != EstadoFacturacion.PREPARADA.value:
+            # Ya se mandó (o la factura no está en un estado del que se pueda mandar):
+            # idempotente, mismo criterio que `enviar_a_timbrado`/`timbrar`.
+            return self._enriquecida(self._to_read(obj))
+
+        datos = self._datos_timbrado(obj)
+        resultado = get_timbrado_egrid().enviar(datos)
+        if not resultado.ok:
+            obj.ultimo_error_timbrado = resultado.motivo
+            self._repo.db.commit()
+            self._repo.db.refresh(obj)
+            raise ConflictError(
+                f"EGRID rechazó el envío a timbrado: {resultado.motivo}",
+                detalles={"motivo": resultado.motivo},
+            )
+
+        obj.ultimo_error_timbrado = None
+        obj.estado_facturacion = EstadoFacturacion.ENVIADA_A_TIMBRADO.value
+        self._repo.db.commit()
+        self._repo.db.refresh(obj)
+        return self._enriquecida(self._to_read(obj))
+
     def timbrar(
         self, factura_id: uuid.UUID, input_: TimbrarIn, usuario: CurrentUser
     ) -> FacturaClienteRead:
@@ -2073,7 +2135,91 @@ class FacturaClienteService(
     def cancelar(
         self, factura_id: uuid.UUID, usuario: CurrentUser, motivo: str
     ) -> FacturaClienteRead:
-        """Cancelación desde los 4 primeros estados, **revirtiendo el handoff** (ADR-047).
+        """Punto de entrada único de "Cancelar factura". Decide, según el estado
+        actual, si la cascada se ejecuta de inmediato o si primero hay que
+        preguntarle a EGRID (petición del usuario, 2026-12-05).
+
+        - `preparada`/`enviada_a_timbrado` (nunca se timbró en el SAT): cancelación
+          LOCAL e instantánea — `_cancelar_efectivo` directo, igual que siempre.
+        - `timbrada`/`entregada` (ya tiene `folio_fiscal_sat`): hay que avisarle al
+          PAC primero — ver `_cancelar_via_egrid`. La cancelación en el SAT es
+          asíncrona; puede completarse de inmediato (EGRID ya la tenía cancelada) o
+          quedar pendiente de que el scheduler confirme.
+        - `cancelada`/`pendiente_cancelado_pac`: idempotente, no se repite nada (en el
+          segundo caso ya se le preguntó a EGRID y se está esperando al scheduler).
+        - `cobrada` (terminal): lo bloquea `_cancelar_efectivo` tal como siempre.
+        """
+        if not motivo.strip():
+            raise DomainError("El motivo de cancelación no puede estar vacío.")
+
+        obj = self._get_or_404(factura_id)
+        if obj.estado_facturacion in (
+            EstadoFacturacion.CANCELADA.value,
+            EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value,
+        ):
+            return self._enriquecida(self._to_read(obj))
+        if obj.estado_facturacion in (
+            EstadoFacturacion.TIMBRADA.value,
+            EstadoFacturacion.ENTREGADA.value,
+        ):
+            return self._cancelar_via_egrid(obj, usuario, motivo)
+        return self._cancelar_efectivo(obj, usuario, motivo)
+
+    def _cancelar_via_egrid(
+        self, obj: FacturaCliente, usuario: CurrentUser, motivo: str
+    ) -> FacturaClienteRead:
+        """Le pide a EGRID que cancele el CFDI ya timbrado (`CancelarCFDI`) antes de
+        tocar nada local — decisión confirmada con el usuario, 2026-12-05: cancelar
+        algo que el SAT ya tiene timbrado deja de ser instantáneo.
+
+        Claves documentadas (`API CANCELACIONES_V2.pdf`): 201/202 = el SAT ya lo tenía
+        cancelado → se completa la cascada local de una vez, no hay nada más que
+        esperar. 211/214 = aceptado/en proceso → la factura pasa a
+        `pendiente_cancelado_pac` y el `motivo` se guarda YA (lo necesita
+        `_cancelar_efectivo` cuando el job del scheduler confirme); la cascada
+        NO se dispara todavía. Cualquier otra clave = EGRID rechazó la solicitud, se
+        reporta tal cual y la factura no cambia de estado.
+        """
+        from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
+
+        db = self._repo.db
+        emisor = db.get(EmpresaFacturadora, obj.empresa_facturadora_id)
+        datos = DatosCancelacionCfdi(
+            rfc_emisor=emisor.rfc_empresa if emisor else "",
+            rfc_receptor=obj.rfc_facturacion,
+            total_cfdi=f"{obj.total_factura:.2f}",
+            uuid=obj.folio_fiscal_sat or "",
+            # Catálogo SAT c_TipoCancelacion — "02" (comprobante emitido con errores,
+            # SIN relación) es el único caso que el modelo distingue hoy: no hay un
+            # campo que capture si la cancelación sustituye a otro CFDI.
+            tipo_de_cancelacion="02",
+        )
+        resultado = get_timbrado_egrid().cancelar(datos)
+        if resultado.clave in ("201", "202"):
+            return self._cancelar_efectivo(obj, usuario, motivo)
+        if resultado.clave in ("211", "214"):
+            obj.motivo_cancelacion = motivo
+            obj.ultimo_error_cancelacion = None
+            obj.estado_facturacion = EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value
+            db.commit()
+            db.refresh(obj)
+            return self._enriquecida(self._to_read(obj))
+
+        obj.ultimo_error_cancelacion = resultado.descripcion
+        db.commit()
+        db.refresh(obj)
+        raise ConflictError(
+            f"EGRID rechazó la cancelación: {resultado.descripcion}",
+            detalles={"clave": resultado.clave, "descripcion": resultado.descripcion},
+        )
+
+    def _cancelar_efectivo(
+        self, obj: FacturaCliente, usuario: CurrentUser, motivo: str
+    ) -> FacturaClienteRead:
+        """La cascada completa de cancelación (ADR-047/292/297), **revirtiendo el
+        handoff**. La invocan tanto `cancelar()` (directo, o tras confirmar con EGRID)
+        como el job del scheduler cuando EGRID confirma una cancelación que había
+        quedado `pendiente_cancelado_pac` — mismo cuerpo, sin duplicar la cascada.
 
         Si la OrdenCliente quedó en `facturada`, vuelve a `orden_cerrada` y puede
         facturarse de nuevo (el índice único es filtrado: ignora las canceladas).
@@ -2083,8 +2229,7 @@ class FacturaClienteService(
         reversa completa (incluida la de los pagos del cliente y, en cascada, las
         `Requisicion` de proveedor `autorizada`) se dispara ANTES, en
         `CobranzaFacturaService.eliminar_o_rechazar`, así que para cuando se llega
-        aquí la orden ya bajó de `cobrada`. Exige `motivo` (igual que
-        `PagoCliente.motivo_cancelacion`).
+        aquí la orden ya bajó de `cobrada`.
 
         La reversión se invoca ANTES del commit y con la misma sesión, igual que el
         handoff hacia adelante: cancelar la factura y revertir la orden son atómicos.
@@ -2107,9 +2252,6 @@ class FacturaClienteService(
         `pagada` (ya se le devolvió el dinero al cliente: no se toca, mismo criterio
         que las comisiones de proveedor ya pagadas en el resto de este mecanismo).
         """
-        if not motivo.strip():
-            raise DomainError("El motivo de cancelación no puede estar vacío.")
-
         from app.modules.cobranza.cobranza_factura import (
             CobranzaFactura,
             CobranzaFacturaRepository,
@@ -2132,10 +2274,10 @@ class FacturaClienteService(
             OrdenClienteService,
         )
 
-        obj = self._get_or_404(factura_id)
         db = self._repo.db
         if not self._validar_transicion(obj, EstadoFacturacion.CANCELADA.value):
-            # ya cancelada: idempotente, no re-revierte
+            # ya cancelada, o un estado terminal (`cobrada`) que no admite cancelar:
+            # idempotente, no re-revierte.
             return self._enriquecida(self._to_read(obj))
 
         if obj.tipo_comprobante == "E":
@@ -2387,6 +2529,18 @@ def enviar_a_timbrado(
     svc: FacturaClienteService = Depends(get_factura_cliente_service),
 ) -> FacturaClienteRead:
     return svc.enviar_a_timbrado(item_id, usuario)
+
+
+@router_clientes.post("/{item_id}/timbrar-egrid", response_model=FacturaClienteRead)
+def timbrar_via_egrid(
+    item_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("facturacion:editar")),
+    svc: FacturaClienteService = Depends(get_factura_cliente_service),
+) -> FacturaClienteRead:
+    """Botón "Timbrar" (petición del usuario, 2026-12-05): manda la factura directo a
+    EGRID en vez de solo preparar el archivo plano para subirlo a mano. 409
+    `conflicto` si EGRID rechaza el envío (el motivo exacto va en el detalle)."""
+    return svc.timbrar_via_egrid(item_id, usuario)
 
 
 @router_clientes.post("/{item_id}/timbrar", response_model=FacturaClienteRead)

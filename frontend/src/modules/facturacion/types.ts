@@ -10,6 +10,11 @@ export const ESTADOS_FACTURACION = [
   "enviada_a_timbrado",
   "timbrada",
   "entregada",
+  // Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una factura
+  // ya timbrada deja de ser instantáneo — queda aquí hasta que el scheduler confirme
+  // con EGRID que el SAT ya la canceló (o la regresa a timbrada/entregada si la
+  // rechaza). No forma parte de `FLUJO_FACTURACION`, igual que "cancelada".
+  "pendiente_cancelado_pac",
   "cobrada",
   "cancelada",
 ] as const;
@@ -29,6 +34,7 @@ export const ESTADO_FACTURACION_LABEL: Record<EstadoFacturacion, string> = {
   enviada_a_timbrado: "Enviada a timbrado",
   timbrada: "Timbrada",
   entregada: "Entregada",
+  pendiente_cancelado_pac: "Pendiente cancelado PAC",
   cobrada: "Cobrada",
   cancelada: "Cancelada",
 };
@@ -142,6 +148,11 @@ export interface FacturaCliente {
   /** IDs de las facturas relacionadas (ADR-062: N:N, no columna de esta tabla). Para una
    *  Nota de Crédito, trae exactamente 1: la factura de origen. */
   facturas_relacionadas_ids: string[];
+  /** Timbrado real vía EGRID (petición del usuario, 2026-12-05): el `descripcion`/
+   *  `motivo` exacto que EGRID regresó la última vez que rechazó un envío a timbrado o
+   *  una solicitud de cancelación — `null` mientras no haya habido ningún rechazo. */
+  ultimo_error_timbrado: string | null;
+  ultimo_error_cancelacion: string | null;
 }
 
 /** Notas de Crédito (petición del usuario, con captura): `FacturaCliente` con

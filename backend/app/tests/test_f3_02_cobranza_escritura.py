@@ -363,7 +363,14 @@ def test_cancelar_una_factura_con_pagos_recibidos_se_cancela_en_cascada(
     """Fix (petición del usuario): antes se rechazaba con 400 ("...requiere una nota de
     crédito, que el sistema todavía no maneja") — ahora cancela en cascada: el/los pago(s)
     recibido(s) se cancelan también (mismo mecanismo de `PagoClienteService.cancelar`), la
-    orden revierte, y la factura sí queda `cancelada`."""
+    orden revierte, y la factura sí queda `cancelada`.
+
+    Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una factura ya
+    timbrada queda `pendiente_cancelado_pac` hasta que el job confirme con EGRID (el
+    mock lo hace a la 2a consulta) — la cascada se completa hasta entonces.
+    """
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id_str, _ = _crear_y_timbrar_factura(client, db, cat)
     cobranza_id = _cobranza_id(db, factura_id)
 
@@ -381,9 +388,11 @@ def test_cancelar_una_factura_con_pagos_recibidos_se_cancela_en_cascada(
         headers=_hdr("facturacion"),
     )
     assert r2.status_code == 200, r2.text
-    assert r2.json()["estado_facturacion"] == EstadoFacturacion.CANCELADA.value
+    assert r2.json()["estado_facturacion"] == "pendiente_cancelado_pac"
     assert r2.json()["motivo_cancelacion"] == "Orden cancelada por el cliente."
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     factura = db.get(FacturaCliente, uuid.UUID(factura_id))
     assert factura.estado_facturacion == EstadoFacturacion.CANCELADA.value
@@ -403,6 +412,10 @@ def test_cancelar_una_factura_con_pagos_recibidos_se_cancela_en_cascada(
 def test_cancelar_sin_pagos_borra_la_cobranza_y_revierte_la_orden(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID: cancelar una factura ya timbrada queda `pendiente_
+    cancelado_pac` hasta que el job confirme (ver el test de arriba)."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, orden_id_str, _ = _crear_y_timbrar_factura(client, db, cat)
 
     r = client.post(
@@ -412,6 +425,8 @@ def test_cancelar_sin_pagos_borra_la_cobranza_y_revierte_la_orden(
     )
     assert r.status_code == 200, r.text
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     assert (
         db.query(CobranzaFactura)

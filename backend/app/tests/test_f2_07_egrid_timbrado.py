@@ -1,0 +1,174 @@
+"""Pruebas de la integración con EGRID (timbrado real, petición del usuario,
+2026-12-05): el `mapper` que traduce `DatosTimbrado` al JSON documentado por EGRID, y el
+adaptador MOCK que corre por default en desarrollo mientras no hay token real.
+
+No hay pruebas contra la red real (no hay token todavía): `adapter_real.py` se prueba
+por inspección de código + revisión manual una vez que llegue el token, igual que
+cualquier adaptador real de un servicio externo sin sandbox accesible desde CI.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from app.integrations.egrid import get_timbrado_egrid
+from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock, _uuid_determinista
+from app.integrations.egrid.mapper import a_json_egrid
+from app.integrations.egrid.port import DatosCancelacionCfdi
+from app.integrations.timbrado.port import DatosTimbrado, DomicilioFiscal, RenglonDetalle
+
+
+def _datos_completos(**extra: object) -> DatosTimbrado:
+    base: dict[str, object] = {
+        "numero_factura": "A-2001",
+        "fecha_emision": datetime(2026, 12, 5, 10, 0, 0),
+        "fecha_factura": date(2026, 12, 5),
+        "periodo_inicio": date(2026, 11, 1),
+        "periodo_fin": date(2026, 11, 30),
+        "descripcion": "Servicios de transmisión publicitaria",
+        "subtotal": Decimal("1000.00"),
+        "iva": Decimal("160.00"),
+        "total": Decimal("1160.00"),
+        "tasa_iva": Decimal("0.16"),
+        "moneda": "MXN",
+        "renglones": (
+            RenglonDetalle(
+                concepto="Spots XEW", cantidad=10, precio_unitario=Decimal("100.00"),
+                importe=Decimal("1000.00"),
+            ),
+        ),
+        "emisor_nombre": "RADIO PUBLICIDAD XHMEXICO",
+        "emisor_rfc": "RPX200812C8A",
+        "emisor_domicilio": DomicilioFiscal(
+            calle="AV. CONSTITUYENTES", numero_exterior="1154", colonia="LOMAS",
+            municipio="MIGUEL HIDALGO", estado="CDMX", codigo_postal="11000",
+        ),
+        "receptor_nombre": "TULOTERO MEXICO",
+        "receptor_rfc": "TME16062728A",
+        "receptor_domicilio": DomicilioFiscal(
+            calle="IGNACIO RAMIREZ", numero_exterior="20", colonia="SAN RAFAEL",
+            municipio="CUAUHTEMOC", estado="CDMX", codigo_postal="06470",
+        ),
+        "metodo_pago_clave": "PUE",
+        "forma_pago_clave": "03",
+        "serie": "A",
+        "regimen_fiscal_emisor": "601",
+        "regimen_fiscal_receptor": "601",
+        "uso_cfdi": "G03",
+        "clave_prod_serv": "81161700",
+        "clave_unidad": "E48",
+        "codigo_postal_expedicion": "11000",
+        "tipo_comprobante": "I",
+    }
+    base.update(extra)
+    return DatosTimbrado(**base)  # type: ignore[arg-type]
+
+
+# ── mapper ────────────────────────────────────────────────────────────────────────
+def test_mapper_arma_el_json_con_los_bloques_esperados() -> None:
+    cuerpo: dict[str, Any] = a_json_egrid(_datos_completos())
+
+    assert cuerpo["Comprobante"]["Folio"] == "A-2001"
+    assert cuerpo["Comprobante"]["TipoDeComprobante"] == "I"
+    assert cuerpo["Comprobante"]["SubTotal"] == "1000.00"
+    assert cuerpo["Comprobante"]["Total"] == "1160.00"
+    assert cuerpo["Emisor"]["Rfc"] == "RPX200812C8A"
+    assert cuerpo["Receptor"]["Rfc"] == "TME16062728A"
+    assert cuerpo["Receptor"]["DomicilioFiscalReceptor"] == "06470"
+    assert cuerpo["DomicilioFiscalEmisor"]["CP"] == "11000"
+    assert cuerpo["DomicilioFiscalReceptor"]["CP"] == "06470"
+    assert len(cuerpo["Detalle"]) == 1
+    assert cuerpo["Detalle"][0]["Importe"] == "1000.00"
+    assert cuerpo["Detalle"][0]["TrasladoC"][0]["Importe"] == "160.00"
+    assert cuerpo["Impuestos"]["TotalImpuestosTrasladados"] == "160.00"
+
+
+def test_mapper_omite_domicilio_incompleto_en_vez_de_mandarlo_con_huecos() -> None:
+    datos = _datos_completos(
+        emisor_domicilio=DomicilioFiscal(calle="SOLO CALLE"),  # falta CP/colonia/etc.
+    )
+    cuerpo: dict[str, Any] = a_json_egrid(datos)
+    assert "DomicilioFiscalEmisor" not in cuerpo
+
+
+def test_mapper_nota_de_credito_usa_el_tipo_relacion_real() -> None:
+    datos = _datos_completos(
+        tipo_comprobante="E",
+        tipo_relacion_sat="01",
+        folios_fiscales_relacionados=("11111111-2222-3333-4444-555555555555",),
+    )
+    cuerpo: dict[str, Any] = a_json_egrid(datos)
+    assert cuerpo["CfdiRelacionados"] == [
+        {"TipoRelacion": "01", "UUID": "11111111-2222-3333-4444-555555555555"}
+    ]
+
+
+def test_mapper_factura_normal_usa_tiporelacion_04_fijo() -> None:
+    datos = _datos_completos(
+        folios_fiscales_relacionados=("11111111-2222-3333-4444-555555555555",),
+    )
+    cuerpo: dict[str, Any] = a_json_egrid(datos)
+    assert cuerpo["CfdiRelacionados"][0]["TipoRelacion"] == "04"
+
+
+# ── adaptador mock ───────────────────────────────────────────────────────────────
+def test_mock_enviar_siempre_acepta() -> None:
+    resultado = TimbradoExportEgridMock().enviar(_datos_completos())
+    assert resultado.ok is True
+
+
+def test_mock_consultar_regresa_el_mismo_uuid_para_la_misma_factura() -> None:
+    mock = TimbradoExportEgridMock()
+    primero = mock.consultar("A-2001", "RPX200812C8A")
+    segundo = mock.consultar("A-2001", "RPX200812C8A")
+    assert primero.uuid == segundo.uuid
+    assert primero.estatus == "OK"
+    assert primero.uuid == _uuid_determinista("RPX200812C8A:A-2001")
+
+
+def test_mock_consultar_regresa_uuid_distinto_para_otra_factura() -> None:
+    mock = TimbradoExportEgridMock()
+    a = mock.consultar("A-2001", "RPX200812C8A")
+    b = mock.consultar("A-2002", "RPX200812C8A")
+    assert a.uuid != b.uuid
+
+
+def test_mock_cancelar_primera_vez_queda_en_proceso_segunda_ya_cancelado() -> None:
+    mock = TimbradoExportEgridMock()
+    datos = DatosCancelacionCfdi(
+        rfc_emisor="RPX200812C8A", rfc_receptor="TME16062728A", total_cfdi="1160.00",
+        uuid="99999999-8888-7777-6666-555555555555", tipo_de_cancelacion="02",
+    )
+    primera = mock.cancelar(datos)
+    assert primera.clave == "211"
+    assert primera.ok is True
+
+    segunda = mock.cancelar(datos)
+    assert segunda.clave == "202"
+    assert segunda.ok is True
+
+
+def test_mock_consultar_estatus_cancelacion_pasa_de_en_proceso_a_cancelado() -> None:
+    mock = TimbradoExportEgridMock()
+    datos = DatosCancelacionCfdi(
+        rfc_emisor="RPX200812C8A", rfc_receptor="TME16062728A", total_cfdi="1160.00",
+        uuid="11111111-1111-1111-1111-111111111111", tipo_de_cancelacion="02",
+    )
+    primera = mock.consultar_estatus_cancelacion(datos)
+    assert primera.estado_sat == "Vigente"
+    assert primera.estatus_cancelacion_sat == "En proceso"
+
+    segunda = mock.consultar_estatus_cancelacion(datos)
+    assert segunda.estado_sat == "Cancelado"
+
+
+# ── punto único de selección ─────────────────────────────────────────────────────
+def test_get_timbrado_egrid_regresa_mock_por_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "egrid_modo", "mock")
+    assert isinstance(get_timbrado_egrid(), TimbradoExportEgridMock)

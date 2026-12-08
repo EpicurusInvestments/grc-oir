@@ -68,6 +68,14 @@ export const facturaClienteApi = {
     );
     return data;
   },
+  /** Botón "Timbrar" (petición del usuario, 2026-12-05): reemplaza, de cara al
+   *  usuario, tanto "Archivo plano" como "Marcar enviada a timbrado" — el sistema le
+   *  manda los datos directo a EGRID en vez de solo preparar un archivo para subir a
+   *  mano. 409 si EGRID rechaza el envío (el mensaje trae el motivo exacto). */
+  async timbrarViaEgrid(id: string) {
+    const { data } = await apiClient.post<FacturaCliente>(`${BASE}/clientes/${id}/timbrar-egrid`);
+    return data;
+  },
   async timbrar(id: string, payload: TimbrarInput) {
     const { data } = await apiClient.post<FacturaCliente>(`${BASE}/clientes/${id}/timbrar`, payload);
     return data;

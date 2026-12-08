@@ -80,6 +80,8 @@ const origen: FacturaCliente = {
   empresa_facturadora: "OIR Comercial",
   folio_orden: "OC-2026-0041",
   facturas_relacionadas_ids: [],
+  ultimo_error_timbrado: null,
+  ultimo_error_cancelacion: null,
 };
 
 function llenarMinimo(container: HTMLElement) {

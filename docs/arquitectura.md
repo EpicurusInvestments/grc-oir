@@ -13052,3 +13052,189 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   `PagosClientePage.test.tsx` (confirma que la tabla `tbody tr` sigue visible con el
   formulario abierto — se probó que SÍ falla sin el fix, vía `git stash`), 25/25 en ese
   archivo, 75/75 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
+
+### ADR-302 — Timbrado real vía EGRID (Factura/Nota de Crédito) + scheduler de estatus
+
+- **Estado:** aceptada (parcial — ver "Fuera de alcance") · **Fecha:** 2026-12-05
+  (petición del usuario: automatizar el intercambio con el PAC en vez de archivo plano
+  + captura manual, usando la documentación real de EGRID).
+- **Contexto:** hasta ahora el sistema solo PREPARABA el archivo plano V40 de la
+  factura/NC para que un humano lo subiera a mano al PAC y, después, capturara a mano
+  el folio fiscal/XML/PDF que regresaba ("Registrar respuesta del timbrado"). El
+  usuario compartió la documentación real del proveedor **EGRID** (API de envío/
+  consulta de CFDI y API de cancelación) y pidió que el sistema llamara DIRECTO a esas
+  APIs. Esto sigue siendo "preparar y recibir" (CLAUDE.md §6: el sistema nunca timbra —
+  EGRID, el PAC, sigue siendo quien firma el CFDI); solo cambia CÓMO se entrega la
+  información y CÓMO se recibe la respuesta: antes por archivo + captura manual, ahora
+  por HTTP directo + un scheduler que consulta el estatus.
+- **Decisión (3 preguntas confirmadas con el usuario antes de programar):**
+  1. **Solo Factura y Nota de Crédito en esta ronda** (comparten `FacturaCliente`/el
+     mismo "Comprobante" I/E). Complemento de Pago se queda con su "Archivo Plano
+     (ejemplo)" de ADR-301 — la documentación de EGRID solo trae el JSON de un CFDI
+     Ingreso/Egreso, no el de un CFDI de Pago.
+  2. **Nuevo estado `EstadoFacturacion.PENDIENTE_CANCELADO_PAC`**: cancelar una
+     factura YA TIMBRADA deja de ser instantáneo — EGRID cancela de forma asíncrona
+     (puede quedar "en proceso" o "rechazada" si el receptor no acepta). Una factura
+     NO timbrada (`preparada`/`enviada_a_timbrado`) se sigue cancelando igual que
+     siempre: local, instantáneo.
+  3. **Mock primero, real después**: no hay token real de EGRID todavía. Se construyó
+     el adaptador REAL completo (URLs/payloads exactos de la documentación: `sending`/
+     `SendFileDB` y `searching`/`GetInfoCFDI` en `apiqa.egridhub.com`;
+     `CancelarCFDI`/`ObtenerEstatus` en OTRO host, `api.egridhub.com`), pero el que
+     corre por default en desarrollo (`EGRID_MODO=mock`) es un adaptador simulado —
+     swap por una sola variable de entorno el día que llegue el token.
+- **Diseño — integración nueva (`backend/app/integrations/egrid/`, mismo patrón
+  puerto+adaptador que `app/integrations/timbrado/`):**
+  - `port.py`: `TimbradoEgridPort` (`enviar`/`consultar`/`cancelar`/
+    `consultar_estatus_cancelacion`) + dataclasses de resultado (`ResultadoEnvioCfdi`,
+    `ResultadoConsultaCfdi`, `ResultadoCancelacionCfdi`,
+    `ResultadoConsultaEstatusCancelacion`, `DatosCancelacionCfdi`). Reutiliza
+    `DatosTimbrado` (`timbrado/port.py`) como entrada de `enviar()` — el mismo
+    dataclass que ya resuelve `FacturaClienteService._datos_timbrado()` para el
+    archivo plano V40, sin re-resolver nada contra la base.
+  - `mapper.py` (`a_json_egrid`): traduce `DatosTimbrado` al JSON exacto documentado
+    (`Comprobante`/`CfdiRelacionados`/`Emisor`/`DomicilioFiscalEmisor`/`Receptor`/
+    `DomicilioFiscalReceptor`/`Detalle[]`/`Impuestos`/`Personalizados`) — mismo
+    criterio que `adapter_pac_v40.py`: un domicilio desglosado incompleto se OMITE
+    entero, nunca se manda con huecos.
+  - `adapter_real.py` (`TimbradoExportEgrid`): `httpx.Client` con 1 reintento ante
+    timeout/5xx (nunca ante 4xx), Bearer token, las 4 llamadas documentadas.
+  - `adapter_mock.py` (`TimbradoExportEgridMock`): `enviar()` siempre acepta;
+    `consultar()` regresa un UUID determinístico (hash del `numero_factura`);
+    `cancelar()`/`consultar_estatus_cancelacion()` simulan el ciclo asíncrono real
+    (211→202 en cancelar; "En proceso"→"Cancelado" en la 2a consulta) con estado a
+    nivel de MÓDULO — así se prueba el flujo completo del scheduler sin esperar de
+    verdad. Es el que corre por default (`EGRID_MODO=mock`).
+  - `get_timbrado_egrid()`: un solo punto de selección, mismo criterio que
+    `get_timbrado_export()`.
+  - `httpx` se promovió de `[dependency-groups] dev` a `[project] dependencies`
+    (`pyproject.toml`) — antes solo era cliente de pruebas del `TestClient`.
+- **Diseño — estado nuevo y columnas (migración `e8207d216796`):**
+  - `EstadoFacturacion.PENDIENTE_CANCELADO_PAC` + `TRANSICIONES`:
+    `timbrada`/`entregada → pendiente_cancelado_pac`,
+    `pendiente_cancelado_pac → {cancelada, timbrada, entregada}` (la reversa, si EGRID
+    rechaza, va a `entregada` si `fecha_entrega_factura is not None`, si no a
+    `timbrada` — mismo criterio que ya usaba `revertir_cobro` para inferir el estado
+    anterior sin columna nueva).
+  - `factura_cliente.ultimo_error_timbrado`/`ultimo_error_cancelacion` (`Unicode(500)`,
+    nullable): el `descripcion`/`motivo` exacto que EGRID regresó la última vez que
+    rechazó algo, para mostrárselo al usuario tal cual.
+  - `job_lock`/`job_ejecucion`: candado anti-duplicado (con expiración) y bitácora de
+    corridas del scheduler — infraestructura, no entidades de la spec BD v2.
+- **Diseño — servicio (`FacturaClienteService`, `factura_cliente.py`):**
+  - `timbrar_via_egrid()` (nuevo): arma `_datos_timbrado()`, llama
+    `get_timbrado_egrid().enviar()`; si acepta, pasa a `enviada_a_timbrado` (mismo
+    efecto que `enviar_a_timbrado()`); si EGRID rechaza, se queda en `preparada` con
+    `ultimo_error_timbrado` guardado y un 409 con el motivo exacto.
+  - `cancelar()` se dividió en dos: la decisión de ENTRADA (¿ya está timbrada?,
+    ¿hay que preguntarle a EGRID primero?) y `_cancelar_efectivo()` (la cascada
+    completa F1/F3/NC/ADR-292/297, CUERPO SIN CAMBIOS, solo renombrado) —
+    `_cancelar_via_egrid()` (nuevo) llama `get_timbrado_egrid().cancelar()`: claves
+    201/202 (ya cancelado) → `_cancelar_efectivo()` de una vez; 211/214 (aceptado/en
+    proceso) → `pendiente_cancelado_pac`, con `motivo_cancelacion` ya guardado para
+    cuando el job confirme; cualquier otra clave → 409 con la `descripcion` de EGRID,
+    sin tocar el estado.
+  - Nuevo endpoint `POST /facturacion/clientes/{id}/timbrar-egrid`.
+- **Diseño — scheduler de jobs (`backend/app/jobs/`, nuevo):** jobs CLI-based
+  (`python -m app.jobs.run <nombre_job>`), NUNCA dentro de FastAPI/uvicorn
+  (`BackgroundTasks` no sobrevive un restart y no es programable; `APScheduler` en el
+  proceso dispara doble con 2+ réplicas/workers).
+  - `consultar_estatus_timbrado.ejecutar(db)`: candidatas `enviada_a_timbrado`; llama
+    `consultar()`; si trae folio fiscal, llama **`FacturaClienteService.timbrar()`
+    tal cual ya existía** (reutiliza TODO el handoff F1/F3/NC, cero duplicación). Un
+    `try/except` + commit POR FACTURA.
+  - `consultar_estatus_cancelacion.ejecutar(db)`: candidatas
+    `pendiente_cancelado_pac`; llama `consultar_estatus_cancelacion()`;
+    `estadoSAT == "Cancelado"` → **`FacturaClienteService._cancelar_efectivo()`**
+    (mismo cuerpo que usa la cancelación instantánea); `estatusCancelacionSAT ==
+    "Solicitud Rechazada"` → regresa al estado de origen + guarda
+    `ultimo_error_cancelacion`.
+  - `lock.py` (`candado_job`): candado por nombre de job sobre la tabla `job_lock`
+    (expira a los 30 min — portable entre SQL Server/SQLite, no usa
+    `sp_getapplock`).
+  - `run.py` (`ejecutar_job`): CLI que toma el candado, registra `JobEjecucion`
+    (inicio/fin/procesados/fallidos/error), corre el job, libera el candado SIEMPRE
+    (incluso si el job lanza). "Usuario sistema" para el `created_by`/handoff de los
+    registros que crea el job: se REUTILIZA el admin sembrado desde F0-04
+    (`dev.admin`), mismo criterio que ya usan los scripts de un solo uso
+    (`scripts/seed_qa_cancelaciones.py`) — no se sembró un usuario nuevo.
+  - `run_scheduler.py`: loop simple SOLO para desarrollo local (nuevo servicio
+    `worker` en `docker-compose.yml`, mismo `build: ./backend`). En producción, un
+    scheduler EXTERNO (EventBridge/ECS) invocaría `run.py` directo con su propio
+    cronograma — **fuera de alcance de esta rama**.
+- **Diseño — frontend:** en `FacturasClientePage.tsx`, los botones "Archivo plano" y
+  "Marcar enviada a timbrado →" (ambos solo en `estado === "preparada"`) se
+  reemplazaron por un solo botón **"Timbrar"** (llama
+  `POST .../timbrar-egrid`); "Archivo plano" se conserva en los estados posteriores
+  como respaldo/consulta. Badge nuevo para `pendiente_cancelado_pac` (ámbar, mismo
+  criterio que "enviada a timbrado"). `ultimo_error_timbrado`/`ultimo_error_cancelacion`
+  se muestran como banner persistente cuando existen.
+- **Fuera de alcance de esta ronda (confirmado con el usuario):**
+  - **Descarga automática de XML/PDF**: ningún endpoint documentado por EGRID
+    (`sending` no regresa cuerpo de éxito con datos; `searching` solo da
+    `uuid`/`rfcReceptor`/`estatus`/`msgError`) trae el XML o el PDF del CFDI ya
+    timbrado, ni la fecha real de timbrado — el job los deja en `None` (igual que ya
+    permite capturarlos después a mano, opcional) y usa la fecha de la corrida como
+    `fecha_timbrado`. Falta que EGRID confirme un endpoint de descarga de documentos
+    antes de poder automatizar esa parte.
+  - **Despliegue a producción del scheduler** (EventBridge/ECS): se queda en el
+    `docker-compose.yml` local por ahora.
+  - **Complemento de Pago** sigue con "Archivo Plano (ejemplo)" de ADR-301.
+- **Verificado:** backend — nuevo `test_f2_07_egrid_timbrado.py` (mapper + mock, 10
+  pruebas) y `test_f2_08_jobs_egrid.py` (ciclo completo timbrar→job,
+  cancelar→pendiente→job confirma, rechazo de EGRID, candado anti-duplicado, CLI con
+  bitácora, 8 pruebas); 4 pruebas existentes de `test_f2_02_facturacion_escritura.py`,
+  3 de `test_f2_04_notas_credito.py` y 2 de `test_f3_02_cobranza_escritura.py` se
+  actualizaron para reflejar que cancelar una factura timbrada ya no es instantáneo
+  (quedan en `pendiente_cancelado_pac` hasta que el job confirma, 2 corridas con el
+  mock). Se agregó un fixture `autouse` (`conftest.py`) que limpia el estado del mock
+  de EGRID entre pruebas — varias pruebas reutilizan el MISMO `folio_fiscal_sat` fijo
+  y sin el reset una prueba anterior dejaba al mock pensando que ya se había pedido
+  la cancelación (bug real de aislamiento entre pruebas, detectado al correr la suite
+  completa). Suite completa de backend en verde, `ruff` limpio, `mypy` sin errores
+  nuevos (mismos 418 preexistentes confirmados vía `git stash` antes/después).
+  Migración probada con `alembic upgrade head` + viaje redondo `downgrade`/`upgrade`
+  en SQLite. Frontend: `tsc --noEmit` y `eslint` limpios, suite de
+  `src/modules/facturacion` en verde.
+- **Corrección posterior (2026-12-06, 2 bugs reales — detectados al correr el CLI de
+  jobs de VERDAD, como proceso de terminal separado, en vez de solo bajo pytest; ver
+  `scripts/egrid_testing/README.md` para la guía de prueba manual completa):**
+  1. **`python -m app.jobs.run <nombre>` truena con `NoReferencedTableError`
+     ("could not find table 'cuenta_contable'"...).** Cada job solo importa los
+     modelos que toca directamente (`FacturaCliente`/`EmpresaFacturadora`), pero
+     `FacturaClienteService.timbrar()` resuelve relaciones hacia muchos otros
+     (`CuentaContable`, `CobranzaFactura`, `OrdenCliente`, `Requisicion`...).
+     SQLAlchemy resuelve esas FKs por NOMBRE de tabla la primera vez que se usa el
+     mapper — si esa clase nunca se importó en el proceso, truena. Bajo pytest nunca
+     se veía: la suite ya había importado casi todos los modelos antes de llegar a
+     cualquier prueba. **Fix:** `app/jobs/run.py` importa `app.main` al principio,
+     SOLO por su efecto de registrar todos los modelos vía sus routers (nunca usa su
+     `app` de FastAPI ni abre conexión — el engine sigue siendo perezoso).
+  2. **La cancelación nunca avanzaba de "en proceso" a "cancelado" al correr el job
+     de verdad dos veces.** `TimbradoExportEgridMock` simulaba el ciclo asíncrono con
+     2 `dict` a nivel de módulo — funciona perfecto bajo pytest (un solo proceso para
+     toda la suite) pero el uso REAL del scheduler es "un proceso nuevo por cada
+     invocación del CLI": con el estado solo en memoria, cada corrida se veía como
+     "la primera vez" y la cancelación se quedaba pegada para siempre en
+     `pendiente_cancelado_pac`. **Fix:** el mock ahora respalda sus 2 `dict` en un
+     archivo JSON chico (`settings.egrid_mock_state_path`, default
+     `.egrid_mock_state.json`, en `.gitignore` — nunca se usa en `EGRID_MODO=real`):
+     cada llamada primero carga lo que haya en el archivo, opera, y guarda de vuelta.
+     El fixture `_reset_egrid_mock` (`conftest.py`) ahora limpia memoria Y archivo
+     (`adapter_mock._resetear_estado()`), para que las pruebas seguan aisladas entre
+     sí igual que antes.
+  **Verificado de punta a punta, contra una COPIA de `dev_ordenes.db` (nunca se tocó
+  la base real del usuario) con el backend corriendo de verdad en un puerto aparte:**
+  tomada una factura real `preparada` (`FSOIR-1`) → `POST /timbrar-egrid` →
+  `enviada_a_timbrado` → `python -m app.jobs.run consultar_estatus_timbrado` (proceso
+  nuevo) → `timbrada` con `folio_fiscal_sat` lleno; tomada una factura real `timbrada`
+  (`FMEX-2411202601`) → `POST /cancelar` → `pendiente_cancelado_pac` → 1a corrida del
+  job (proceso nuevo) → sigue `pendiente_cancelado_pac` → 2a corrida (OTRO proceso
+  nuevo) → `cancelada`, con `motivo_cancelacion` correcto. Suite completa de backend
+  en verde después de ambos fixes, `ruff`/`mypy` sin errores nuevos.
+  **Hallazgo aparte, sin relación con EGRID, NO corregido aquí:**
+  `scripts/seed_dev.py` está roto contra el esquema actual (`FacturaAgencia` ya no
+  acepta `orden_id` como argumento — se movió a la tabla puente `FacturaAgenciaOrden`
+  en una migración anterior y el script de un solo uso nunca se actualizó). Se
+  documenta para que el equipo lo arregle en otra tarea; la guía de prueba manual de
+  EGRID lo evita a propósito (busca facturas YA existentes en vez de sembrar).

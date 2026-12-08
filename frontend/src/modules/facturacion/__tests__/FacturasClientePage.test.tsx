@@ -21,6 +21,7 @@ vi.mock("../api", () => ({
     list: (params: unknown) => listMock(params),
     create: vi.fn(),
     enviarATimbrado: vi.fn(),
+    timbrarViaEgrid: vi.fn(),
     timbrar: vi.fn(),
     entregar: vi.fn(),
     cancelar: vi.fn(),
@@ -87,6 +88,8 @@ const base: FacturaCliente = {
   empresa_facturadora: "OIR Comercial",
   folio_orden: "OC-2026-0041",
   facturas_relacionadas_ids: [],
+  ultimo_error_timbrado: null,
+  ultimo_error_cancelacion: null,
 };
 
 function renderCon(factura: FacturaCliente, onIrAListasParaFacturar: () => void = vi.fn()) {
@@ -210,10 +213,10 @@ describe("FacturasClientePage", () => {
     expect(screen.queryByText("Facturas relacionadas")).not.toBeInTheDocument();
   });
 
-  it("en 'preparada' ofrece enviar a timbrado, pero NO registrar timbrado", async () => {
+  it("en 'preparada' ofrece Timbrar (vía EGRID), pero NO registrar timbrado", async () => {
     renderCon(base);
     (await screen.findByText("A-1041")).click();
-    await waitFor(() => expect(screen.getByText("Marcar enviada a timbrado →")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Timbrar")).toBeInTheDocument());
     expect(screen.queryByText("Registrar respuesta del timbrado →")).not.toBeInTheDocument();
     expect(screen.queryByText("Marcar entregada")).not.toBeInTheDocument();
   });
@@ -487,7 +490,9 @@ describe("FacturasClientePage", () => {
       "Detalle.ClaveProdServ",
       "AGREGADOS.UsoCFDI",
     ]);
-    renderCon(base);
+    // "Archivo plano" ya no se ofrece en "preparada" (el botón "Timbrar" la reemplaza,
+    // ADR nuevo 2026-12-05) — se conserva en estados posteriores como respaldo/consulta.
+    renderCon({ ...base, estado_facturacion: "timbrada" });
     (await screen.findByText("A-1041")).click();
     (await screen.findByText(/Archivo plano/)).click();
 
@@ -518,7 +523,7 @@ describe("FacturasClientePage", () => {
   it("si el archivo está completo lo dice, sin alarmar", async () => {
     const { facturaClienteApi } = await import("../api");
     vi.mocked(facturaClienteApi.descargarArchivoPlano).mockResolvedValue([]);
-    renderCon(base);
+    renderCon({ ...base, estado_facturacion: "timbrada" });
     (await screen.findByText("A-1041")).click();
     (await screen.findByText(/Archivo plano/)).click();
 
@@ -530,7 +535,7 @@ describe("FacturasClientePage", () => {
     async () => {
       const { facturaClienteApi } = await import("../api");
       vi.mocked(facturaClienteApi.descargarArchivoPlano).mockResolvedValue([]);
-      renderCon(base);
+      renderCon({ ...base, estado_facturacion: "timbrada" });
       (await screen.findByText("A-1041")).click();
       (await screen.findByText(/Archivo plano/)).click();
       expect(await screen.findByText(/Archivo generado y completo/)).toBeInTheDocument();
@@ -685,9 +690,7 @@ describe("Notas de Crédito", () => {
   it('"+ Nota de crédito" NO aparece antes de timbrar (estado "preparada")', async () => {
     renderCon({ ...base, estado_facturacion: "preparada" });
     (await screen.findByText("A-1041")).click();
-    await waitFor(() =>
-      expect(screen.getByText("Marcar enviada a timbrado →")).toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.getByText("Timbrar")).toBeInTheDocument());
     expect(screen.queryByText("+ Nota de crédito")).not.toBeInTheDocument();
   });
 

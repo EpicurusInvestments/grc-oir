@@ -79,6 +79,11 @@ export function useFacturasCliente(filtros: FiltrosFacturaCliente) {
     onSuccess: invalidar,
   });
 
+  const timbrarViaEgrid = useMutation({
+    mutationFn: (id: string) => facturaClienteApi.timbrarViaEgrid(id),
+    onSuccess: invalidar,
+  });
+
   const timbrar = useMutation({
     mutationFn: ({ id, data }: { id: string; data: TimbrarInput }) =>
       facturaClienteApi.timbrar(id, data),
@@ -103,7 +108,7 @@ export function useFacturasCliente(filtros: FiltrosFacturaCliente) {
     },
   });
 
-  return { list, crear, enviarATimbrado, timbrar, entregar, cancelar };
+  return { list, crear, enviarATimbrado, timbrarViaEgrid, timbrar, entregar, cancelar };
 }
 
 // ── FacturaAfiliado ───────────────────────────────────────────────────────────

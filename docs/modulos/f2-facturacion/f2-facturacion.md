@@ -1209,6 +1209,31 @@ capturarlos por factura — pero eso no existe hoy como estado posible en `Orden
 ni `FacturaCliente`, así que anticiparlo sin que el negocio lo pida sería inventar un
 campo sin uso real.
 
+## Timbrado real vía EGRID (ADR-302, petición del usuario 2026-12-05)
+
+El botón **"Timbrar"** (`estado === "preparada"`) reemplaza, de cara al usuario, tanto
+"Archivo plano" como "Marcar enviada a timbrado": en vez de descargar el archivo V40
+para subirlo a mano al PAC, el sistema llama directo a las APIs de **EGRID**
+(`POST /clientes/{id}/timbrar-egrid`). Sigue sin timbrar (CLAUDE.md §6): EGRID
+firma el CFDI, el sistema solo prepara el JSON y recibe la respuesta.
+
+- **Factura/NC solamente** — Complemento de Pago sigue con su "Archivo Plano
+  (ejemplo)" de ADR-301; la documentación de EGRID no trae el JSON de un CFDI "Pago".
+- **Cancelar una factura ya timbrada ya NO es instantáneo.** Pasa por
+  `EstadoFacturacion.PENDIENTE_CANCELADO_PAC` hasta que el scheduler (ver
+  `docs/modulos/jobs.md`) confirme con EGRID que el SAT la canceló — o la regrese a
+  `timbrada`/`entregada` si el receptor rechaza la solicitud. Cancelar desde
+  `preparada`/`enviada_a_timbrado` (nunca se timbró) sigue siendo instantáneo.
+- **Adaptador mock por default** (`EGRID_MODO=mock`, `.env.example`): no hay token
+  real de EGRID todavía. El real (`app/integrations/egrid/adapter_real.py`) ya está
+  completo, listo para activarse con una sola variable de entorno.
+- **Hueco de documentación real, no una suposición**: ningún endpoint de EGRID que
+  compartió el usuario trae el XML/PDF del CFDI ya timbrado ni la fecha real de
+  timbrado — el job los deja `None` (como ya permitía capturarlos después a mano,
+  opcional) y usa la fecha de su propia corrida. Falta que EGRID confirme un endpoint
+  de descarga de documentos antes de poder automatizar esa parte.
+- Detalle completo del diseño: ver ADR-302 en `docs/arquitectura.md`.
+
 ## Pendientes / dudas
 
 - ~~Formato real del archivo plano del PAC~~ **RESUELTO** en la Tanda 5 (ADR-048): el

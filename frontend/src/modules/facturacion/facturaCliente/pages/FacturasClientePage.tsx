@@ -131,7 +131,7 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
     q: q || undefined,
     estado_facturacion: ESTADO_POR_FILTRO[filtro],
   };
-  const { list, crear, enviarATimbrado, timbrar, entregar, cancelar } = useFacturasCliente(filtros);
+  const { list, crear, timbrarViaEgrid, timbrar, entregar, cancelar } = useFacturasCliente(filtros);
   // Solo para saber si queda algo por facturar y así habilitar/inhabilitar el botón del
   // header — la bandeja en sí vive en «Listas para facturar» (ADR pendiente de numerar).
   const porFacturar = useOrdenesPorFacturar({ page: 1, size: 1 });
@@ -554,14 +554,32 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
 
           {estado === "preparada" && (
             <div className="state-msg" style={{ textAlign: "left" }}>
-              <strong>Lista para enviar a timbrado.</strong> Descarga el archivo plano,
-              envíalo al timbrador externo y regresa a registrar el folio fiscal.
+              <strong>Lista para timbrar.</strong> El botón "Timbrar" la manda directo a
+              EGRID; cuando confirme, el folio fiscal se registra solo.
+            </div>
+          )}
+          {estado === "preparada" && selected.ultimo_error_timbrado && (
+            <div className="state-msg error" style={{ textAlign: "left" }}>
+              <strong>EGRID rechazó el último envío:</strong> {selected.ultimo_error_timbrado}
+            </div>
+          )}
+          {estado === "pendiente_cancelado_pac" && (
+            <div className="state-msg" style={{ textAlign: "left" }}>
+              <strong>Esperando que EGRID confirme la cancelación.</strong> El scheduler
+              consulta el estatus periódicamente; cuando el SAT la confirme, la factura
+              pasará a "Cancelada" sola.
+            </div>
+          )}
+          {["timbrada", "entregada"].includes(estado) && selected.ultimo_error_cancelacion && (
+            <div className="state-msg error" style={{ textAlign: "left" }}>
+              <strong>EGRID rechazó la última solicitud de cancelación:</strong>{" "}
+              {selected.ultimo_error_cancelacion}
             </div>
           )}
           {estado === "enviada_a_timbrado" && (
             <div className="state-msg" style={{ textAlign: "left" }}>
-              <strong>Esperando respuesta del timbrado.</strong> Cuando la recibas, captura el
-              folio fiscal.
+              <strong>Esperando respuesta de EGRID.</strong> El scheduler consulta el
+              estatus periódicamente; cuando confirme, el folio fiscal se registra solo.
             </div>
           )}
         </div>
@@ -603,8 +621,13 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {/* Notas de Crédito (`tipo_comprobante === "E"`) ya generan el archivo
                 plano (petición del usuario 2026-11-27) — cualquier OTRO tipo (p.ej.
-                "P") sigue fuera de alcance, el backend lo rechaza con 409. */}
+                "P") sigue fuera de alcance, el backend lo rechaza con 409.
+                Ya NO se ofrece en "preparada" (petición del usuario, 2026-12-05): el
+                botón "Timbrar" de abajo reemplaza ese paso — se manda directo a
+                EGRID en vez de descargar el archivo para subirlo a mano. Se conserva
+                en los estados posteriores como respaldo/consulta. */}
             {estado !== "cancelada" &&
+              estado !== "preparada" &&
               (selected.tipo_comprobante == null ||
                 selected.tipo_comprobante === "I" ||
                 selected.tipo_comprobante === "E") && (
@@ -633,11 +656,12 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
             {estado === "preparada" && (
               <button
                 type="button"
-                className="btn btn-sm"
-                disabled={enviarATimbrado.isPending}
-                onClick={() => ejecutar(() => enviarATimbrado.mutateAsync(selected.factura_id))}
+                className="btn btn-sm btn-primary"
+                disabled={timbrarViaEgrid.isPending}
+                title="Manda la factura directo a EGRID para timbrarla."
+                onClick={() => ejecutar(() => timbrarViaEgrid.mutateAsync(selected.factura_id))}
               >
-                Marcar enviada a timbrado →
+                {timbrarViaEgrid.isPending ? "Timbrando…" : "Timbrar"}
               </button>
             )}
             {estado === "enviada_a_timbrado" && (
@@ -680,7 +704,9 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
                 disabled={cancelar.isPending}
                 title={
                   ["timbrada", "entregada"].includes(estado)
-                    ? "La orden asociada regresará a «orden cerrada» y podrá volver a facturarse."
+                    ? "Se le pide la cancelación a EGRID — puede quedar 'Pendiente " +
+                      "cancelado PAC' hasta que el SAT la confirme. La orden asociada " +
+                      "regresará a «orden cerrada» una vez confirmada."
                     : undefined
                 }
                 onClick={() => setACancelar(selected)}

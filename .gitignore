@@ -47,3 +47,6 @@ tmp/
 
 # Almacenamiento local de adjuntos (STORAGE_BACKEND=local): PDFs de dev, no se versionan
 _storage_local/
+
+# Estado del adaptador MOCK de EGRID (ADR-302) — solo para pruebas manuales locales
+backend/.egrid_mock_state.json

@@ -1,0 +1,275 @@
+{
+  "info": {
+    "name": "GRC-OIR — Timbrado real vía EGRID (ADR-302)",
+    "description": "Colección de prueba manual del flujo completo de timbrado/cancelación vía EGRID. Dos formas de usarla, ver README.md en este mismo folder:\n\n1) Contra el backend con EGRID_MODO=mock (default) — solo necesitas el backend corriendo.\n2) Contra el backend con EGRID_MODO=real apuntando al mock_egrid_server.py standalone (carpeta 'Mock EGRID standalone') — para probar el adaptador real por HTTP de verdad.\n\nUsa la carpeta '0. Buscar facturas de prueba' primero: toma el factura_id de una factura real ya existente en tu propia base de desarrollo (en 'preparada' y en 'timbrada') y pégalo en las variables de la colección — NO dependas de 'scripts/seed_dev.py' para esto: a la fecha de este ADR ese script está roto contra el esquema actual (FacturaAgencia ya no tiene 'orden_id'), problema preexistente sin relación con EGRID.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:8000/api/v1" },
+    { "key": "mock_egrid_url", "value": "http://localhost:9000" },
+    { "key": "factura_preparada_id", "value": "PEGA-AQUI-EL-ID-DE-UNA-FACTURA-PREPARADA" },
+    { "key": "factura_timbrada_id", "value": "PEGA-AQUI-EL-ID-DE-UNA-FACTURA-TIMBRADA" }
+  ],
+  "auth": {
+    "type": "noauth"
+  },
+  "item": [
+    {
+      "name": "0. Buscar facturas de prueba (en TU propia base)",
+      "description": "Corre estas dos primero y copia un 'factura_id' de cada respuesta a las variables de la colección (factura_preparada_id / factura_timbrada_id). Si alguna lista viene vacía, crea una factura nueva con 'POST /facturacion/clientes' (necesitas una OrdenCliente en 'orden_cerrada' — fuera del alcance de esta colección) o pide prestada una de otra pantalla del sistema.",
+      "item": [
+        {
+          "name": "0.1 Listar facturas en 'preparada'",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes?estado_facturacion=preparada&page_size=5",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes"],
+              "query": [
+                { "key": "estado_facturacion", "value": "preparada" },
+                { "key": "page_size", "value": "5" }
+              ]
+            },
+            "description": "Toma 'items[0].factura_id' (o 'numero_factura' para identificarla en pantalla) y pégalo en la variable factura_preparada_id."
+          }
+        },
+        {
+          "name": "0.2 Listar facturas en 'timbrada'",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes?estado_facturacion=timbrada&page_size=5",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes"],
+              "query": [
+                { "key": "estado_facturacion", "value": "timbrada" },
+                { "key": "page_size", "value": "5" }
+              ]
+            },
+            "description": "Toma 'items[0].factura_id' y pégalo en la variable factura_timbrada_id. Usa una Nota de Crédito también si quieres probar ese camino (mismo endpoint, mismo comportamiento: tipo_comprobante='E')."
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Backend GRC-OIR (flujo real)",
+      "item": [
+        {
+          "name": "1.1 Ver factura preparada",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_preparada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_preparada_id}}"]
+            },
+            "description": "Debe regresar estado_facturacion = 'preparada'. Si da 404, revisa la carpeta '0' de arriba: la variable factura_preparada_id sigue con el placeholder."
+          }
+        },
+        {
+          "name": "1.2 Timbrar (POST /timbrar-egrid)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_preparada_id}}/timbrar-egrid",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_preparada_id}}", "timbrar-egrid"]
+            },
+            "description": "Si EGRID (mock o real) acepta, regresa 200 con estado_facturacion = 'enviada_a_timbrado'. Si rechaza, 409 con el motivo exacto en 'detalles'."
+          }
+        },
+        {
+          "name": "1.3 Ver factura (debe decir 'enviada_a_timbrado')",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_preparada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_preparada_id}}"]
+            }
+          }
+        },
+        {
+          "name": "1.4 (correr en terminal) python -m app.jobs.run consultar_estatus_timbrado",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/facturacion/clientes/{{factura_preparada_id}}", "host": ["{{base_url}}"], "path": ["facturacion", "clientes", "{{factura_preparada_id}}"] },
+            "description": "Este paso NO es una llamada HTTP — los jobs son CLI, no endpoints. Desde backend/, con el entorno del proyecto activo:\n\n  python -m app.jobs.run consultar_estatus_timbrado\n\nUsa el request 1.5 de abajo para confirmar el resultado."
+          }
+        },
+        {
+          "name": "1.5 Ver factura (debe decir 'timbrada' + folio_fiscal_sat)",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_preparada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_preparada_id}}"]
+            }
+          }
+        },
+        {
+          "name": "1.6 Ver factura ya timbrada",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_timbrada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_timbrada_id}}"]
+            },
+            "description": "Debe regresar estado_facturacion = 'timbrada'. Esta es una factura DISTINTA a la de arriba (ya timbrada de antes), tomada de la carpeta '0'."
+          }
+        },
+        {
+          "name": "1.7 Cancelar (POST /cancelar)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"motivo\": \"Prueba manual EGRID (Postman)\"\n}"
+            },
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_timbrada_id}}/cancelar",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_timbrada_id}}", "cancelar"]
+            },
+            "description": "Una factura YA TIMBRADA pasa por EGRID primero: debe regresar 200 con estado_facturacion = 'pendiente_cancelado_pac' (NO 'cancelada' — eso es lo nuevo de ADR-302)."
+          }
+        },
+        {
+          "name": "1.8 Ver factura (debe decir 'pendiente_cancelado_pac')",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_timbrada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_timbrada_id}}"]
+            }
+          }
+        },
+        {
+          "name": "1.9 (correr en terminal, 2 VECES) python -m app.jobs.run consultar_estatus_cancelacion",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/facturacion/clientes/{{factura_timbrada_id}}", "host": ["{{base_url}}"], "path": ["facturacion", "clientes", "{{factura_timbrada_id}}"] },
+            "description": "Tampoco es HTTP. Corre esto DOS veces seguidas, cada una COMO PROCESO NUEVO (así es como lo correría el scheduler de verdad — el mock reporta 'En proceso' la 1a vez y 'Cancelado' la 2a):\n\n  python -m app.jobs.run consultar_estatus_cancelacion\n  python -m app.jobs.run consultar_estatus_cancelacion\n\nUsa el request 1.10 para confirmar."
+          }
+        },
+        {
+          "name": "1.10 Ver factura (debe decir 'cancelada')",
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "X-Dev-User", "value": "dev.admin" },
+              { "key": "X-Dev-Area", "value": "admin" }
+            ],
+            "url": {
+              "raw": "{{base_url}}/facturacion/clientes/{{factura_timbrada_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["facturacion", "clientes", "{{factura_timbrada_id}}"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Mock EGRID standalone (puerto 9000)",
+      "description": "Solo tiene sentido si corriste 'python -m scripts.egrid_testing.mock_egrid_server' Y pusiste EGRID_MODO=real + EGRID_BASE_URL_FACTURACION/CANCELACION=http://localhost:9000 en el backend. Estas requests pegan DIRECTO al mock, sin pasar por el backend — útil para entender el contrato o depurar sin el backend de por medio.",
+      "item": [
+        {
+          "name": "2.1 Reset del estado del mock",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{mock_egrid_url}}/_reset", "host": ["{{mock_egrid_url}}"], "path": ["_reset"] }
+          }
+        },
+        {
+          "name": "2.2 Ver estado del mock",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{mock_egrid_url}}/_debug", "host": ["{{mock_egrid_url}}"], "path": ["_debug"] }
+          }
+        },
+        {
+          "name": "2.3 searching/GetInfoCFDI (factura no enviada todavía)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"folioInterno\": \"FSOIR-1\",\n  \"rfcEmisor\": \"OTE900101AB1\"\n}"
+            },
+            "url": { "raw": "{{mock_egrid_url}}/searching/api/GetInfoCFDI", "host": ["{{mock_egrid_url}}"], "path": ["searching", "api", "GetInfoCFDI"] },
+            "description": "Antes de que el backend mande 'sending', esto regresa estatus=NO_ENCONTRADO — así se ve la diferencia. Cambia 'folioInterno'/'rfcEmisor' por los de la factura que estés usando."
+          }
+        },
+        {
+          "name": "2.4 canceling/CancelarCFDI (simulado, directo)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9F2A1C7E-0001-4B3D-9E11-AA0102030405\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}"
+            },
+            "url": { "raw": "{{mock_egrid_url}}/canceling/api/CancelarCFDI", "host": ["{{mock_egrid_url}}"], "path": ["canceling", "api", "CancelarCFDI"] },
+            "description": "1a vez: clave 211 (en proceso). Vuelve a mandar la misma request y verás clave 202 (ya cancelado)."
+          }
+        },
+        {
+          "name": "2.5 canceling/ObtenerEstatus (simulado, directo)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9F2A1C7E-0001-4B3D-9E11-AA0102030405\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}"
+            },
+            "url": { "raw": "{{mock_egrid_url}}/canceling/api/ObtenerEstatus", "host": ["{{mock_egrid_url}}"], "path": ["canceling", "api", "ObtenerEstatus"] },
+            "description": "1a vez: estatusCancelacionSAT = 'En proceso'. Vuelve a mandar la misma request y verás estadoSAT = 'Cancelado'."
+          }
+        }
+      ]
+    }
+  ]
+}

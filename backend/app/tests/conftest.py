@@ -31,6 +31,26 @@ from app.tests._demo import (
 
 
 @pytest.fixture(autouse=True)
+def _reset_egrid_mock():  # type: ignore[no-untyped-def]
+    """`TimbradoExportEgridMock` simula el estatus asíncrono de EGRID con 2 dict a
+    nivel de MÓDULO, respaldados en un archivo (ver su docstring: el archivo existe
+    para que el estado sobreviva entre invocaciones SEPARADAS del CLI de jobs — un
+    bug real, detectado al correr `python -m app.jobs.run` de verdad en vez de solo
+    bajo pytest: cada corrida es un proceso nuevo, y sin el archivo la cancelación
+    nunca avanzaba de "en proceso" a "cancelado"). Varias pruebas reutilizan el MISMO
+    `folio_fiscal_sat` fijo (p.ej. "A1B2C3D4-..." en los fixtures de F2) — sin este
+    reset (memoria Y archivo), una prueba anterior que ya canceló ese folio deja al
+    mock pensando que "ya se había pedido", y la siguiente prueba recibe la clave 202
+    en vez de la 211 (bug real, detectado al correr la suite completa: dependía del
+    orden de las pruebas)."""
+    from app.integrations.egrid import adapter_mock
+
+    adapter_mock._resetear_estado()
+    yield
+    adapter_mock._resetear_estado()
+
+
+@pytest.fixture(autouse=True)
 def _auth_por_headers(monkeypatch):  # type: ignore[no-untyped-def]
     """Proveedor de autenticación por defecto en las pruebas: `dev_headers`.
 
