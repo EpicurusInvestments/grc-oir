@@ -14,3 +14,8 @@ output "db_subnet_group_name" { value = module.environment.db_subnet_group_name 
 output "db_secret_arn" { value = module.environment.db_secret_arn }
 output "jwt_secret_arn" { value = module.environment.jwt_secret_arn }
 output "backend_log_group" { value = module.environment.backend_log_group }
+
+output "alb_dns_name" { value = module.environment.alb_dns_name }
+output "target_group_arn" { value = module.environment.target_group_arn }
+output "acm_api_cert_arn" { value = module.environment.acm_api_cert_arn }
+output "acm_api_validation_records" { value = module.environment.acm_api_validation_records }
