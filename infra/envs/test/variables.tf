@@ -18,6 +18,10 @@ variable "rds_master_password" {
 variable "backend_desired_count" { type = number }
 variable "backend_cpu" { type = number }
 variable "backend_memory" { type = number }
+variable "backend_image_tag" {
+  type    = string
+  default = "latest"
+}
 variable "force_https_redirect" { type = bool }
 variable "admin_ssh_cidrs" { type = list(string) }
 

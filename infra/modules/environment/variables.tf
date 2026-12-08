@@ -73,6 +73,12 @@ variable "backend_memory" {
   type        = number
 }
 
+variable "backend_image_tag" {
+  description = "Tag de la imagen del backend en ECR para la task definition inicial. El pipeline luego despliega por :sha."
+  type        = string
+  default     = "latest"
+}
+
 variable "force_https_redirect" {
   description = "Si true, el listener :80 del ALB redirige a 443 en vez de forward."
   type        = bool

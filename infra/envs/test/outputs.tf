@@ -19,3 +19,9 @@ output "alb_dns_name" { value = module.environment.alb_dns_name }
 output "target_group_arn" { value = module.environment.target_group_arn }
 output "acm_api_cert_arn" { value = module.environment.acm_api_cert_arn }
 output "acm_api_validation_records" { value = module.environment.acm_api_validation_records }
+
+output "ecs_cluster_name" { value = module.environment.ecs_cluster_name }
+output "ecs_service_name" { value = module.environment.ecs_service_name }
+output "backend_task_family" { value = module.environment.backend_task_family }
+output "ecs_execution_role_arn" { value = module.environment.ecs_execution_role_arn }
+output "ecs_task_role_arn" { value = module.environment.ecs_task_role_arn }

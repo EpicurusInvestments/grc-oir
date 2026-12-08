@@ -21,6 +21,7 @@ module "environment" {
   backend_desired_count = var.backend_desired_count
   backend_cpu           = var.backend_cpu
   backend_memory        = var.backend_memory
+  backend_image_tag     = var.backend_image_tag
   force_https_redirect  = var.force_https_redirect
   admin_ssh_cidrs       = var.admin_ssh_cidrs
 
