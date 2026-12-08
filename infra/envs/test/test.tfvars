@@ -16,6 +16,7 @@ rds_master_username = "saBDGRCOIRtest"
 backend_desired_count = 1
 backend_cpu           = 512
 backend_memory        = 1024
+backend_image_tag = "a1d2ce5d411041181ba4abd368d7410238b0d892"
 
 # Listener :80 -> redirect 443 (hacerlo bien desde el inicio)
 force_https_redirect  = true
