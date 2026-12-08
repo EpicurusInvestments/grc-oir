@@ -32,3 +32,7 @@ output "cloudfront_domain_name" { value = module.environment.cloudfront_domain_n
 output "cloudfront_distribution_id" { value = module.environment.cloudfront_distribution_id }
 output "acm_frontend_cert_arn" { value = module.environment.acm_frontend_cert_arn }
 output "acm_frontend_validation_records" { value = module.environment.acm_frontend_validation_records }
+
+output "bastion_public_ip" { value = module.environment.bastion_public_ip }
+output "bastion_instance_id" { value = module.environment.bastion_instance_id }
+output "bastion_key_name" { value = module.environment.bastion_key_name }

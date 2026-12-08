@@ -24,6 +24,7 @@ variable "backend_image_tag" {
 }
 variable "force_https_redirect" { type = bool }
 variable "admin_ssh_cidrs" { type = list(string) }
+variable "bastion_public_key" { type = string }
 
 # Recursos compartidos (se referencian, no se crean aquí)
 variable "ecr_repository_url" { type = string }

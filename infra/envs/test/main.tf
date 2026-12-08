@@ -24,6 +24,7 @@ module "environment" {
   backend_image_tag     = var.backend_image_tag
   force_https_redirect  = var.force_https_redirect
   admin_ssh_cidrs       = var.admin_ssh_cidrs
+  bastion_public_key    = var.bastion_public_key
 
   ecr_repository_url       = var.ecr_repository_url
   option_group_name        = var.option_group_name
