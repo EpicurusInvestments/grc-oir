@@ -52,7 +52,7 @@ variable "rds_master_username" {
 }
 
 variable "rds_master_password" {
-  description = "Contraseña maestra de la RDS. Pasar al apply vía TF_VAR_rds_master_password (no en el repo). ignore_changes evita que TF la revierta."
+  description = "Contraseña maestra de la RDS. Pasar al apply vía TF_VAR_rds_master_password (no en el repo)."
   type        = string
   sensitive   = true
   default     = "" # se exige SOLO en el primer apply; luego se ignora
@@ -88,6 +88,11 @@ variable "force_https_redirect" {
 variable "admin_ssh_cidrs" {
   description = "IPs /32 de administradores autorizadas a SSH al bastión."
   type        = list(string)
+}
+
+variable "bastion_public_key" {
+  description = "Llave SSH PÚBLICA del administrador para el key pair del bastión (no es sensible)."
+  type        = string
 }
 
 # ---- Recursos compartidos de cuenta (se referencian con data sources) ----

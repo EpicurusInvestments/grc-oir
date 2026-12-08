@@ -34,3 +34,6 @@ admin_ssh_cidrs       = [
 ecr_repository_url       = "272379234020.dkr.ecr.us-west-2.amazonaws.com/grc-oir/backend"
 option_group_name        = "grc-oir-sqlserver-ex-2022"
 backup_restore_role_name  = "grc-oir-rds-backup-restore-role"
+
+# Clave publica SSH para el Bastion
+bastion_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOLV4+QiQMi9xkSHw8nvJmf2Y1UedK8AUrss+csGg4lT grc-oir-dev-yreyes"

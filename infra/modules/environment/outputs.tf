@@ -72,3 +72,11 @@ output "acm_frontend_validation_records" {
     }
   ]
 }
+
+# ---- Bastión ----
+output "bastion_public_ip" {
+  description = "IP pública del bastión (cambia al detener/encender si no se usa EIP)."
+  value       = aws_instance.bastion.public_ip
+}
+output "bastion_instance_id" { value = aws_instance.bastion.id }
+output "bastion_key_name" { value = aws_key_pair.bastion.key_name }
