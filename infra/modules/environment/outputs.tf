@@ -61,6 +61,22 @@ output "db_subnet_group_name" {
   value       = aws_db_subnet_group.this.name
 }
 
+# ---- Secretos y logs ----
+output "db_secret_arn" {
+  description = "ARN del secreto de BD (grc-oir/<env>/db)."
+  value       = aws_secretsmanager_secret.db.arn
+}
+
+output "jwt_secret_arn" {
+  description = "ARN del secreto JWT (grc-oir/<env>/jwt)."
+  value       = aws_secretsmanager_secret.jwt.arn
+}
+
+output "backend_log_group" {
+  description = "Log group del backend en CloudWatch."
+  value       = aws_cloudwatch_log_group.backend.name
+}
+
 # ---- Próximas tandas (placeholder) ----
 # output "alb_dns_name" { ... }
 # output "cloudfront_domain_name" { ... }
