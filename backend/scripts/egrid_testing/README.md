@@ -5,12 +5,16 @@ cancelar → scheduler) sin tener todavía el token real de EGRID. Nada de aquí
 producción.
 
 Archivos:
-- `postman_collection.json` — colección para importar en Postman.
-- `mock_egrid_server.py` — servidor local que simula las 4 APIs reales de EGRID (solo
-  hace falta si quieres probar el adaptador REAL por HTTP; para lo normal no es
-  necesario, ver abajo).
+- `postman_collection.json` — colección para importar en Postman (Modos A/B, factura
+  real de tu propia base).
+- `mock_egrid_server.py` — servidor local que simula las 5 APIs reales de EGRID (Modo
+  B — solo hace falta si quieres probar el adaptador REAL por HTTP sin usar Postman
+  como mock; para lo normal no es necesario, ver abajo).
+- `postman_mock_server_collection.json` — colección para convertir en **Postman Mock
+  Server** (Modo C, petición del usuario 2026-12-09): Postman mismo responde las
+  peticiones HTTP reales que salen del backend, sin levantar nada en tu máquina.
 
-## Dos formas de probar
+## Formas de probar
 
 > **Nota aparte, sin relación con EGRID:** `scripts/seed_dev.py` está roto contra el
 > esquema actual (`FacturaAgencia` ya no tiene `orden_id` — se movió a la tabla puente
@@ -69,6 +73,29 @@ arriesgar pegarle al EGRID real:
 
 **Importante:** regresa `EGRID_MODO=mock` (o quita la variable, es el default) cuando
 termines — no dejes el backend apuntando al mock standalone por accidente.
+
+### C) Postman Mock Server (petición del usuario, 2026-12-09)
+
+En vez de levantar `mock_egrid_server.py` aparte, Postman puede "ser el servicio" él
+mismo: `postman_mock_server_collection.json` trae los 5 endpoints con una respuesta
+de ejemplo guardada por cada uno — Postman lo convierte en un **Mock Server** con una
+URL pública real (tipo `https://xxxx.mock.pstmn.io`), y ahí apuntas
+`EGRID_BASE_URL_FACTURACION`/`EGRID_BASE_URL_CANCELACION` (mismo mecanismo de siempre,
+no es localhost). Instrucciones completas dentro de la descripción de esa colección
+(impórtala en Postman y lee el campo "Overview"/"Docs" de la colección).
+
+Orden sugerido: primero las 3 operaciones no destructivas (sending/searching/VM —
+ninguna necesita tocar nada manualmente), cancelación al final (sí necesita cambiar a
+mano cuál respuesta de ejemplo está activa, entre la 1a y la 2a corrida del job —
+el Mock Server no alterna solo como sí lo hacía `mock_egrid_server.py`).
+
+**Hallazgo de esta sesión, pendiente de confirmar con EGRID:** el endpoint usado para
+descargar XML/PDF (`ApiGetDataVM/api/GetInfo`, "Recepción de documentos CFDI") está
+documentado por EGRID para consultar por rango de fechas y con campos de "proveedor"
+— pinta para el módulo de Facturas de proveedor, no para el CFDI que nosotros mandamos
+a timbrar. Se usa adaptado (mandando `uuid` en vez del rango) solo para esta ronda de
+pruebas — ver ADR-302 en `docs/arquitectura.md`, sección "Corrección posterior
+(2026-12-09)".
 
 ## Qué esperar en cada paso (resumen)
 

@@ -137,6 +137,18 @@ def test_mock_consultar_regresa_uuid_distinto_para_otra_factura() -> None:
     assert a.uuid != b.uuid
 
 
+def test_mock_obtener_documento_regresa_xml_y_pdf_segun_lo_pedido() -> None:
+    mock = TimbradoExportEgridMock()
+    ambos = mock.obtener_documento("cualquier-uuid", obtener_pdf=True, obtener_xml=True)
+    assert ambos.ok is True
+    assert ambos.xml_bytes is not None
+    assert ambos.pdf_bytes is not None
+
+    solo_xml = mock.obtener_documento("cualquier-uuid", obtener_pdf=False, obtener_xml=True)
+    assert solo_xml.xml_bytes is not None
+    assert solo_xml.pdf_bytes is None
+
+
 def test_mock_cancelar_primera_vez_queda_en_proceso_segunda_ya_cancelado() -> None:
     mock = TimbradoExportEgridMock()
     datos = DatosCancelacionCfdi(

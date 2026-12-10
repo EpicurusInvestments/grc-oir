@@ -10,12 +10,14 @@ F1/F3/NC que usa el registro manual, sin duplicar esa lógica aquí.
 
 from __future__ import annotations
 
+import uuid as uuid_mod
 from datetime import date
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.auth.identity import Area, CurrentUser
+from app.integrations.almacenamiento import get_almacenamiento
 from app.integrations.egrid import get_timbrado_egrid
 from app.jobs.resultado import ResultadoJob
 from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
@@ -26,6 +28,41 @@ from app.modules.facturacion.factura_cliente import (
     FacturaClienteService,
     TimbrarIn,
 )
+
+#: Mismo prefijo que usa la subida manual de "Registrar respuesta del timbrado"
+#: (`app/modules/facturacion/adjuntos.py`, `TipoAdjuntoFacturacion.CFDI_XML`/`_PDF`) —
+#: para que el XML/PDF que guarda este job se vea y descargue exactamente igual que
+#: uno cargado a mano.
+_PREFIJO_XML = "facturacion/cfdi/xml/"
+_PREFIJO_PDF = "facturacion/cfdi/pdf/"
+
+
+def _guardar_documento_descargado(
+    *, numero_factura: str, xml_bytes: bytes | None, pdf_bytes: bytes | None
+) -> tuple[str | None, str | None]:
+    """Guarda el XML/PDF que EGRID regresó (si los regresó) y devuelve sus claves de
+    almacenamiento (`xml_path`/`pdf_path` de `TimbrarIn`). `None` en lo que no se haya
+    podido descargar — el timbrado ya se confirmó por `searching`, así que esto nunca
+    debe tumbarlo; se puede cargar a mano después, igual que hoy."""
+    almacenamiento = get_almacenamiento()
+    xml_path: str | None = None
+    pdf_path: str | None = None
+    if xml_bytes:
+        xml_path = almacenamiento.subir(
+            prefijo=_PREFIJO_XML,
+            nombre_archivo=f"{uuid_mod.uuid4().hex}_{numero_factura}.xml",
+            contenido=xml_bytes,
+            content_type="application/xml",
+        )
+    if pdf_bytes:
+        pdf_path = almacenamiento.subir(
+            prefijo=_PREFIJO_PDF,
+            nombre_archivo=f"{uuid_mod.uuid4().hex}_{numero_factura}.pdf",
+            contenido=pdf_bytes,
+            content_type="application/pdf",
+        )
+    return xml_path, pdf_path
+
 
 NOMBRE = "consultar_estatus_timbrado"
 
@@ -60,14 +97,33 @@ def ejecutar(db: Session) -> ResultadoJob:
                 # corrida, no es un error.
                 continue
 
+            # Descarga del XML/PDF (petición del usuario, 2026-12-09): "mejor
+            # esfuerzo" — si falla (red, almacenamiento), el timbrado sigue adelante
+            # igual que antes (campos en None, cargables a mano después); el folio
+            # fiscal ya se confirmó arriba y no debe bloquearse por esto.
+            xml_path: str | None = None
+            pdf_path: str | None = None
+            try:
+                documento = get_timbrado_egrid().obtener_documento(
+                    consulta.uuid, obtener_pdf=True, obtener_xml=True
+                )
+                if documento.ok:
+                    xml_path, pdf_path = _guardar_documento_descargado(
+                        numero_factura=factura.numero_factura,
+                        xml_bytes=documento.xml_bytes,
+                        pdf_bytes=documento.pdf_bytes,
+                    )
+            except Exception:  # noqa: BLE001 — mejor esfuerzo, ver comentario arriba.
+                pass
+
             servicio.timbrar(
                 factura.factura_id,
                 TimbrarIn(
                     folio_fiscal_sat=consulta.uuid,
                     fecha_timbrado=date.today(),
                     serie_timbrado=None,
-                    xml_path=None,
-                    pdf_path=None,
+                    xml_path=xml_path,
+                    pdf_path=pdf_path,
                     facturado_en_sistema_externo=False,
                 ),
                 USUARIO_SISTEMA,

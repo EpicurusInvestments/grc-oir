@@ -1227,11 +1227,16 @@ firma el CFDI, el sistema solo prepara el JSON y recibe la respuesta.
 - **Adaptador mock por default** (`EGRID_MODO=mock`, `.env.example`): no hay token
   real de EGRID todavía. El real (`app/integrations/egrid/adapter_real.py`) ya está
   completo, listo para activarse con una sola variable de entorno.
-- **Hueco de documentación real, no una suposición**: ningún endpoint de EGRID que
-  compartió el usuario trae el XML/PDF del CFDI ya timbrado ni la fecha real de
-  timbrado — el job los deja `None` (como ya permitía capturarlos después a mano,
-  opcional) y usa la fecha de su propia corrida. Falta que EGRID confirme un endpoint
-  de descarga de documentos antes de poder automatizar esa parte.
+- **Fecha real de timbrado**: ningún endpoint de EGRID la regresa — el job usa la
+  fecha de su propia corrida.
+- **Descarga automática de XML/PDF (2026-12-09, petición del usuario, provisional)**:
+  el job ahora SÍ descarga y guarda el XML/PDF (`obtener_documento()`,
+  `ApiGetDataVM/api/GetInfo`) justo antes de timbrar, con el mismo mecanismo de
+  almacenamiento que la carga manual. **Duda de alcance sin resolver con EGRID**: ese
+  endpoint está documentado por rango de fechas y con campos de "proveedor" — pinta
+  para el módulo de Facturas de proveedor, no para el CFDI propio; se usa adaptado
+  (por `uuid`) mientras se confirma. Detalle en ADR-302, sección "Corrección posterior
+  (2026-12-09)".
 - Detalle completo del diseño: ver ADR-302 en `docs/arquitectura.md`.
 
 ## Pendientes / dudas

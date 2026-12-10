@@ -30,8 +30,19 @@ from app.integrations.egrid.port import (
     ResultadoConsultaCfdi,
     ResultadoConsultaEstatusCancelacion,
     ResultadoEnvioCfdi,
+    ResultadoObtenerDocumento,
 )
 from app.integrations.timbrado.port import DatosTimbrado
+
+#: XML/PDF de juguete para el Modo A (sin red) — contenido fijo, no depende del UUID
+#: pedido: lo único que importa aquí es que `obtener_documento()` regrese bytes no
+#: vacíos para ejercitar el guardado en `AlmacenamientoPort` end to end.
+_XML_SIMULADO = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b"<!-- XML de prueba del mock interno de EGRID (Modo A, sin valor fiscal). -->\n"
+    b'<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0"/>\n'
+)
+_PDF_SIMULADO = b"%PDF-1.4\n% PDF de prueba del mock interno de EGRID (Modo A).\n%%EOF"
 
 #: UUIDs ya mandados a cancelar — la 2a solicitud sobre el mismo UUID simula "ya estaba
 #: cancelado" (clave 202) en vez de "en proceso" (clave 211) otra vez.
@@ -116,6 +127,15 @@ class TimbradoExportEgridMock:
             uuid=uuid_simulado,
             rfc_receptor=None,
             estatus="OK",
+        )
+
+    def obtener_documento(
+        self, uuid: str, *, obtener_pdf: bool, obtener_xml: bool
+    ) -> ResultadoObtenerDocumento:
+        return ResultadoObtenerDocumento(
+            ok=True,
+            xml_bytes=_XML_SIMULADO if obtener_xml else None,
+            pdf_bytes=_PDF_SIMULADO if obtener_pdf else None,
         )
 
     def cancelar(self, datos: DatosCancelacionCfdi) -> ResultadoCancelacionCfdi:

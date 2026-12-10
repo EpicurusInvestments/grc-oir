@@ -70,6 +70,25 @@ class ResultadoCancelacionCfdi:
 
 
 @dataclass(frozen=True)
+class ResultadoObtenerDocumento:
+    """Respuesta de `ApiGetDataVM/api/GetInfo` (petición del usuario, 2026-12-09),
+    acotada a los 2 campos que de verdad usamos: `xmlBase64`/`pdfBase64` ya
+    decodificados a bytes (`None` si no se pidieron o si EGRID no los trajo).
+
+    **Provisional** (confirmar con EGRID antes de dar esto por definitivo): el
+    endpoint está documentado para consultar por RANGO DE FECHAS
+    (`FechaDe`/`FechaHasta`) y describe "XML de Proveedores" — pinta para el módulo
+    de Facturas de proveedor, no para recuperar el CFDI que NOSOTROS mandamos a
+    timbrar. Mientras se confirma, se usa igual pero mandando `uuid` en vez del
+    rango — ver `adapter_real.obtener_documento()`."""
+
+    ok: bool
+    motivo: str | None = None
+    xml_bytes: bytes | None = None
+    pdf_bytes: bytes | None = None
+
+
+@dataclass(frozen=True)
 class ResultadoConsultaEstatusCancelacion:
     """Respuesta de `ObtenerEstatus`: `{codigoEstatusSAT, esCancelableSAT, estadoSAT,
     estatusCancelacionSAT, validacionEfosSAT}`. `estado_sat` ∈ {Vigente, Cancelado};
@@ -93,6 +112,13 @@ class TimbradoEgridPort(Protocol):
     def consultar(self, numero_factura: str, rfc_emisor: str) -> ResultadoConsultaCfdi:
         """Consulta el estatus de timbrado (`searching`/`GetInfoCFDI`), por
         `folioInterno` (nuestro `numero_factura`) + `rfcEmisor`."""
+        ...
+
+    def obtener_documento(
+        self, uuid: str, *, obtener_pdf: bool, obtener_xml: bool
+    ) -> ResultadoObtenerDocumento:
+        """Descarga el XML/PDF ya timbrados (`ApiGetDataVM/api/GetInfo`, provisional
+        — ver `ResultadoObtenerDocumento`)."""
         ...
 
     def cancelar(self, datos: DatosCancelacionCfdi) -> ResultadoCancelacionCfdi:

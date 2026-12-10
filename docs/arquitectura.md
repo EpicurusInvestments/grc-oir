@@ -13170,16 +13170,53 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   criterio que "enviada a timbrado"). `ultimo_error_timbrado`/`ultimo_error_cancelacion`
   se muestran como banner persistente cuando existen.
 - **Fuera de alcance de esta ronda (confirmado con el usuario):**
-  - **Descarga automática de XML/PDF**: ningún endpoint documentado por EGRID
-    (`sending` no regresa cuerpo de éxito con datos; `searching` solo da
-    `uuid`/`rfcReceptor`/`estatus`/`msgError`) trae el XML o el PDF del CFDI ya
-    timbrado, ni la fecha real de timbrado — el job los deja en `None` (igual que ya
-    permite capturarlos después a mano, opcional) y usa la fecha de la corrida como
-    `fecha_timbrado`. Falta que EGRID confirme un endpoint de descarga de documentos
-    antes de poder automatizar esa parte.
+  - **Fecha real de timbrado**: ningún endpoint documentado por EGRID la regresa — el
+    job usa la fecha de la corrida como `fecha_timbrado`.
   - **Despliegue a producción del scheduler** (EventBridge/ECS): se queda en el
     `docker-compose.yml` local por ahora.
   - **Complemento de Pago** sigue con "Archivo Plano (ejemplo)" de ADR-301.
+- **Corrección posterior (2026-12-09, petición del usuario) — descarga automática de
+  XML/PDF, con una duda de alcance abierta:**
+  - El usuario compartió documentación adicional de EGRID (`APIS EGRID.pdf`) que
+    agrega un 3er endpoint no visto antes: `ApiGetDataVM/api/GetInfo` ("Recepción de
+    documentos CFDI"), que sí regresa `xmlBase64`/`pdfBase64`. **Duda sin resolver
+    con EGRID todavía**: su contrato documentado consulta por RANGO DE FECHAS
+    (`FechaDe`/`FechaHasta`) y su respuesta trae campos de "proveedor"
+    (`rfcProveedor`, `razonSocialProveedor`, `ordenCompra`) — todo apunta a que es
+    el endpoint del módulo de **Facturas de proveedor** (Afiliado/Agencia/Vendedor),
+    no el de recuperar el CFDI que NOSOTROS mandamos a timbrar vía `sending`.
+  - **Decisión explícita del usuario**: usarlo de todas formas para esta ronda de
+    pruebas, pero ADAPTADO — se manda `uuid` en vez del rango de fechas (junto con
+    `ObtenerPDF`/`ObtenerXML`) — hasta confirmar con EGRID el contrato real.
+    Documentado como "provisional" en el docstring de
+    `ResultadoObtenerDocumento` (`app/integrations/egrid/port.py`).
+  - Nuevo método `obtener_documento()` en el puerto EGRID (`port.py`,
+    `adapter_real.py`, `adapter_mock.py`). `consultar_estatus_timbrado.py` lo llama
+    justo antes de `timbrar()`: si trae XML/PDF, los guarda con
+    `AlmacenamientoPort.subir()` (mismo prefijo que la carga manual de "Registrar
+    respuesta del timbrado": `facturacion/cfdi/xml/` / `facturacion/cfdi/pdf/`) y
+    pasa esas claves a `TimbrarIn` en vez de `None`. "Mejor esfuerzo": si la
+    descarga falla (red, almacenamiento), el timbrado sigue adelante igual que
+    antes — el folio fiscal ya se confirmó por `searching` y no debe bloquearse por
+    esto; se puede cargar el XML/PDF a mano después, como ya se podía.
+  - **Verificado:** `test_mock_obtener_documento_regresa_xml_y_pdf_segun_lo_pedido`
+    (`test_f2_07_egrid_timbrado.py`) y
+    `test_job_descarga_y_guarda_xml_pdf_via_obtener_documento`
+    (`test_f2_08_jobs_egrid.py`, verifica que el archivo guardado se puede releer
+    con `AlmacenamientoPort.obtener()` y que su contenido es el esperado). Suite
+    completa en verde, `ruff`/`mypy` sin errores nuevos.
+  - **Nueva metodología de pruebas manuales (petición del usuario)**: en vez del
+    servidor mock standalone de Python, ahora se usa un **Postman Mock Server**
+    (`backend/scripts/egrid_testing/postman_mock_server_collection.json`) — una URL
+    pública que Postman hospeda, con una respuesta de ejemplo guardada por
+    endpoint. `EGRID_MODO=real` + `EGRID_BASE_URL_FACTURACION`/
+    `EGRID_BASE_URL_CANCELACION` apuntando ahí (ya eran variables de entorno
+    configurables desde ADR-302 original — no fue necesario agregar nada nuevo).
+    Limitación real: el Mock Server sirve SIEMPRE la misma respuesta guardada por
+    endpoint, así que el caso de 2 corridas del job de cancelación (1a "en
+    proceso", 2a "cancelado") necesita que el usuario cambie manualmente cuál
+    ejemplo está activo en Postman entre una corrida y otra — a diferencia del mock
+    standalone de Python, que sí alternaba solo.
 - **Verificado:** backend — nuevo `test_f2_07_egrid_timbrado.py` (mapper + mock, 10
   pruebas) y `test_f2_08_jobs_egrid.py` (ciclo completo timbrar→job,
   cancelar→pendiente→job confirma, rechazo de EGRID, candado anti-duplicado, CLI con

@@ -1,5 +1,7 @@
-"""Mock LOCAL de las 4 APIs de EGRID — `sending`/`SendFileDB`, `searching`/
-`GetInfoCFDI`, `canceling`/`CancelarCFDI`, `canceling`/`ObtenerEstatus`.
+"""Mock LOCAL de las 5 APIs de EGRID — `sending`/`SendFileDB`, `searching`/
+`GetInfoCFDI`, `ApiGetDataVM`/`GetInfo` (descarga de XML/PDF, adaptado por `uuid` —
+petición del usuario, 2026-12-09, ver ADR-302), `canceling`/`CancelarCFDI`,
+`canceling`/`ObtenerEstatus`.
 
 **Solo para pruebas manuales.** El sistema ya trae un mock EN PROCESO
 (`app/integrations/egrid/adapter_mock.py`, el que corre por default vía
@@ -33,6 +35,7 @@ Ver `README.md` en este mismo folder para el flujo completo paso a paso.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from typing import Any
@@ -93,6 +96,40 @@ async def searching(request: Request) -> JSONResponse:
     uuid_simulado = _uuid_determinista(f"{rfc_emisor}:{folio_interno}")
     return JSONResponse(
         {"uuid": uuid_simulado, "rfcReceptor": None, "estatus": "OK", "msgError": None}
+    )
+
+
+_XML_SIMULADO = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b"<!-- XML de prueba del mock standalone de EGRID (sin valor fiscal). -->\n"
+    b'<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0"/>\n'
+)
+_PDF_SIMULADO = b"%PDF-1.4\n% PDF de prueba del mock standalone de EGRID.\n%%EOF"
+
+
+@app.post("/ApiGetDataVM/api/GetInfo")
+async def obtener_documento(request: Request) -> JSONResponse:
+    """Adaptado (petición del usuario, 2026-12-09): el contrato documentado por EGRID
+    es por `FechaDe`/`FechaHasta`; aquí se acepta `uuid` en su lugar, solo para
+    pruebas — ver ADR-302, "Corrección posterior (2026-12-09)"."""
+    cuerpo = await request.json()
+    quiere_xml = str(cuerpo.get("ObtenerXML", "")).lower() == "true"
+    quiere_pdf = str(cuerpo.get("ObtenerPDF", "")).lower() == "true"
+    return JSONResponse(
+        {
+            "uuid": cuerpo.get("uuid"),
+            "serie": "FSOIR",
+            "folio": "99",
+            "rfcProveedor": "OTE900101AB1",
+            "razonSocialProveedor": "RADIO MEXICO SA DE CV (mock)",
+            "total": "1160.00",
+            "ordenCompra": "",
+            "tipoDoc": "FACTURA",
+            "estatus": "Documento Valido",
+            "msgError": "",
+            "xmlBase64": base64.b64encode(_XML_SIMULADO).decode() if quiere_xml else "",
+            "pdfBase64": base64.b64encode(_PDF_SIMULADO).decode() if quiere_pdf else "",
+        }
     )
 
 

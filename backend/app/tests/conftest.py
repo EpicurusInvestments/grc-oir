@@ -62,6 +62,15 @@ def _auth_por_headers(monkeypatch):  # type: ignore[no-untyped-def]
     """
     monkeypatch.setattr(config.settings, "auth_provider", "dev_headers")
     monkeypatch.setattr(config.settings, "app_env", "development")
+    # Bug real (detectado al probar manualmente vía Postman Mock Server, 2026-12-09):
+    # `Settings` lee el `.env` real del repo, y alguien pudo haber dejado
+    # `EGRID_MODO=real` ahí para probar el adaptador real a mano. Sin este override,
+    # la suite completa saldría por RED DE VERDAD en cada prueba de EGRID — lento, y
+    # con resultados falsos, porque un Mock Server externo no reproduce el estado
+    # "1a vez en proceso, 2a vez confirmado" que varias pruebas dan por hecho (eso sí
+    # lo simula `TimbradoExportEgridMock`). Las pruebas de EGRID NUNCA deben depender
+    # de lo que haya en el `.env` de la máquina de quien las corre.
+    monkeypatch.setattr(config.settings, "egrid_modo", "mock")
 
 
 @pytest.fixture

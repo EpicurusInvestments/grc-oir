@@ -24,6 +24,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
+from app.integrations.almacenamiento.adapter_local import AlmacenamientoLocal
 from app.integrations.egrid.port import ResultadoConsultaEstatusCancelacion
 from app.jobs import consultar_estatus_cancelacion, consultar_estatus_timbrado
 from app.jobs.lock import JobOcupadoError, candado_job
@@ -246,6 +247,34 @@ def test_job_promueve_a_timbrada_y_corre_el_handoff_completo(
     assert orden.estatus_orden == "facturada"
     cobranza = db.query(CobranzaFactura).filter(CobranzaFactura.factura_id == factura.factura_id)
     assert cobranza.count() == 1
+
+
+def test_job_descarga_y_guarda_xml_pdf_via_obtener_documento(
+    client: TestClient,
+    db: Session,
+    cat: dict[str, uuid.UUID],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    """Petición del usuario (2026-12-09): además del folio fiscal, el job descarga el
+    XML/PDF (`obtener_documento`, mock) y los guarda con `AlmacenamientoPort` — mismo
+    criterio que la carga manual de "Registrar respuesta del timbrado"."""
+    from app.jobs import consultar_estatus_timbrado as job_module
+
+    almacenamiento = AlmacenamientoLocal(tmp_path)  # type: ignore[arg-type]
+    monkeypatch.setattr(job_module, "get_almacenamiento", lambda: almacenamiento)
+
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5004")
+    resultado = consultar_estatus_timbrado.ejecutar(db)
+    assert resultado.procesados == 1
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.xml_path is not None
+    assert factura.pdf_path is not None
+    assert almacenamiento.obtener(factura.xml_path).startswith(b"<?xml")
+    assert almacenamiento.obtener(factura.pdf_path).startswith(b"%PDF")
 
 
 def test_job_es_idempotente_si_ya_no_hay_candidatas(db: Session) -> None:

@@ -49,7 +49,7 @@ directo, con su propio cronograma — el loop de `run_scheduler.py` no se usa ah
 
 | Job | Candidatas | Qué hace |
 |---|---|---|
-| `consultar_estatus_timbrado` | `FacturaCliente.estado_facturacion == 'enviada_a_timbrado'` | Consulta `searching`/`GetInfoCFDI` de EGRID; si ya trae folio fiscal, llama `FacturaClienteService.timbrar()` tal cual (mismo handoff F1/F3/NC que el registro manual). |
+| `consultar_estatus_timbrado` | `FacturaCliente.estado_facturacion == 'enviada_a_timbrado'` | Consulta `searching`/`GetInfoCFDI` de EGRID; si ya trae folio fiscal, intenta descargar el XML/PDF (`obtener_documento()`, "mejor esfuerzo" — ver abajo) y llama `FacturaClienteService.timbrar()` tal cual (mismo handoff F1/F3/NC que el registro manual). |
 | `consultar_estatus_cancelacion` | `FacturaCliente.estado_facturacion == 'pendiente_cancelado_pac'` | Consulta `ObtenerEstatus` de EGRID; si el SAT confirma, llama `FacturaClienteService._cancelar_efectivo()` (misma cascada que la cancelación instantánea); si rechaza ("Solicitud Rechazada"), regresa la factura a `timbrada`/`entregada`. |
 
 Ambos viven en `app/jobs/<nombre>.py`, exponen `NOMBRE: str` y
@@ -57,6 +57,19 @@ Ambos viven en `app/jobs/<nombre>.py`, exponen `NOMBRE: str` y
 `procesados`/`fallidos`/`errores`). Cada factura candidata tiene su propio
 `try/except` + commit — si una falla, las demás ya procesadas quedan guardadas (nunca
 se pierde el lote completo por un solo registro problemático).
+
+### Descarga de XML/PDF (`consultar_estatus_timbrado`, petición del usuario 2026-12-09)
+
+Justo antes de llamar a `timbrar()`, el job llama a `TimbradoEgridPort.obtener_documento()`
+(`ApiGetDataVM/api/GetInfo` — **provisional**, ver ADR-302 "Corrección posterior
+2026-12-09" en `docs/arquitectura.md`: el contrato documentado de EGRID es por rango de
+fechas y sus campos de respuesta parecen de "Facturas de proveedor", no del CFDI propio;
+se usa adaptado por `uuid` mientras se confirma). Si trae XML/PDF, los guarda con
+`AlmacenamientoPort.subir()` (mismo prefijo que la carga manual: `facturacion/cfdi/xml/`
+/ `facturacion/cfdi/pdf/`) y pasa esas claves a `TimbrarIn`. **"Mejor esfuerzo":** un
+fallo aquí (red, almacenamiento) nunca bloquea el timbrado — el folio fiscal ya se
+confirmó por `searching`; `xml_path`/`pdf_path` quedan en `None`, igual que permite
+capturarlos a mano después.
 
 ## Candado anti-duplicado (`app/jobs/lock.py`)
 

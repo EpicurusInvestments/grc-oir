@@ -13,6 +13,8 @@ reintentar no lo arregla).
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import time
 from collections.abc import Mapping
@@ -26,6 +28,7 @@ from app.integrations.egrid.port import (
     ResultadoConsultaCfdi,
     ResultadoConsultaEstatusCancelacion,
     ResultadoEnvioCfdi,
+    ResultadoObtenerDocumento,
 )
 from app.integrations.timbrado.port import DatosTimbrado
 
@@ -37,6 +40,18 @@ CLAVES_CANCELACION_ACEPTADAS = frozenset({"201", "202", "211", "213", "214"})
 #: hipo transitorio de red/servidor.
 _REINTENTOS = 1
 _BACKOFF_SEGUNDOS = 1.0
+
+
+def _decodificar_base64(valor: object) -> bytes | None:
+    """`None` si el campo vino vacío/ausente o si el base64 es inválido — un XML/PDF
+    que no se pudo decodificar no debe tumbar el timbrado, que ya se confirmó por
+    `searching` antes de llegar aquí."""
+    if not isinstance(valor, str) or not valor:
+        return None
+    try:
+        return base64.b64decode(valor, validate=True)
+    except (binascii.Error, ValueError):
+        return None
 
 
 class TimbradoExportEgrid:
@@ -132,6 +147,36 @@ class TimbradoExportEgrid:
             estatus=datos.get("estatus"),
             msg_error=datos.get("msgError"),
         )
+
+    def obtener_documento(
+        self, uuid: str, *, obtener_pdf: bool, obtener_xml: bool
+    ) -> ResultadoObtenerDocumento:
+        # Provisional (petición del usuario, 2026-12-09 — ver docstring de
+        # `ResultadoObtenerDocumento`): el contrato documentado de este endpoint es
+        # por RANGO DE FECHAS (`FechaDe`/`FechaHasta`), no por `uuid` — se usa así
+        # mientras se confirma con EGRID si también acepta/resuelve por `uuid`.
+        url = f"{self._base_url_facturacion}/ApiGetDataVM/api/GetInfo"
+        cuerpo = {
+            "uuid": uuid,
+            "ObtenerPDF": "true" if obtener_pdf else "false",
+            "ObtenerXML": "true" if obtener_xml else "false",
+        }
+        try:
+            respuesta = self._post_con_reintento(url, json_body=cuerpo)
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            return ResultadoObtenerDocumento(ok=False, motivo=f"Error de red con EGRID: {exc}")
+        if respuesta is None:
+            return ResultadoObtenerDocumento(ok=False, motivo="EGRID no respondió tras reintentar.")
+        if not respuesta.is_success:
+            return ResultadoObtenerDocumento(
+                ok=False,
+                motivo=f"EGRID rechazó la descarga del documento ({respuesta.status_code}): "
+                f"{respuesta.text[:500]}",
+            )
+        datos_resp = respuesta.json()
+        xml_bytes = _decodificar_base64(datos_resp.get("xmlBase64"))
+        pdf_bytes = _decodificar_base64(datos_resp.get("pdfBase64"))
+        return ResultadoObtenerDocumento(ok=True, xml_bytes=xml_bytes, pdf_bytes=pdf_bytes)
 
     def cancelar(self, datos: DatosCancelacionCfdi) -> ResultadoCancelacionCfdi:
         url = f"{self._base_url_cancelacion}/canceling/api/CancelarCFDI"
