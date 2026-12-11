@@ -92,8 +92,8 @@ jobs:
 
       - name: Generar el SQL de migraciones pendientes (preview)
         run: |
-          SCRIPT='set -e; CUR=$(alembic current 2>/dev/null | head -n1 | cut -d" " -f1); [ -z "$CUR" ] && CUR=base; echo "Revision actual de la BD (TEST): $CUR"; echo "----- Migraciones pendientes -----"; alembic history -r ${CUR}:head || true; echo "----- SQL que se aplicaria (preview, NO ejecuta) -----"; alembic upgrade ${CUR}:head --sql'
-          OVERRIDES=$(jq -n --arg cmd "$SCRIPT" '{containerOverrides:[{name:env.CONTAINER_NAME,command:["sh","-lc",$cmd]}]}')
+          SCRIPT='export PATH="/opt/venv/bin:$PATH"; set -e; CUR=$(alembic current 2>/dev/null | head -n1 | cut -d" " -f1); [ -z "$CUR" ] && CUR=base; echo "Revision actual de la BD (TEST): $CUR"; echo "----- Migraciones pendientes -----"; alembic history -r ${CUR}:head || true; echo "----- SQL que se aplicaria (preview, NO ejecuta) -----"; alembic upgrade ${CUR}:head --sql'
+          OVERRIDES=$(jq -n --arg cmd "$SCRIPT" '{containerOverrides:[{name:env.CONTAINER_NAME,command:["sh","-c",$cmd]}]}')
           TASK_ARN=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE \
             --task-definition "$TASK_DEF_ARN" \
             --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
