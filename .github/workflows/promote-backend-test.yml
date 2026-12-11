@@ -1,0 +1,156 @@
+name: Promote Backend (TEST)
+
+# Promoción DELIBERADA del backend a TEST (no se dispara en cada merge).
+# Modelo: promoción por imagen :sha ya construida por el pipeline de DEV.
+#
+# Dos jobs a propósito:
+#   1) preview  -> NO muta nada. Genera el SQL de las migraciones pendientes
+#                  (alembic upgrade <actual>:head --sql) para que lo revises.
+#   2) deploy   -> environment: test (espera aprobación de Yazmani o Carlos).
+#                  Corre las migraciones de verdad y luego despliega.
+# Así el SQL queda visible en el job 1 ANTES de aprobar el job 2.
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "SHA de la imagen a promover (vacío = HEAD de main)"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write      # OIDC
+  contents: read
+
+env:
+  AWS_REGION: us-west-2
+  ECR_REPOSITORY: grc-oir/backend
+  ECR_REGISTRY: 272379234020.dkr.ecr.us-west-2.amazonaws.com
+  ECS_CLUSTER: grc-oir-test
+  ECS_SERVICE: grc-oir-backend-test
+  TASK_FAMILY: grc-oir-backend-test
+  LOG_GROUP: /ecs/grc-oir-backend-test
+  LOG_PREFIX: backend
+  CONTAINER_NAME: backend
+  # Red privada de TEST para las tareas de migración (run-task)
+  SUBNETS: subnet-0e6e5ab439f95aa18,subnet-0be00c467fe53302f
+  SECURITY_GROUP: sg-044c326dc4b612d56
+  ROLE_ARN: arn:aws:iam::272379234020:role/grc-oir-github-actions-role
+
+jobs:
+  preview:
+    name: Preview del SQL de migraciones (no ejecuta)
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.resolve.outputs.image_tag }}
+      task_def_arn: ${{ steps.register.outputs.task_def_arn }}
+    steps:
+      - name: Resolver IMAGE_TAG
+        id: resolve
+        run: |
+          TAG="${{ github.event.inputs.image_tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.sha }}"; fi
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Imagen a promover: $ECR_REGISTRY/$ECR_REPOSITORY:$TAG"
+
+      - name: Configurar credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verificar que la imagen existe en ECR
+        run: |
+          aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+            --image-ids imageTag="$IMAGE_TAG" --region "$AWS_REGION" >/dev/null
+          echo "OK: la imagen existe en ECR."
+
+      - name: Registrar nueva task definition con la imagen a promover
+        id: register
+        run: |
+          TASK_DEF=$(aws ecs describe-task-definition --task-definition "$TASK_FAMILY" --query 'taskDefinition' --output json)
+          NEW_TASK_DEF=$(echo "$TASK_DEF" | jq --arg IMG "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
+            '.containerDefinitions[0].image = $IMG
+             | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
+          NEW_ARN=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF" --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "task_def_arn=$NEW_ARN" >> "$GITHUB_OUTPUT"
+          echo "TASK_DEF_ARN=$NEW_ARN" >> "$GITHUB_ENV"
+          echo "Task definition registrada (NO despliega aún): $NEW_ARN"
+
+      - name: Generar el SQL de migraciones pendientes (preview)
+        run: |
+          SCRIPT='set -e; CUR=$(alembic current 2>/dev/null | head -n1 | cut -d" " -f1); [ -z "$CUR" ] && CUR=base; echo "Revision actual de la BD (TEST): $CUR"; echo "----- Migraciones pendientes -----"; alembic history -r ${CUR}:head || true; echo "----- SQL que se aplicaria (preview, NO ejecuta) -----"; alembic upgrade ${CUR}:head --sql'
+          OVERRIDES=$(jq -n --arg cmd "$SCRIPT" '{containerOverrides:[{name:env.CONTAINER_NAME,command:["sh","-lc",$cmd]}]}')
+          TASK_ARN=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE \
+            --task-definition "$TASK_DEF_ARN" \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
+            --overrides "$OVERRIDES" --started-by "gha-preview" \
+            --query 'tasks[0].taskArn' --output text)
+          echo "Tarea de preview: $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+          TASK_ID=${TASK_ARN##*/}
+          sleep 5
+          echo "::group::SQL de migraciones pendientes (revisar antes de aprobar)"
+          aws logs get-log-events --log-group-name "$LOG_GROUP" \
+            --log-stream-name "$LOG_PREFIX/$CONTAINER_NAME/$TASK_ID" \
+            --start-from-head --query 'events[].message' --output text | tee migraciones-preview.txt
+          echo "::endgroup::"
+          EXIT=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          REASON=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].stoppedReason' --output text)
+          echo "Preview exitCode=$EXIT reason=$REASON"
+          if [ "$EXIT" != "0" ]; then echo "El preview de migraciones falló."; exit 1; fi
+
+      - name: Publicar el SQL como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: migraciones-preview-test
+          path: migraciones-preview.txt
+
+  deploy:
+    name: Migrar y desplegar a TEST (requiere aprobación)
+    needs: preview
+    runs-on: ubuntu-latest
+    environment: test     # <- compuerta: aprueba Yazmani o Carlos
+    env:
+      IMAGE_TAG: ${{ needs.preview.outputs.image_tag }}
+      TASK_DEF_ARN: ${{ needs.preview.outputs.task_def_arn }}
+    steps:
+      - name: Configurar credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Ejecutar migraciones (alembic upgrade head) por run-task
+        run: |
+          OVERRIDES=$(jq -n '{containerOverrides:[{name:env.CONTAINER_NAME,command:["alembic","upgrade","head"]}]}')
+          TASK_ARN=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE \
+            --task-definition "$TASK_DEF_ARN" \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
+            --overrides "$OVERRIDES" --started-by "gha-migrate" \
+            --query 'tasks[0].taskArn' --output text)
+          echo "Tarea de migración: $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+          TASK_ID=${TASK_ARN##*/}
+          sleep 5
+          echo "::group::Log de migraciones"
+          aws logs get-log-events --log-group-name "$LOG_GROUP" \
+            --log-stream-name "$LOG_PREFIX/$CONTAINER_NAME/$TASK_ID" \
+            --start-from-head --query 'events[].message' --output text || true
+          echo "::endgroup::"
+          EXIT=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          REASON=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].stoppedReason' --output text)
+          echo "Migración exitCode=$EXIT reason=$REASON"
+          if [ "$EXIT" != "0" ]; then echo "Migración falló; NO se despliega (la versión anterior sigue sirviendo)."; exit 1; fi
+
+      - name: Desplegar la nueva revisión al service
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "$TASK_DEF_ARN" >/dev/null
+          echo "update-service -> $TASK_DEF_ARN"
+
+      - name: Esperar a que el service quede estable
+        run: |
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          echo "Service estable. Imagen desplegada: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
