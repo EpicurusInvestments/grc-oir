@@ -33,6 +33,11 @@ locals {
 
   # Repositorio ECR compartido del backend (para verificar que la imagen a promover existe).
   ecr_backend_repo_arn = "arn:aws:ecr:${local.region}:${local.account_id}:repository/grc-oir/backend"
+
+  # Log group del backend de DEV. Se agrega aparte porque DEV no está en
+  # var.environments (su rol y recursos NO llevan el sufijo "-dev"), pero su
+  # pipeline ahora también corre migraciones por run-task y necesita leer el log.
+  dev_backend_log_group_arn = "arn:aws:logs:${local.region}:${local.account_id}:log-group:/ecs/grc-oir-backend-dev:*"
 }
 
 data "aws_iam_policy_document" "cicd_envs" {
@@ -52,7 +57,7 @@ data "aws_iam_policy_document" "cicd_envs" {
   }
 
   # Ejecutar la tarea puntual de migraciones Alembic (run-task) y esperar su resultado.
-  # Resource "*" por simplicidad; puede acotarse al cluster/task def del entorno más adelante.
+  # Resource "*" por simplicidad; cubre también a DEV. Puede acotarse más adelante.
   statement {
     sid       = "RunMigrationTask"
     actions   = ["ecs:RunTask", "ecs:DescribeTasks"]
@@ -64,6 +69,13 @@ data "aws_iam_policy_document" "cicd_envs" {
     sid       = "ReadMigrationLogs"
     actions   = ["logs:GetLogEvents", "logs:DescribeLogStreams"]
     resources = local.backend_log_group_arns
+  }
+
+  # Lo mismo para el log group de DEV (su pipeline ya corre migraciones por run-task).
+  statement {
+    sid       = "ReadDevMigrationLogs"
+    actions   = ["logs:GetLogEvents", "logs:DescribeLogStreams"]
+    resources = [local.dev_backend_log_group_arn]
   }
 
   # Verificar que la imagen :sha a promover existe en el repo ECR.
