@@ -1,0 +1,98 @@
+name: Promote Frontend (TEST)
+
+# Promoción DELIBERADA del frontend a TEST (no se dispara en cada merge).
+#
+# A diferencia del backend, el frontend NO se promueve por imagen: Vite hornea
+# VITE_API_URL en tiempo de build, y la de TEST es distinta a la de DEV. Por eso
+# aquí se RECONSTRUYE desde el código (por defecto main) apuntando a la API de TEST.
+#
+# Dos jobs a propósito:
+#   1) build  -> compila con la config de TEST y verifica que no apunte a localhost.
+#                Sube el dist como artefacto. Sin compuerta (atrapa errores antes de aprobar).
+#   2) deploy -> environment: test (espera aprobación de Yazmani o Carlos).
+#                Baja el dist, lo sube a S3 e invalida CloudFront.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Rama o SHA a construir (vacío = main)"
+        required: false
+        default: ""
+
+permissions:
+  id-token: write      # OIDC
+  contents: read
+
+env:
+  AWS_REGION: us-west-2
+  S3_BUCKET: grc-oir-test-frontend
+  CLOUDFRONT_DISTRIBUTION_ID: E1UHPGEUUIV66L
+  VITE_API_URL: https://api-test-grcoir.pointwise.com.mx/api/v1
+  VITE_AUTH_PROVIDER: local
+  ROLE_ARN: arn:aws:iam::272379234020:role/grc-oir-github-actions-role
+
+jobs:
+  build:
+    name: Build del frontend para TEST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.ref || 'main' }}
+
+      - name: Instalar Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Instalar dependencias
+        working-directory: ./frontend
+        run: npm ci
+
+      - name: Build (apuntando a la API de TEST)
+        working-directory: ./frontend
+        run: npm run build
+
+      - name: Verificar que el build apunta a TEST
+        working-directory: ./frontend
+        run: |
+          if grep -rq "localhost:8000" dist/assets; then
+            echo "ERROR: el build contiene referencias a localhost:8000"; exit 1
+          fi
+          if ! grep -rq "api-test-grcoir" dist/assets; then
+            echo "ERROR: el build NO apunta a api-test-grcoir"; exit 1
+          fi
+          echo "OK: el build apunta a la API de TEST y no a localhost."
+
+      - name: Subir dist como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist-test
+          path: frontend/dist
+
+  deploy:
+    name: Desplegar frontend a TEST (requiere aprobación)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: test     # <- compuerta: aprueba Yazmani o Carlos
+    steps:
+      - name: Descargar el dist
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist-test
+          path: dist
+
+      - name: Configurar credenciales AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Subir a S3
+        run: aws s3 sync dist/ s3://$S3_BUCKET --delete
+
+      - name: Invalidar cache de CloudFront
+        run: |
+          aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --paths "/*"
+          echo "Frontend desplegado a TEST (s3://$S3_BUCKET) e invalidación lanzada."
