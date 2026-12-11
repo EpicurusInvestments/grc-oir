@@ -3,18 +3,22 @@ name: Promote Backend (TEST)
 # Promoción DELIBERADA del backend a TEST (no se dispara en cada merge).
 # Modelo: promoción por imagen :sha ya construida por el pipeline de DEV.
 #
+# IMPORTANTE: no todo commit de main tiene imagen en ECR; solo los que cambian
+# backend/** (que es cuando DEV construye y publica la imagen :sha). Por eso, si
+# no pasas image_tag, este workflow toma la imagen MÁS RECIENTE que exista en ECR
+# (la última build de DEV), no el HEAD de main.
+#
 # Dos jobs a propósito:
 #   1) preview  -> NO muta nada. Genera el SQL de las migraciones pendientes
 #                  (alembic upgrade <actual>:head --sql) para que lo revises.
 #   2) deploy   -> environment: test (espera aprobación de Yazmani o Carlos).
 #                  Corre las migraciones de verdad y luego despliega.
-# Así el SQL queda visible en el job 1 ANTES de aprobar el job 2.
 
 on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "SHA de la imagen a promover (vacío = HEAD de main)"
+        description: "SHA de la imagen a promover (vacío = última imagen en ECR)"
         required: false
         default: ""
 
@@ -45,20 +49,28 @@ jobs:
       image_tag: ${{ steps.resolve.outputs.image_tag }}
       task_def_arn: ${{ steps.register.outputs.task_def_arn }}
     steps:
-      - name: Resolver IMAGE_TAG
-        id: resolve
-        run: |
-          TAG="${{ github.event.inputs.image_tag }}"
-          if [ -z "$TAG" ]; then TAG="${{ github.sha }}"; fi
-          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
-          echo "Imagen a promover: $ECR_REGISTRY/$ECR_REPOSITORY:$TAG"
-
       - name: Configurar credenciales AWS (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Resolver IMAGE_TAG
+        id: resolve
+        run: |
+          TAG="${{ github.event.inputs.image_tag }}"
+          if [ -z "$TAG" ]; then
+            echo "Sin image_tag: tomo la imagen más reciente publicada en ECR."
+            TAG=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --region "$AWS_REGION" \
+              --query 'reverse(sort_by(imageDetails[?imageTags!=`null`],&imagePushedAt))[0].imageTags[0]' \
+              --output text)
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "None" ]; then
+            echo "No se encontró ninguna imagen para promover."; exit 1
+          fi
+          echo "image_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "Imagen a promover: $ECR_REGISTRY/$ECR_REPOSITORY:$TAG"
 
       - name: Verificar que la imagen existe en ECR
         run: |
