@@ -3,7 +3,9 @@
  * el backend los niega), precargados con los de la factura de origen pero editables,
  * `ordenes_ids` vacío, `facturas_relacionadas_ids` con la factura de origen,
  * `tipo_comprobante: "E"`, método de pago fijo `PUE` y forma de pago precargada de la
- * factura de origen pero editable (petición del usuario 2026-11-27).
+ * factura de origen pero editable (petición del usuario 2026-11-27). Número de pedido
+ * también precargado de la factura de origen pero editable (petición del usuario,
+ * 2026-12-14).
  */
 
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
@@ -36,7 +38,7 @@ vi.mock("../hooks", () => ({
 const origen: FacturaCliente = {
   factura_id: "f-origen",
   numero_factura: "FMEX-1246",
-  numero_pedido: null,
+  numero_pedido: "ASE343",
   referencia_adicional: null,
   orden_id: "oc-1",
   ordenes: [],
@@ -133,6 +135,12 @@ describe("NotaCreditoForm", () => {
       'select[name="forma_pago_clave"]',
     ) as HTMLSelectElement;
     expect(formaPago.value).toBe("03");
+    // Número de pedido: precargado con el de la factura de origen (petición del
+    // usuario, 2026-12-14), pero sigue siendo un input editable.
+    const numeroPedido = container.querySelector(
+      'input[name="numero_pedido"]',
+    ) as HTMLInputElement;
+    expect(numeroPedido.value).toBe("ASE343");
   });
 
   it("al guardar, manda el payload con ordenes_ids vacío, la factura de origen, tipo 'E', PUE fijo, forma de pago e IVA precargados", async () => {
@@ -155,6 +163,7 @@ describe("NotaCreditoForm", () => {
     expect(payload.motivo_nota_credito).toBe("descuento");
     expect(payload.monto_nota_credito).toBe("500");
     expect(payload.iva_nota_credito).toBe("1600.00");
+    expect(payload.numero_pedido).toBe("ASE343");
   });
 
   it("'Cancelar' no manda nada y notifica al padre", () => {

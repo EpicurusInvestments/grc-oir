@@ -13052,3 +13052,18 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   `PagosClientePage.test.tsx` (confirma que la tabla `tbody tr` sigue visible con el
   formulario abierto — se probó que SÍ falla sin el fix, vía `git stash`), 25/25 en ese
   archivo, 75/75 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
+
+### ADR-302 — "Número de pedido" de la Nota de Crédito se precarga de la factura de origen
+
+Corrección (2026-12-14, reportado por el usuario con captura): al abrir "+ Nota de
+crédito" desde una factura, el campo "Número de pedido" salía siempre vacío —
+`NotaCreditoForm.tsx` precargaba `forma_pago_clave`/`cuenta_contable_id`/`clave_prod_serv`/
+etc. desde `origen` en sus `defaultValues`, pero `numero_pedido` se había quedado fuera
+de esa lista por descuido. **Fix:** se agrega `numero_pedido: origen.numero_pedido ?? ""`
+a los `defaultValues` del formulario — mismo criterio que el resto de los campos
+heredados: se precarga pero sigue siendo editable (el usuario puede capturar uno
+distinto si la NC aplica a un pedido diferente al de la factura). **Verificado:**
+`NotaCreditoForm.test.tsx` actualizado (factory `origen` con `numero_pedido: "ASE343"`,
+nueva aserción del valor precargado en el input y del valor en el payload al guardar),
+153/153 en `src/modules/facturacion`, `tsc --noEmit` limpio. Sin cambios de backend (el
+campo ya viaja igual en el payload; solo faltaba precargarlo en el formulario).
