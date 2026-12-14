@@ -50,3 +50,6 @@ _storage_local/
 
 # Estado del adaptador MOCK de EGRID (ADR-302) — solo para pruebas manuales locales
 backend/.egrid_mock_state.json
+# Última petición mandada al adaptador REAL de EGRID (2026-12-13) — se sobrescribe en
+# cada llamada, para verla sin depender de que Postman muestre un multipart/form-data
+backend/.egrid_ultima_peticion.json

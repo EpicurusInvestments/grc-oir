@@ -29,6 +29,7 @@ import type {
   FacturaAgenciaUpdate,
   FacturaCliente,
   FacturaClienteCreate,
+  FacturaClienteUpdate,
   FacturaVendedor,
   FacturaVendedorCreate,
   FacturaVendedorOrden,
@@ -60,6 +61,12 @@ export const facturaClienteApi = {
   },
   async create(payload: FacturaClienteCreate) {
     const { data } = await apiClient.post<FacturaCliente>(`${BASE}/clientes`, payload);
+    return data;
+  },
+  /** Hoy solo la usa el check "Timbrar vía EGRID" (petición del usuario, 2026-12-13) —
+   *  ver nota en `FacturaClienteUpdate`. */
+  async actualizar(id: string, payload: FacturaClienteUpdate) {
+    const { data } = await apiClient.put<FacturaCliente>(`${BASE}/clientes/${id}`, payload);
     return data;
   },
   async enviarATimbrado(id: string) {

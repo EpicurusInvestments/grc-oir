@@ -13275,3 +13275,50 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   en una migración anterior y el script de un solo uso nunca se actualizó). Se
   documenta para que el equipo lo arregle en otra tarea; la guía de prueba manual de
   EGRID lo evita a propósito (busca facturas YA existentes en vez de sembrar).
+- **Corrección posterior (2026-12-13, petición del usuario) — check "Timbrar vía
+  EGRID" por factura, reintroduce el flujo manual al lado del automático:**
+  - El usuario pidió volver a poder elegir, POR FACTURA, entre el flujo automático
+    (EGRID, el único posible desde el 2026-12-05) y el manual de siempre (archivo
+    plano + captura a mano del folio). Decisión delegada a Claude Code sobre dónde
+    poner el control: se eligió el **panel de detalle, mientras `preparada`** — no
+    la creación — porque reutiliza el endpoint de edición que YA existía
+    (`PUT /clientes/{id}` → `FacturaClienteService.update()`), ya restringido a
+    exactamente `preparada`/`enviada_a_timbrado`, y deja la decisión justo antes de
+    actuar sobre la factura, con los datos completos ya generados a la vista.
+  - Nueva columna `FacturaCliente.timbrado_via_egrid: bool` (migración
+    `5181c6477347`, `BIT NOT NULL DEFAULT 1`). **Default `True` a propósito**: las
+    facturas que ya estaban en `preparada`/`enviada_a_timbrado` el día de este
+    cambio dependían de EGRID como único flujo — poner el default en `False` las
+    habría cambiado de botón sin que nadie lo pidiera, y habría sacado del radar
+    del scheduler a facturas que SÍ se mandaron a `sending`.
+  - **Nombre evitado a propósito**: el usuario sugirió una leyenda parecida a
+    "facturar/timbrar en sistema externo" — ese texto ya lo usa
+    `facturado_en_sistema_externo` (ADR-248) para un concepto DISTINTO ("esta
+    factura ya se facturó en otro ERP, aquí solo se identifica"). Se usó
+    `timbrado_via_egrid` / leyenda "Timbrar vía EGRID (automático)" para no
+    confundir los dos campos.
+  - `timbrar_via_egrid()` ahora exige `timbrado_via_egrid == True` (409 si no). A
+    propósito, `enviar_a_timbrado()` (el flujo manual) **NO** quedó espejado con el
+    chequeo inverso: bloquearlo también habría roto varias pruebas existentes de
+    F2/F3 que lo llaman directo como atajo de fixture, sin pasar por el check — la
+    pantalla ya solo ofrece ese botón con el check apagado, y el único lugar donde
+    de verdad importa no mezclar los dos flujos es el scheduler.
+  - `app/jobs/consultar_estatus_timbrado.py` agrega
+    `FacturaCliente.timbrado_via_egrid.is_(True)` al filtro de candidatas: una
+    factura `enviada_a_timbrado` por el flujo manual nunca recibió el `sending`, así
+    que el job ya no intenta confirmarla en EGRID.
+  - Frontend (`FacturasClientePage.tsx`): checkbox visible solo en `preparada`,
+    llama al PUT existente. Marcado → botón "Timbrar" (como antes); desmarcado →
+    vuelven "Archivo plano" y "Marcar enviada a timbrado →" (ya existían en
+    `api.ts`/`hooks.ts`, solo se volvieron a ofrecer en la pantalla). El banner
+    informativo de `preparada`/`enviada_a_timbrado` ahora tiene texto distinto para
+    cada flujo.
+  - **Verificado:** backend — 3 pruebas nuevas en `test_f2_08_jobs_egrid.py`
+    (`timbrar_via_egrid` rechaza con el check apagado; `update()` rechaza cambiar
+    el check fuera de `preparada`; el job ignora una factura `enviada_a_timbrado`
+    por el flujo manual). Suite completa de backend en verde (1107+ pruebas),
+    `ruff`/`mypy` sin errores nuevos. Migración probada con `alembic upgrade head` +
+    viaje redondo `downgrade`/`upgrade` en SQLite. Frontend: `tsc --noEmit` limpio,
+    2 pruebas nuevas en `FacturasClientePage.test.tsx` (banner/botones condicionados
+    al check; el check llama a `actualizar()` con el valor nuevo), suite de
+    `src/modules/facturacion` en verde (41 pruebas).

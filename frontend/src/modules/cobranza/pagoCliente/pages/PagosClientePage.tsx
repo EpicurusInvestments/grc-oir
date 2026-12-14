@@ -4,10 +4,13 @@
  * consultados): antes esta pantalla listaba una fila por cada `PagoCliente` aplicado a
  * una `CobranzaFactura` (si un pago múltiple cubría 3 facturas, aparecían 3 filas). Ahora
  * agrupa por pago (todas las filas que comparten `pago_multiple_id`, o la única fila si
- * es un pago individual) vía `useGruposPagoCliente` — columnas Fecha/Referencia/
- * Monto/Factura (cantidad)/Estatus. Al seleccionar un pago, el panel de detalle
- * (`usePagoGrupoDetalle`) muestra sus facturas aplicadas (factura/parcialidad/monto) y
- * el total real del pago.
+ * es un pago individual) vía `useGruposPagoCliente` — columnas Fecha/Referencia/Monto/
+ * Factura/Estatus. Al seleccionar un pago, el panel de detalle (`usePagoGrupoDetalle`)
+ * muestra sus facturas aplicadas (factura/parcialidad/monto) y el total real del pago.
+ *
+ * Columna "Factura" (petición del usuario, 2026-12-10): pinta los números de factura
+ * DISTINTOS cubiertos por el pago, separados por coma — antes solo decía "N facturas",
+ * sin decir cuáles. El filtro de búsqueda también los considera (antes no).
  *
  * Botón "Cancelación de Pago": cancela TODO el pago de una sola vez (baja lógica,
  * `estatus_pago`, NUNCA borra), con motivo obligatorio, y regresa el saldo pendiente a
@@ -69,8 +72,6 @@ type Seleccion =
 
 const mensajeDeError = (e: unknown): string =>
   e instanceof ApiRequestError ? e.message : "Ocurrió un error inesperado.";
-
-const pluralFactura = (n: number) => (n === 1 ? "1 factura" : `${n} facturas`);
 
 export function PagosClientePage() {
   const navigate = useNavigate();
@@ -184,14 +185,19 @@ export function PagosClientePage() {
   const gruposFiltrados = useMemo(() => {
     const base = grupos.data ?? [];
     const qq = q.trim().toLowerCase();
-    // Petición del usuario: la búsqueda cubre referencia, fecha y monto — ya no "número
-    // de pago" ni "factura" (un pago global puede cubrir varias, no una sola clave de
-    // texto que buscar).
+    // Petición del usuario (2026-12-10): la búsqueda ahora SÍ cubre factura — desde que
+    // la columna "Factura" muestra los números reales (antes solo decía "N facturas",
+    // así que buscar por ese campo no tenía con qué comparar). Un pago global puede
+    // cubrir varias: basta con que CUALQUIERA de sus números de factura calce.
     const filtrados = qq
       ? base.filter((g) =>
-          [g.referencia_pago ?? "", fmtFecha(g.fecha_pago_cliente), g.monto_pago, fmtMoneda(g.monto_pago)].some(
-            (campo) => campo.toLowerCase().includes(qq),
-          ),
+          [
+            g.referencia_pago ?? "",
+            fmtFecha(g.fecha_pago_cliente),
+            g.monto_pago,
+            fmtMoneda(g.monto_pago),
+            ...g.numeros_factura,
+          ].some((campo) => campo.toLowerCase().includes(qq)),
         )
       : base;
 
@@ -321,8 +327,8 @@ export function PagosClientePage() {
             <th className="td-center" style={{ width: 90 }}>Fecha</th>
             <th className="td-center" style={{ width: 260 }}>Referencia</th>
             <th className="td-center" style={{ width: 120 }}>Monto</th>
-            <th className="td-center">Factura</th>
-            <th className="td-center">Estatus</th>
+            <th className="td-center" style={{ width: 160 }}>Factura</th>
+            <th className="td-center" style={{ width: 100 }}>Estatus</th>
           </tr>
         </thead>
         <tbody>
@@ -353,7 +359,13 @@ export function PagosClientePage() {
               >
                 +{fmtMoneda(g.monto_pago)}
               </td>
-              <td className="td-center mono">{pluralFactura(g.cantidad_facturas)}</td>
+              <td
+                className="td-center mono"
+                style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                title={g.numeros_factura.join(", ")}
+              >
+                {g.numeros_factura.join(", ")}
+              </td>
               <td className="td-center">
                 <span className={`badge ${g.estatus_pago === "cancelado" ? "b-red" : "b-green"}`}>
                   {ESTATUS_PAGO_LABEL[g.estatus_pago]}
@@ -881,7 +893,7 @@ export function PagosClientePage() {
       <div className="toolbar">
         <input
           className="search"
-          placeholder="Buscar pago, referencia, fecha o monto…"
+          placeholder="Buscar pago, referencia, fecha, monto o factura…"
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />

@@ -20,6 +20,7 @@ vi.mock("../api", () => ({
   facturaClienteApi: {
     list: (params: unknown) => listMock(params),
     create: vi.fn(),
+    actualizar: vi.fn(),
     enviarATimbrado: vi.fn(),
     timbrarViaEgrid: vi.fn(),
     timbrar: vi.fn(),
@@ -75,6 +76,7 @@ const base: FacturaCliente = {
   tipo_relacion_sat: null,
   info_cuenta_pago: null,
   layout_factura: null,
+  timbrado_via_egrid: true,
   estado_facturacion: "preparada",
   folio_fiscal_sat: null,
   fecha_timbrado: null,
@@ -219,6 +221,36 @@ describe("FacturasClientePage", () => {
     await waitFor(() => expect(screen.getByText("Timbrar")).toBeInTheDocument());
     expect(screen.queryByText("Registrar respuesta del timbrado →")).not.toBeInTheDocument();
     expect(screen.queryByText("Marcar entregada")).not.toBeInTheDocument();
+  });
+
+  // Check "Timbrar vía EGRID" (petición del usuario, 2026-12-13): reintroduce el
+  // flujo manual al lado del automático.
+  it("en 'preparada' con el check de EGRID apagado ofrece el flujo manual, no 'Timbrar'", async () => {
+    renderCon({ ...base, timbrado_via_egrid: false });
+    (await screen.findByText("A-1041")).click();
+    expect(await screen.findByText("Marcar enviada a timbrado →")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Archivo plano/ })).toBeInTheDocument();
+    expect(screen.queryByText("Timbrar")).not.toBeInTheDocument();
+  });
+
+  it("el check 'Timbrar vía EGRID' manda el nuevo valor a actualizar()", async () => {
+    const { facturaClienteApi } = await import("../api");
+    vi.mocked(facturaClienteApi.actualizar).mockResolvedValue({
+      ...base,
+      timbrado_via_egrid: false,
+    });
+    renderCon(base);
+    (await screen.findByText("A-1041")).click();
+    const check = await screen.findByLabelText(/Timbrar vía EGRID/);
+    fireEvent.click(check);
+
+    await waitFor(() =>
+      expect(facturaClienteApi.actualizar).toHaveBeenCalledWith("f-1", {
+        timbrado_via_egrid: false,
+      }),
+    );
+    // Al confirmar, cambia a los botones del flujo manual.
+    expect(await screen.findByText("Marcar enviada a timbrado →")).toBeInTheDocument();
   });
 
   it("en 'enviada_a_timbrado' ofrece registrar el timbrado", async () => {

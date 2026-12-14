@@ -78,7 +78,12 @@ def ejecutar(db: Session) -> ResultadoJob:
     servicio = FacturaClienteService(FacturaClienteRepository(db, FacturaCliente))
     candidatas = db.scalars(
         select(FacturaCliente).where(
-            FacturaCliente.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value
+            FacturaCliente.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value,
+            # Check por factura (petición del usuario, 2026-12-13): una factura
+            # `enviada_a_timbrado` por el flujo MANUAL nunca se mandó a `sending` —
+            # consultarla en EGRID estaría mal. El folio de esas lo captura a mano
+            # "Registrar respuesta del timbrado", como siempre.
+            FacturaCliente.timbrado_via_egrid.is_(True),
         )
     ).all()
 

@@ -611,6 +611,11 @@ class PagoGrupoRead(BaseModel):
     monto_pago: Decimal
     #: Facturas DISTINTAS cubiertas (no cuenta el "huérfano" sin asignar).
     cantidad_facturas: int
+    #: Números de factura DISTINTOS cubiertos por el pago (petición del usuario,
+    #: 2026-12-10): antes la columna "Factura" de "Pagos recibidos" solo mostraba
+    #: "N facturas", sin decir cuáles. Orden alfabético, para que sea estable entre
+    #: una carga y otra (no depende del orden en que SQL regrese las filas).
+    numeros_factura: list[str]
     estatus_pago: EstatusPago
 
 
@@ -1417,6 +1422,8 @@ class PagoClienteService:
         factura aplicada (ver `PagoGrupoRead`). Sin paginar, como el historial que
         reemplaza (límite informal de 100 que ya comparte el resto del módulo) — se
         revisita si el volumen lo exige."""
+        from app.modules.facturacion.factura_cliente import FacturaCliente
+
         grupo_id = func.coalesce(PagoCliente.pago_multiple_id, PagoCliente.pago_cliente_id)
         filas = self._repo.db.execute(
             select(
@@ -1433,6 +1440,26 @@ class PagoClienteService:
             .having(func.count(func.distinct(PagoCliente.cobranza_id)) > 0)
             .order_by(func.min(PagoCliente.fecha_pago_cliente).desc())
         ).all()
+
+        # Petición del usuario (2026-12-10): los números de factura cubiertos por cada
+        # grupo, para la columna "Factura" y el filtro de búsqueda. UNA sola consulta
+        # aparte (nunca fila por fila/N+1, mismo criterio que el resto del proyecto) —
+        # no se puede meter en la consulta de arriba sin un STRING_AGG/GROUP_CONCAT que
+        # no es portable entre SQLite (dev) y SQL Server (RDS), así que se arma en
+        # Python a partir de las filas (factura, grupo) distintas.
+        filas_factura = self._repo.db.execute(
+            select(grupo_id.label("grupo_id"), FacturaCliente.numero_factura)
+            .join(CobranzaFactura, CobranzaFactura.cobranza_id == PagoCliente.cobranza_id)
+            .join(FacturaCliente, FacturaCliente.factura_id == CobranzaFactura.factura_id)
+            .where(PagoCliente.cobranza_id.is_not(None))
+            .distinct()
+        ).all()
+        numeros_por_grupo: dict[Any, list[str]] = {}
+        for fila_factura in filas_factura:
+            numeros_por_grupo.setdefault(fila_factura.grupo_id, []).append(
+                fila_factura.numero_factura
+            )
+
         return [
             PagoGrupoRead(
                 pago_cliente_id=f.pago_cliente_id,
@@ -1441,6 +1468,7 @@ class PagoClienteService:
                 referencia_pago=f.referencia_pago,
                 monto_pago=Decimal(f.monto_pago).quantize(CENTAVOS),
                 cantidad_facturas=f.cantidad_facturas,
+                numeros_factura=sorted(numeros_por_grupo.get(f.grupo_id, [])),
                 estatus_pago=f.estatus_pago,
             )
             for f in filas

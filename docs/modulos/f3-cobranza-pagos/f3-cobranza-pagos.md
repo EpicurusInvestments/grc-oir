@@ -699,6 +699,21 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
   `ComplementoPagoService.validar_xml()`. Solo informa (banner verde/ámbar en el
   formulario): nunca bloquea registrar el timbrado, el PAC ya timbró.
 
+**ADR-303 (petición del usuario, con captura, 2026-12-10) — la columna "Factura" de
+"Pagos recibidos" pinta los números reales, y el buscador también los cubre:** desde
+ADR-271 (pago GLOBAL agrupado, una fila por pago) esa columna solo mostraba "N
+facturas" — se perdió la info que sí tenía ADR-233/241 (números de factura en el
+filtro) porque un pago agrupado puede cubrir varias. Se resuelve agregando
+`PagoGrupoRead.numeros_factura: list[str]` (orden alfabético, solo DISTINTOS, sin
+contar el huérfano sin asignar — mismo criterio que `cantidad_facturas`) en
+`PagoClienteService.listar_agrupado()`: una consulta aparte (factura, grupo), sin
+N+1, porque agregarlos como string en el SQL (`STRING_AGG`/`GROUP_CONCAT`) no es
+portable entre SQLite (dev) y SQL Server (RDS) — se arma el join en Python. La
+columna "Factura" ahora pinta esos números separados por coma (con `title` para el
+texto completo si no cabe); el filtro de búsqueda en memoria de `PagosClientePage.tsx`
+ahora SÍ compara contra ellos — el comentario que decía "ya no... factura" (ADR-271)
+queda obsoleto, se corrigió.
+
 ## Pendientes (no bloquean el arranque de F3)
 
 - **`ExtractoBancarioPort`** (puerto+adaptador para carga de estados de cuenta por

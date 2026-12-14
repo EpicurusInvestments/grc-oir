@@ -18,6 +18,7 @@ import binascii
 import json
 import time
 from collections.abc import Mapping
+from pathlib import Path
 
 import httpx
 
@@ -40,6 +41,82 @@ CLAVES_CANCELACION_ACEPTADAS = frozenset({"201", "202", "211", "213", "214"})
 #: hipo transitorio de red/servidor.
 _REINTENTOS = 1
 _BACKOFF_SEGUNDOS = 1.0
+
+#: Petición del usuario (2026-12-13): el Mock Server de Postman NO captura el cuerpo
+#: de un `multipart/form-data` en su log de llamadas (muestra "This request does not
+#: have a body" aunque sí llegó completo) — es una limitación del producto, no
+#: configurable. Esto deja la ÚLTIMA petición mandada a EGRID en un archivo aparte,
+#: para abrirlo directo en el editor en vez de buscarlo en el log de la terminal.
+#: Se sobrescribe en cada llamada; nunca se versiona (ver `.gitignore`).
+_RUTA_ULTIMA_PETICION = Path(".egrid_ultima_peticion.json")
+
+
+def _consola_segura(texto: str) -> str:
+    """Escapa cualquier carácter que la consola de Windows no pueda imprimir (su code
+    page casi nunca es UTF-8) en vez de dejarlo salir como '�' — esto es solo para que
+    el PRINT se vea bien; el cuerpo real que se le manda a EGRID sigue en UTF-8 de
+    verdad, sin tocar (ver `enviar()`), así que esto no afecta lo que de verdad viaja
+    por la red."""
+    return texto.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
+def _cuerpo_legible(
+    *,
+    json_body: Mapping[str, object] | None,
+    files: Mapping[str, tuple[str, bytes, str]] | None,
+) -> dict[str, object]:
+    """Arma una sola estructura JSON-serializable para imprimir/guardar, sin importar
+    si la petición real fue `json=` o `multipart/form-data` (`files=`)."""
+    if json_body is not None:
+        return dict(json_body)
+    archivos: dict[str, object] = {}
+    for campo, (nombre_archivo, contenido, content_type) in (files or {}).items():
+        texto = contenido.decode("utf-8", errors="replace")
+        try:
+            # El único archivo real hoy (`sending`) es un JSON — si parsea, se guarda
+            # ya estructurado (más legible); si no, se guarda tal cual como texto.
+            cuerpo_archivo: object = json.loads(texto)
+        except json.JSONDecodeError:
+            cuerpo_archivo = texto
+        archivos[campo] = {
+            "nombre_archivo": nombre_archivo,
+            "content_type": content_type,
+            "contenido": cuerpo_archivo,
+        }
+    return {"archivos_multipart": archivos}
+
+
+def _guardar_ultima_peticion(url: str, cuerpo: dict[str, object]) -> None:
+    """Sobrescribe `_RUTA_ULTIMA_PETICION` con la última petición mandada a EGRID —
+    pensado para abrirse directo en el editor, ya que el Mock Server de Postman no
+    muestra el cuerpo de un `multipart/form-data` en su log de llamadas. "Mejor
+    esfuerzo": si no se puede escribir (permisos, disco lleno), no debe tumbar el
+    timbrado — ya se mandó la petición real antes de llegar aquí."""
+    try:
+        _RUTA_ULTIMA_PETICION.write_text(
+            json.dumps({"url": url, "cuerpo": cuerpo}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def _imprimir_peticion(
+    url: str,
+    *,
+    json_body: Mapping[str, object] | None,
+    files: Mapping[str, tuple[str, bytes, str]] | None,
+) -> None:
+    """Dos formas de ver lo que se le manda a EGRID (petición del usuario,
+    2026-12-13): en consola Y en `_RUTA_ULTIMA_PETICION` — el "Request body" del Mock
+    Server de Postman no muestra bien un `multipart/form-data` (como manda
+    `sending/SendFileDB`), así que ninguna de las dos depende de Postman. Solo corre
+    por ESTE adaptador — el mock que usan las pruebas automáticas (`adapter_mock.py`)
+    nunca pasa por aquí."""
+    cuerpo = _cuerpo_legible(json_body=json_body, files=files)
+    print(f"\n[EGRID] POST {url}")
+    print(_consola_segura(json.dumps(cuerpo, ensure_ascii=False, indent=2)))
+    _guardar_ultima_peticion(url, cuerpo)
 
 
 def _decodificar_base64(valor: object) -> bytes | None:
@@ -83,6 +160,7 @@ class TimbradoExportEgrid:
     ) -> httpx.Response | None:
         """`None` = se agotaron los reintentos sin una respuesta usable (el llamador lo
         traduce a `ok=False` con el motivo de red)."""
+        _imprimir_peticion(url, json_body=json_body, files=files)
         intentos_restantes = _REINTENTOS + 1
         ultimo_error: Exception | None = None
         while intentos_restantes > 0:

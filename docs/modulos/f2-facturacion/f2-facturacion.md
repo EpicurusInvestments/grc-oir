@@ -1217,6 +1217,17 @@ para subirlo a mano al PAC, el sistema llama directo a las APIs de **EGRID**
 (`POST /clientes/{id}/timbrar-egrid`). Sigue sin timbrar (CLAUDE.md §6): EGRID
 firma el CFDI, el sistema solo prepara el JSON y recibe la respuesta.
 
+- **Check "Timbrar vía EGRID" por factura (2026-12-13, petición del usuario)** — el
+  flujo manual original vuelve a estar disponible AL LADO del automático, elegible
+  por factura con `FacturaCliente.timbrado_via_egrid` (default `True`, editable solo
+  en `preparada` vía `PUT /clientes/{id}`). Marcado (default): botón "Timbrar" →
+  EGRID. Desmarcado: vuelven "Archivo plano" + "Marcar enviada a timbrado →", igual
+  que antes de ADR-302 — el folio fiscal se captura a mano con "Registrar respuesta
+  del timbrado". El scheduler (`consultar_estatus_timbrado.py`) filtra por este
+  campo, para no intentar confirmar en EGRID una factura que nunca se le mandó.
+  Detalle y razones de diseño (dónde va el check, por qué el default es `True`, por
+  qué el nombre no es el que se sugirió primero) en ADR-302, sección "Corrección
+  posterior (2026-12-13)".
 - **Factura/NC solamente** — Complemento de Pago sigue con su "Archivo Plano
   (ejemplo)" de ADR-301; la documentación de EGRID no trae el JSON de un CFDI "Pago".
 - **Cancelar una factura ya timbrada ya NO es instantáneo.** Pasa por

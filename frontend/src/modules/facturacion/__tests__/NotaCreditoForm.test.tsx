@@ -67,6 +67,7 @@ const origen: FacturaCliente = {
   tipo_relacion_sat: null,
   info_cuenta_pago: null,
   layout_factura: null,
+  timbrado_via_egrid: true,
   estado_facturacion: "timbrada",
   folio_fiscal_sat: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
   fecha_timbrado: "2026-03-02",

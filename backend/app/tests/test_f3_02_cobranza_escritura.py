@@ -925,6 +925,9 @@ def test_listado_agrupado_muestra_un_pago_multiple_como_una_sola_fila(
     grupo = grupos[0]
     assert grupo["monto_pago"] == "4998.00"
     assert grupo["estatus_pago"] == "pagado"
+    # Petición del usuario (2026-12-10): la columna "Factura" de "Pagos recibidos"
+    # pinta los números reales, no solo la cantidad.
+    assert grupo["numeros_factura"] == ["FMEX-2210", "FMEX-2211"]
 
 
 def test_detalle_agrupado_lista_cada_factura_y_el_total_corresponde_al_pago(

@@ -127,6 +127,11 @@ export interface FacturaCliente {
   tipo_relacion_sat: string | null;
   info_cuenta_pago: string | null;
   layout_factura: string | null;
+  /** Timbrado real vía EGRID (petición del usuario, 2026-12-13): check por factura,
+   *  editable solo mientras `preparada`. Prendido (default) → el botón "Timbrar" manda
+   *  directo a EGRID; apagado → vuelve el flujo manual de siempre ("Archivo plano" +
+   *  "Marcar enviada a timbrado"). */
+  timbrado_via_egrid: boolean;
   estado_facturacion: EstadoFacturacion;
   folio_fiscal_sat: string | null;
   fecha_timbrado: string | null;
@@ -220,6 +225,13 @@ export interface FacturaClienteCreate {
   /** IVA a acreditar, como MAGNITUD POSITIVA (petición del usuario: editable, precargado
    *  del IVA de la factura de origen) — si se omite, el servicio calcula 16% del monto. */
   iva_nota_credito?: string | null;
+}
+
+/** Edición de `FacturaCliente` (`PUT /clientes/{id}`) — hoy solo se usa desde la
+ *  pantalla para el check de timbrado (petición del usuario, 2026-12-13); el backend
+ *  acepta más campos (`FacturaClienteUpdate`) que aún no tienen UI de edición propia. */
+export interface FacturaClienteUpdate {
+  timbrado_via_egrid?: boolean;
 }
 
 export interface TimbrarInput {

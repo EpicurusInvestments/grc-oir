@@ -111,6 +111,7 @@ function grupo(overrides: Partial<PagoGrupo> & { pago_cliente_id: string }): Pag
     referencia_pago: null,
     monto_pago: "1000.00",
     cantidad_facturas: 1,
+    numeros_factura: ["F-000"],
     estatus_pago: "pagado",
     ...overrides,
   };
@@ -212,7 +213,7 @@ describe("PagosClientePage", () => {
 
   it("el buscador filtra por referencia", () => {
     const { container } = renderPagina();
-    const buscador = screen.getByPlaceholderText("Buscar pago, referencia, fecha o monto…");
+    const buscador = screen.getByPlaceholderText("Buscar pago, referencia, fecha, monto o factura…");
 
     fireEvent.change(buscador, { target: { value: "REF-B" } });
     expect(referenciasEnOrden(container)).toEqual(["REF-B"]);
@@ -227,16 +228,32 @@ describe("PagosClientePage", () => {
     expect(referenciasEnOrden(container)).toEqual(["REF-B", "REF-A", "REF-Z"]);
   });
 
-  it("muestra la cantidad de facturas y el estatus de cada pago", () => {
+  it("muestra los números de factura (separados por coma) y el estatus de cada pago", () => {
     const { container } = renderPagina([
-      grupo({ pago_cliente_id: "pg-1", cantidad_facturas: 3, estatus_pago: "pagado" }),
-      grupo({ pago_cliente_id: "pg-2", cantidad_facturas: 1, estatus_pago: "cancelado" }),
+      grupo({
+        pago_cliente_id: "pg-1",
+        cantidad_facturas: 3,
+        numeros_factura: ["F-001", "F-002", "F-003"],
+        estatus_pago: "pagado",
+      }),
+      grupo({ pago_cliente_id: "pg-2", cantidad_facturas: 1, numeros_factura: ["F-004"], estatus_pago: "cancelado" }),
     ]);
     const filas = container.querySelectorAll("tbody tr");
-    expect(filas[0].textContent).toContain("3 facturas");
+    expect(filas[0].textContent).toContain("F-001, F-002, F-003");
     expect(filas[0].textContent).toContain("Pagado");
-    expect(filas[1].textContent).toContain("1 factura");
+    expect(filas[1].textContent).toContain("F-004");
     expect(filas[1].textContent).toContain("Cancelado");
+  });
+
+  it("petición del usuario (2026-12-10): el filtro de búsqueda encuentra un pago por número de factura", () => {
+    const { container } = renderPagina([
+      grupo({ pago_cliente_id: "pg-1", referencia_pago: "REF-X", numeros_factura: ["FSOIR-5"] }),
+      grupo({ pago_cliente_id: "pg-2", referencia_pago: "REF-Y", numeros_factura: ["FMEX-0000010"] }),
+    ]);
+    fireEvent.change(screen.getByPlaceholderText(/Buscar pago/i), { target: { value: "fsoir-5" } });
+    const filas = container.querySelectorAll("tbody tr");
+    expect(filas.length).toBe(1);
+    expect(filas[0].textContent).toContain("FSOIR-5");
   });
 
   it("al seleccionar un pago, el detalle muestra sus facturas aplicadas y el total del pago", async () => {

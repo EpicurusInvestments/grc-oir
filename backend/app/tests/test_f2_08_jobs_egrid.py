@@ -283,6 +283,94 @@ def test_job_es_idempotente_si_ya_no_hay_candidatas(db: Session) -> None:
     assert resultado.fallidos == 0
 
 
+# ── check timbrado_via_egrid (petición del usuario, 2026-12-13) ─────────────────
+def _crear_factura_preparada(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], numero: str
+) -> str:
+    """Igual que `_crear_y_enviar_a_egrid`, pero se queda en `preparada` — para probar
+    el check sin mandarla a EGRID."""
+    orden_id = _orden(db, cat, f"OC-{numero}")
+    db.commit()
+    r = client.post(
+        "/api/v1/facturacion/clientes",
+        json={
+            "ordenes_ids": [str(orden_id)],
+            "numero_factura": numero,
+            "descripcion_factura": "Servicios de transmisión febrero 2026",
+            "fecha_factura": "2026-03-01",
+            "cuenta_contable_id": str(cat["cuenta_id"]),
+            "metodo_pago_clave": "PUE",
+            "forma_pago_clave": "03",
+            "clave_prod_serv": "82101601",
+            "clave_unidad": "E48",
+            "moneda_sat": "MXN",
+            "tipo_comprobante": "I",
+        },
+        headers=_hdr("facturacion"),
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["timbrado_via_egrid"] is True  # default: no rompe el flujo de hoy
+    return str(r.json()["factura_id"])
+
+
+def test_timbrar_via_egrid_rechaza_si_el_check_esta_apagado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5101")
+    r = client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("facturacion"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["timbrado_via_egrid"] is False
+
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
+    )
+    assert r.status_code == 409, r.text
+
+
+def test_update_solo_permite_cambiar_el_check_mientras_preparada(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5102")  # ya enviada_a_timbrado
+    r = client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("facturacion"),
+    )
+    assert r.status_code == 409, r.text
+
+
+def test_job_ignora_una_factura_enviada_a_timbrado_por_el_flujo_manual(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """El flujo manual (check apagado) nunca le mandó el `sending` a EGRID — el job no
+    debe tratar de confirmarla ahí ni tocarla."""
+    factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5103")
+    client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("facturacion"),
+    )
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/enviar-a-timbrado", headers=_hdr("facturacion")
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["estado_facturacion"] == "enviada_a_timbrado"
+
+    resultado = consultar_estatus_timbrado.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 0
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value
+    assert factura.folio_fiscal_sat is None
+
+
 # ── cancelar() vía EGRID + consultar_estatus_cancelacion ────────────────────────
 def test_cancelar_timbrada_queda_pendiente_y_el_job_confirma_la_cascada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]

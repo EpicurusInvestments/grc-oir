@@ -205,6 +205,10 @@ export interface PagoGrupo {
   monto_pago: string;
   /** Facturas DISTINTAS cubiertas (no cuenta el "huérfano" sin asignar). */
   cantidad_facturas: number;
+  /** Números de factura DISTINTOS cubiertos por el pago, orden alfabético (petición
+   *  del usuario, 2026-12-10) — para pintarlos en la columna "Factura" y para que el
+   *  filtro de búsqueda los encuentre. */
+  numeros_factura: string[];
   estatus_pago: EstatusPago;
 }
 

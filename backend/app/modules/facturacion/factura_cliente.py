@@ -504,6 +504,13 @@ class FacturaCliente(Base):
     # Desviación aditiva 1: texto libre nullable, sin catálogo LayoutFactura.
     layout_factura: Mapped[str | None] = mapped_column(Unicode(200), default=None)
 
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-13): check por factura —
+    # prendido, "Timbrar" la manda directo a EGRID (flujo de 2026-12-05); apagado,
+    # vuelve el flujo manual de siempre (archivo plano + captura a mano del folio).
+    # Default True: no cambia el comportamiento de las facturas que ya están en
+    # preparada/enviada_a_timbrado hoy — EGRID era el único flujo posible hasta ahora.
+    timbrado_via_egrid: Mapped[bool] = mapped_column(default=True)
+
     estado_facturacion: Mapped[str] = mapped_column(
         Unicode(30), default=EstadoFacturacion.PREPARADA.value
     )
@@ -672,6 +679,7 @@ class FacturaClienteRead(BaseModel):
     tipo_relacion_sat: str | None = None
     info_cuenta_pago: str | None = None
     layout_factura: str | None = None
+    timbrado_via_egrid: bool = True
     estado_facturacion: str
     folio_fiscal_sat: str | None = None
     fecha_timbrado: date | None = None
@@ -980,6 +988,9 @@ class FacturaClienteUpdate(BaseModel):
     layout_factura: str | None = Field(default=None, max_length=200)
     motivo_nota_credito: str | None = None
     tipo_relacion_sat: str | None = Field(default=None, max_length=2)
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-13): solo se puede
+    # cambiar mientras la factura sigue `preparada` — el servicio lo valida en `update()`.
+    timbrado_via_egrid: bool | None = None
 
     @field_validator("numero_factura")
     @classmethod
@@ -1561,6 +1572,15 @@ class FacturaClienteService(
                 "Una factura timbrada, entregada, cobrada o cancelada ya no se edita.",
                 detalles={"estado_facturacion": obj.estado_facturacion},
             )
+        if (
+            data.timbrado_via_egrid is not None
+            and obj.estado_facturacion != EstadoFacturacion.PREPARADA.value
+        ):
+            raise ConflictError(
+                "El tipo de timbrado (EGRID o manual) solo se puede cambiar mientras "
+                "la factura está 'preparada'.",
+                detalles={"estado_facturacion": obj.estado_facturacion},
+            )
         if data.numero_factura is not None:
             self._verificar_numero_factura_unico(data.numero_factura, excluir_id=obj.factura_id)
         payload = data.model_dump(exclude_unset=True)
@@ -1857,6 +1877,14 @@ class FacturaClienteService(
         )
 
     def enviar_a_timbrado(self, factura_id: uuid.UUID, usuario: CurrentUser) -> FacturaClienteRead:
+        """Flujo MANUAL (petición del usuario, 2026-12-13: reintroducido al lado de
+        EGRID) — solo cambia el estado; el folio fiscal se captura después a mano con
+        "Registrar respuesta del timbrado". No valida `timbrado_via_egrid` a propósito
+        (a diferencia de `timbrar_via_egrid()`): la pantalla ya solo ofrece este botón
+        con el check apagado, y bloquearlo aquí también rompería a quien llame este
+        endpoint directo (como ya hacen varias pruebas de F2/F3 como atajo de fixture,
+        sin pasar por el check) — el scheduler es quien de verdad necesita el filtro
+        (no debe tratar de confirmar en EGRID algo que nunca se le mandó)."""
         obj = self._get_or_404(factura_id)
         if self._validar_transicion(obj, EstadoFacturacion.ENVIADA_A_TIMBRADO.value):
             obj.estado_facturacion = EstadoFacturacion.ENVIADA_A_TIMBRADO.value
@@ -1882,6 +1910,11 @@ class FacturaClienteService(
             # Ya se mandó (o la factura no está en un estado del que se pueda mandar):
             # idempotente, mismo criterio que `enviar_a_timbrado`/`timbrar`.
             return self._enriquecida(self._to_read(obj))
+        if not obj.timbrado_via_egrid:
+            raise ConflictError(
+                "Esta factura está marcada para timbrado manual — usa 'Archivo plano' "
+                "y 'Marcar enviada a timbrado', o activa el check para usar EGRID.",
+            )
 
         datos = self._datos_timbrado(obj)
         resultado = get_timbrado_egrid().enviar(datos)
