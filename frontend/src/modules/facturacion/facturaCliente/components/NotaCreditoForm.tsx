@@ -15,6 +15,9 @@
  * Número de factura: PROPUESTO (ADR-295, petición del usuario) con el siguiente
  * consecutivo `NC-AAAA-MM-...` disponible, pero sigue siendo editable — solo se
  * precarga si el usuario no había escrito nada todavía.
+ *
+ * Número de pedido: se precarga con el de `origen` (petición del usuario,
+ * 2026-12-14) — sigue siendo editable, mismo criterio que forma de pago.
  */
 
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -113,6 +116,7 @@ export function NotaCreditoForm({ origen, submitting, submitError, onSubmit, onC
       uso_cfdi: "G02",
       cuenta_contable_id: origen.cuenta_contable_id ?? "",
       forma_pago_clave: origen.forma_pago_clave ?? "",
+      numero_pedido: origen.numero_pedido ?? "",
       monto_nota_credito: origen.subtotal_factura,
       iva_nota_credito: origen.iva_factura,
     },

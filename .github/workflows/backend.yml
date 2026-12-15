@@ -1,5 +1,11 @@
 name: Deploy Backend (DEV)
 
+# DEV: despliegue AUTOMÁTICO en cada merge a main (iteración rápida).
+# Cambio: las migraciones Alembic ahora las aplica el PIPELINE (no el desarrollador
+# desde su laptop). Se corren por ECS run-task ANTES del update-service; si fallan,
+# el deploy se detiene. DEV NO lleva compuerta de aprobación (eso es para TEST/PROD).
+# El SQL de las migraciones se imprime en el log de la corrida, para dejar registro.
+
 on:
   push:
     branches: [main]
@@ -19,6 +25,11 @@ env:
   ECS_CLUSTER: grc-oir-dev
   ECS_SERVICE: grc-oir-backend-dev
   TASK_FAMILY: grc-oir-backend-dev
+  LOG_GROUP: /ecs/grc-oir-backend-dev
+  CONTAINER_NAME: backend
+  # Red privada de DEV para la tarea de migraciones (run-task)
+  SUBNETS: subnet-00bbd1c92fd5745db,subnet-0f74e0a2aa34e8a66
+  SECURITY_GROUP: sg-0353e5c30a5eae8b0
 
 jobs:
   test:
@@ -37,13 +48,13 @@ jobs:
       - name: Mypy (tipos)
         working-directory: ./backend
         run: uv run mypy .
-        continue-on-error: true      # TEMPORAL: 335 errores preexistentes (ADR-255), casi todos union-attr en tests (db.get(...) sin check de None) — limpieza pendiente, no bloquea
+        continue-on-error: true      # TEMPORAL: 335 errores preexistentes (ADR-255) — limpieza pendiente, no bloquea
       - name: Pytest (pruebas)
         working-directory: ./backend
         run: uv run pytest
 
   build-and-deploy:
-    name: Build, push y deploy a DEV
+    name: Build, push, migraciones y deploy a DEV
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -65,19 +76,44 @@ jobs:
           docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG ./backend
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
 
-      - name: Registrar nueva task definition y desplegar a ECS
+      - name: Registrar nueva task definition con la imagen
         env:
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          # Obtener la task definition actual (en JSON)
           TASK_DEF=$(aws ecs describe-task-definition --task-definition $TASK_FAMILY --query 'taskDefinition' --output json)
-          # Reemplazar la imagen por la nueva (con el SHA) y quitar campos que no se pueden re-registrar
           NEW_TASK_DEF=$(echo "$TASK_DEF" | jq --arg IMG "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" \
             '.containerDefinitions[0].image = $IMG
              | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)')
-          # Registrar la nueva revisión de la task definition
           NEW_ARN=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF" --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "NEW_TASK_DEF_ARN=$NEW_ARN" >> "$GITHUB_ENV"
           echo "Nueva task definition registrada: $NEW_ARN"
-          # Actualizar el servicio para usar la nueva revisión
-          aws ecs update-service --cluster $ECS_CLUSTER --service $ECS_SERVICE --task-definition "$NEW_ARN"
-          echo "Despliegue iniciado con la imagen $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+      - name: Migraciones Alembic (imprime el SQL y aplica) por run-task
+        run: |
+          SCRIPT='export PATH="/opt/venv/bin:$PATH"; set -e; CUR=$(alembic current 2>/dev/null | head -n1 | cut -d" " -f1); [ -z "$CUR" ] && CUR=base; echo "Revision actual de la BD (DEV): $CUR"; echo "===== SQL que se va a aplicar (registro) ====="; alembic upgrade ${CUR}:head --sql || true; echo "===== Aplicando migraciones ====="; alembic upgrade head'
+          OVERRIDES=$(jq -n --arg cmd "$SCRIPT" '{containerOverrides:[{name:env.CONTAINER_NAME,command:["sh","-c",$cmd]}]}')
+          TASK_ARN=$(aws ecs run-task --cluster "$ECS_CLUSTER" --launch-type FARGATE \
+            --task-definition "$NEW_TASK_DEF_ARN" \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
+            --overrides "$OVERRIDES" --started-by "gha-dev-migrate" \
+            --query 'tasks[0].taskArn' --output text)
+          echo "Tarea de migración (DEV): $TASK_ARN"
+          aws ecs wait tasks-stopped --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN"
+          TASK_ID=${TASK_ARN##*/}
+          sleep 5
+          STREAM=$(aws logs describe-log-streams --log-group-name "$LOG_GROUP" \
+            --order-by LastEventTime --descending --max-items 50 \
+            --query "logStreams[?contains(logStreamName, '$TASK_ID')].logStreamName | [0]" --output text)
+          echo "::group::SQL y log de migraciones (DEV)"
+          aws logs get-log-events --log-group-name "$LOG_GROUP" --log-stream-name "$STREAM" \
+            --start-from-head --query 'events[].message' --output text || true
+          echo "::endgroup::"
+          EXIT=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          REASON=$(aws ecs describe-tasks --cluster "$ECS_CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].stoppedReason' --output text)
+          echo "Migración DEV exitCode=$EXIT reason=$REASON"
+          if [ "$EXIT" != "0" ]; then echo "Migración falló; NO se despliega (la versión anterior sigue sirviendo)."; exit 1; fi
+
+      - name: Desplegar al service
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$NEW_TASK_DEF_ARN" >/dev/null
+          echo "Despliegue iniciado con la task definition $NEW_TASK_DEF_ARN"

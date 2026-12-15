@@ -8,6 +8,7 @@ data "aws_iam_role" "github_actions" {
 
 locals {
   account_id = data.aws_caller_identity.current.account_id
+  region     = "us-west-2"
 
   passrole_arns = flatten([
     for e in var.environments : [
@@ -22,6 +23,21 @@ locals {
       "arn:aws:s3:::grc-oir-${e}-frontend/*",
     ]
   ])
+
+  # Log groups del backend de cada entorno (para que el pipeline lea el SQL del
+  # preview y el log de la tarea de migraciones desde CloudWatch).
+  backend_log_group_arns = [
+    for e in var.environments :
+    "arn:aws:logs:${local.region}:${local.account_id}:log-group:/ecs/grc-oir-backend-${e}:*"
+  ]
+
+  # Repositorio ECR compartido del backend (para verificar que la imagen a promover existe).
+  ecr_backend_repo_arn = "arn:aws:ecr:${local.region}:${local.account_id}:repository/grc-oir/backend"
+
+  # Log group del backend de DEV. Se agrega aparte porque DEV no está en
+  # var.environments (su rol y recursos NO llevan el sufijo "-dev"), pero su
+  # pipeline ahora también corre migraciones por run-task y necesita leer el log.
+  dev_backend_log_group_arn = "arn:aws:logs:${local.region}:${local.account_id}:log-group:/ecs/grc-oir-backend-dev:*"
 }
 
 data "aws_iam_policy_document" "cicd_envs" {
@@ -41,11 +57,32 @@ data "aws_iam_policy_document" "cicd_envs" {
   }
 
   # Ejecutar la tarea puntual de migraciones Alembic (run-task) y esperar su resultado.
-  # Resource "*" por simplicidad; puede acotarse al cluster/task def del entorno más adelante.
+  # Resource "*" por simplicidad; cubre también a DEV. Puede acotarse más adelante.
   statement {
     sid       = "RunMigrationTask"
     actions   = ["ecs:RunTask", "ecs:DescribeTasks"]
     resources = ["*"]
+  }
+
+  # Leer los logs del backend de cada entorno (SQL del preview y log de migraciones).
+  statement {
+    sid       = "ReadMigrationLogs"
+    actions   = ["logs:GetLogEvents", "logs:DescribeLogStreams"]
+    resources = local.backend_log_group_arns
+  }
+
+  # Lo mismo para el log group de DEV (su pipeline ya corre migraciones por run-task).
+  statement {
+    sid       = "ReadDevMigrationLogs"
+    actions   = ["logs:GetLogEvents", "logs:DescribeLogStreams"]
+    resources = [local.dev_backend_log_group_arn]
+  }
+
+  # Verificar que la imagen :sha a promover existe en el repo ECR.
+  statement {
+    sid       = "DescribeBackendImages"
+    actions   = ["ecr:DescribeImages"]
+    resources = [local.ecr_backend_repo_arn]
   }
 }
 
