@@ -1169,6 +1169,8 @@ técnico completo en `docs/arquitectura.md` (ADR-293, ADR-298); resumen operativ
   grupo `TipoRelacion` (`01`/`03`) — se capturan (`tipo_relacion_sat`) y, desde ADR-298,
   SÍ viajan al archivo plano (solo el `TipoRelacion` de "Documentos Relacionados"; el
   resto del layout sigue sin leer `tipo_comprobante`/`tipo_relacion_sat`).
+- **Número de pedido (ADR-302):** se precarga con el de la factura de origen —
+  editable, igual que forma de pago. Detalle en `docs/arquitectura.md` (ADR-302).
 
 ## Homologación Agencia/Vendedor/Afiliado: recepción de factura de proveedor (ADR-300)
 
