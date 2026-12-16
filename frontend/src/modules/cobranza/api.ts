@@ -21,6 +21,7 @@ import type {
   CobranzaFactura,
   CobranzaFacturaUpdate,
   ComplementoPago,
+  ComplementoPagoUpdate,
   ElegibilidadComplementoPago,
   EstatusRequisicion,
   FacturaAfiliadoInfo,
@@ -180,6 +181,23 @@ export const complementoPagoApi = {
   async enviarATimbrado(pagoId: string) {
     const { data } = await apiClient.post<ComplementoPago>(
       `${BASE}/pagos/${pagoId}/complemento-pago/enviar-a-timbrado`,
+    );
+    return data;
+  },
+  /** Check "Timbrar vía EGRID" (petición del usuario, 2026-12-16) — 409 si se intenta
+   *  cambiar fuera de 'preparado'. */
+  async actualizar(pagoId: string, payload: ComplementoPagoUpdate) {
+    const { data } = await apiClient.put<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago`,
+      payload,
+    );
+    return data;
+  },
+  /** Manda el Complemento de Pago directo a EGRID (petición del usuario, 2026-12-16) —
+   *  409 si el check está apagado, o si EGRID rechaza el envío. */
+  async timbrarViaEgrid(pagoId: string) {
+    const { data } = await apiClient.post<ComplementoPago>(
+      `${BASE}/pagos/${pagoId}/complemento-pago/timbrar-egrid`,
     );
     return data;
   },

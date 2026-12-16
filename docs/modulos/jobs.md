@@ -33,13 +33,14 @@ falta repetirlo por job.
 # Un job, una vez (dentro del contenedor backend o el del worker):
 python -m app.jobs.run consultar_estatus_timbrado
 python -m app.jobs.run consultar_estatus_cancelacion
+python -m app.jobs.run consultar_estatus_timbrado_complemento_pago
 
 # Loop de desarrollo local (lo que corre el servicio `worker` de docker-compose.yml):
 python -m app.jobs.run_scheduler
 ```
 
 `docker-compose.yml` levanta un servicio `worker` (mismo `build: ./backend`) que corre
-`run_scheduler.py` — un loop simple que invoca ambos jobs cada
+`run_scheduler.py` — un loop simple que invoca los 3 jobs cada
 `JOBS_INTERVALO_SEGUNDOS` (default 300s, `.env.example`). **Esto es SOLO para
 desarrollo local.** En producción, un scheduler externo (EventBridge + ECS/Fargate,
 **fuera de alcance de esta rama**) invocaría `python -m app.jobs.run <nombre_job>`
@@ -51,8 +52,9 @@ directo, con su propio cronograma — el loop de `run_scheduler.py` no se usa ah
 |---|---|---|
 | `consultar_estatus_timbrado` | `FacturaCliente.estado_facturacion == 'enviada_a_timbrado'` | Consulta `searching`/`GetInfoCFDI` de EGRID; si ya trae folio fiscal, intenta descargar el XML/PDF (`obtener_documento()`, "mejor esfuerzo" — ver abajo) y llama `FacturaClienteService.timbrar()` tal cual (mismo handoff F1/F3/NC que el registro manual). |
 | `consultar_estatus_cancelacion` | `FacturaCliente.estado_facturacion == 'pendiente_cancelado_pac'` | Consulta `ObtenerEstatus` de EGRID; si el SAT confirma, llama `FacturaClienteService._cancelar_efectivo()` (misma cascada que la cancelación instantánea); si rechaza ("Solicitud Rechazada"), regresa la factura a `timbrada`/`entregada`. |
+| `consultar_estatus_timbrado_complemento_pago` (petición del usuario, 2026-12-16) | `ComplementoPago.estatus_complemento_pago == 'enviado_a_timbrado'` | Mismo mecanismo que `consultar_estatus_timbrado`, pero para el Complemento de Pago (CFDI "P") — usa `ComplementoPagoService.identificador_egrid()` (en vez de `numero_factura`/`empresa_facturadora_id` directos) para el `folioInterno`/RFC emisor, y llama `ComplementoPagoService.timbrar()` tal cual. Ver ADR-302, "Corrección posterior 2026-12-16". |
 
-Ambos viven en `app/jobs/<nombre>.py`, exponen `NOMBRE: str` y
+Los 3 viven en `app/jobs/<nombre>.py`, exponen `NOMBRE: str` y
 `ejecutar(db: Session) -> ResultadoJob` (`app/jobs/resultado.py`:
 `procesados`/`fallidos`/`errores`). Cada factura candidata tiene su propio
 `try/except` + commit — si una falla, las demás ya procesadas quedan guardadas (nunca
@@ -104,3 +106,26 @@ corrida sigue pendiente, 2a confirma la cascada), rechazo de EGRID (regresa al e
 de origen), candado anti-duplicado (bloquea una segunda corrida concurrente, retoma
 uno vencido), `run.ejecutar_job` (registra bitácora, libera el candado, nombre
 desconocido regresa código 2).
+
+`backend/app/tests/test_f3_04_complemento_pago.py` (sección "Timbrado real vía
+EGRID"): mismo ciclo (timbrar vía EGRID → job promueve a `timbrado` reusando
+`timbrar()`; el job ignora un complemento enviado por el flujo manual) + una prueba
+dedicada de `_datos_timbrado_egrid()`/`a_json_egrid()` que confirma que el JSON fuerza
+`TipoDeComprobante: "P"` y `UsoCFDI: "CP01"` aunque reuse el resto del mapeo de
+Factura/NC.
+
+**Bug real corregido (2026-12-16, reportado por el usuario con captura, probando con
+el Mock Server de Postman):** `consultar_estatus_timbrado_complemento_pago.py`
+reutilizaba `_guardar_documento_descargado()` de `consultar_estatus_timbrado.py` SIN
+cambiar sus prefijos de almacenamiento — el XML/PDF del Complemento de Pago se
+guardaba bajo `facturacion/cfdi/xml|pdf/` (el prefijo de Factura) en vez de
+`cobranza/pagos/complemento/xml|pdf/` (el suyo propio, `app/modules/cobranza/
+adjuntos.py`). `GET /cobranza/adjuntos` los rechazaba con 404: cada router de
+adjuntos (`app/shared/adjuntos_router.py`) solo sirve objetos de SUS PROPIOS
+prefijos — guardarraíl de seguridad entre módulos, no un bug de ese router. **Fix:**
+`_guardar_documento_descargado()` ahora acepta `prefijo_xml`/`prefijo_pdf` opcionales
+(default: los de Factura, para no tocar `consultar_estatus_timbrado.py`); el job de
+Complemento de Pago pasa los suyos explícitos. Prueba nueva que confirma el prefijo
+correcto en `test_f3_04_complemento_pago.py`. Los registros ya guardados con el
+prefijo malo en la base de desarrollo se corrigieron a mano (re-descarga vía
+`obtener_documento()` + update del `xml_path`/`pdf_path`).

@@ -1321,7 +1321,12 @@ autorización sensible al autorizar una factura de proveedor), 404 (no encontrad
   (motivo obligatorio; ya no bloquea por comisión de proveedor comprometida, la
   cancela/revierte en cascada). Ver la ficha de F3 para el detalle del lado de Cobranza.
 - **`PUT /facturacion/clientes/{id}`** (`facturacion:editar`) — edición de los campos
-  capturables. **409** una vez `timbrada`: el contenido ya salió al SAT.
+  capturables. **409** una vez `timbrada`: el contenido ya salió al SAT. Incluye
+  `facturado_en_sistema_externo` (bool — **ADR-248**/**ADR-302**, petición del
+  usuario): además de identificar que la factura se facturó en otro sistema, decide el
+  flujo de timbrado por factura — apagado (default) = automático vía EGRID
+  (`POST .../timbrar-egrid`), prendido = manual (`archivo-plano` + `enviar-a-timbrado`
+  + `timbrar`). **409** si se intenta cambiar fuera de `preparada`.
 - **`GET /facturacion/clientes/{id}/archivo-plano`** (`facturacion:leer`) — exporta la
   factura al **layout real del PAC (V40)** vía el puerto `TimbradoExportPort`. Texto plano
   con CRLF, codificado según `TIMBRADO_ENCODING` (hoy `cp1252`). **409** si la factura está
@@ -1337,11 +1342,9 @@ autorización sensible al autorizar una factura de proveedor), 404 (no encontrad
 - **`POST /facturacion/clientes/{id}/enviar-a-timbrado`** (`facturacion:editar`).
 - **`POST /facturacion/clientes/{id}/timbrar`** (`facturacion:editar`) — body:
   `folio_fiscal_sat`, `fecha_timbrado`, y opcionalmente `xml_path`/`pdf_path` (claves de
-  almacenamiento devueltas por el endpoint de adjuntos) y `facturado_en_sistema_externo`
-  (bool, default `false` — **ADR-248**, petición del usuario: solo IDENTIFICA que la
-  factura en realidad se facturó en otro sistema, p.ej. OIR; no cambia ningún cálculo ni
-  ninguna otra parte del flujo — el monto para OIR sigue siendo `total_factura`, el que
-  ya calculó este sistema desde las órdenes, nunca el del folio/archivo cargado aquí).
+  almacenamiento devueltas por el endpoint de adjuntos). Ya NO acepta
+  `facturado_en_sistema_externo` (petición del usuario, 2026-12-15 — ver `PUT`, arriba:
+  se decide antes, mientras `preparada`, no al registrar la respuesta del timbrado).
   **Promueve la `OrdenCliente` a `facturada`** en la MISMA transacción (handoff con F1).
   Si la OC no admite esa transición, el 409 aborta también el timbrado: no queda factura
   timbrada con la orden desincronizada.
@@ -1720,6 +1723,38 @@ una autorización jerárquica). Cualquier otra área recibe **403** al intentar 
   `false` a `true`, idempotente, **sin transición de vuelta** (una sola vía). Sin
   matching automático contra `CobranzaFactura`/`PagoCliente` en esta versión — puramente
   informativo para el estado de cuenta.
+
+### Complemento de Pago (CFDI "P", ADR-301/ADR-302) — `cobranza:leer`/`cobranza:editar`
+
+Todo bajo `/cobranza/pagos/{pago_id}/complemento-pago*`, donde `pago_id` es el
+`pago_cliente_id` de CUALQUIER fila del grupo (pago individual o múltiple) — el
+servicio siempre resuelve al REPRESENTANTE del grupo.
+
+- **`GET .../complemento-pago/elegibilidad`** — `{elegible, documentos_relacionados}`.
+- **`GET .../complemento-pago`** — **404** si todavía no se preparó.
+- **`POST .../complemento-pago`** — crea el `ComplementoPago` (`estatus:
+  'preparado'`, `timbrado_via_egrid: true` por default). **409** si no es elegible o ya
+  existe uno.
+- **`PUT .../complemento-pago`** (petición del usuario, 2026-12-16) — body
+  `{timbrado_via_egrid: boolean}`, único campo capturable hoy. **409** si se intenta
+  cambiar fuera de `preparado`.
+- **`GET .../complemento-pago/archivo-plano`** — descarga el archivo de EJEMPLO/PRUEBA
+  (ADR-301, todavía no es el layout real del PAC). Cabecera `X-Campos-Faltantes` igual
+  que Factura. **409** si el pago no es elegible.
+- **`POST .../complemento-pago/validar-xml`** (multipart, campo `archivo`) — compara el
+  XML cargado contra lo capturado. Solo informa, nunca bloquea.
+- **`POST .../complemento-pago/enviar-a-timbrado`** — flujo manual: pasa a
+  `enviado_a_timbrado` sin llamar a EGRID.
+- **`POST .../complemento-pago/timbrar-egrid`** (petición del usuario, 2026-12-16) —
+  manda el Complemento directo a EGRID, mismo mecanismo que
+  `POST /facturacion/clientes/{id}/timbrar-egrid`. **409** si `timbrado_via_egrid` está
+  apagado, o si EGRID rechaza el envío (el motivo queda en `ultimo_error_timbrado`).
+  **Decisión explícita del usuario**: reusa el mismo JSON de Factura/NC — ver ADR-302,
+  "Corrección posterior 2026-12-16".
+- **`POST .../complemento-pago/timbrar`** — registra la respuesta del PAC (folio
+  fiscal, XML, PDF) y pasa a `timbrado`. Lo confirma también, automáticamente, el job
+  `consultar_estatus_timbrado_complemento_pago.py` (`docs/modulos/jobs.md`) cuando el
+  Complemento se mandó vía EGRID.
 
 ### Adjuntos de cobranza
 

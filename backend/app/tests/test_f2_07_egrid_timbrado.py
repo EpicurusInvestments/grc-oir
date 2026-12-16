@@ -2,9 +2,18 @@
 2026-12-05): el `mapper` que traduce `DatosTimbrado` al JSON documentado por EGRID, y el
 adaptador MOCK que corre por default en desarrollo mientras no hay token real.
 
-No hay pruebas contra la red real (no hay token todavía): `adapter_real.py` se prueba
-por inspección de código + revisión manual una vez que llegue el token, igual que
-cualquier adaptador real de un servicio externo sin sandbox accesible desde CI.
+No hay pruebas CONTRA LA RED real (no hay token todavía): el comportamiento de EGRID en
+sí (qué regresa `searching`/`sending`/etc.) se prueba por inspección de código + revisión
+manual una vez que llegue el token, igual que cualquier adaptador real de un servicio
+externo sin sandbox accesible desde CI.
+
+Lo que SÍ se prueba aquí de `adapter_real.py` (petición del usuario, 2026-12-16: que una
+caída de EGRID nunca tumbe la aplicación ni se escape como error genérico) es nuestro
+PROPIO manejo de errores de transporte/formato — con `monkeypatch` sobre
+`httpx.Client.post`, sin tocar la red real: una excepción de transporte más allá de
+timeout/sin-conexión (p.ej. `httpx.ProtocolError`, típica de un proxy/balanceador
+devolviendo HTTP mal formado cuando el servicio real está caído detrás) y una respuesta
+2xx con cuerpo no-JSON deben regresar `ok=False` con un motivo claro, nunca propagar.
 """
 
 from __future__ import annotations
@@ -13,10 +22,12 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import pytest
 
 from app.integrations.egrid import get_timbrado_egrid
 from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock, _uuid_determinista
+from app.integrations.egrid.adapter_real import TimbradoExportEgrid
 from app.integrations.egrid.mapper import a_json_egrid
 from app.integrations.egrid.port import DatosCancelacionCfdi
 from app.integrations.timbrado.port import DatosTimbrado, DomicilioFiscal, RenglonDetalle
@@ -184,3 +195,87 @@ def test_get_timbrado_egrid_regresa_mock_por_default(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(settings, "egrid_modo", "mock")
     assert isinstance(get_timbrado_egrid(), TimbradoExportEgridMock)
+
+
+# ── `adapter_real.py`: EGRID caído (petición del usuario, 2026-12-16) ────────────────
+# Nunca contra la red real — ver docstring del módulo. `monkeypatch` sobre
+# `httpx.Client.post` simula la caída sin abrir ningún socket.
+def _adaptador_real() -> TimbradoExportEgrid:
+    return TimbradoExportEgrid(
+        token="token-de-prueba",
+        base_url_facturacion="https://egrid-caido.invalid",
+        base_url_cancelacion="https://egrid-caido.invalid",
+        timeout_seconds=1.0,
+    )
+
+
+def _datos_cancelacion() -> DatosCancelacionCfdi:
+    return DatosCancelacionCfdi(
+        rfc_emisor="RPX200812C8A", rfc_receptor="TME16062728A", total_cfdi="1160.00",
+        uuid="11111111-1111-1111-1111-111111111111", tipo_de_cancelacion="02",
+    )
+
+
+def test_enviar_atrapa_protocol_error_no_solo_timeout_o_conexion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`httpx.ProtocolError` (HTTP mal formado — típico de un proxy/balanceador cuando
+    el servicio real está caído detrás) NO es `TimeoutException` ni `NetworkError`; con
+    el `except` viejo se habría escapado sin control."""
+    def _post_que_truena(self: httpx.Client, *args: object, **kwargs: object) -> httpx.Response:
+        raise httpx.ProtocolError("respuesta HTTP mal formada")
+
+    monkeypatch.setattr(httpx.Client, "post", _post_que_truena)
+    monkeypatch.setattr("app.integrations.egrid.adapter_real.time.sleep", lambda _s: None)
+    resultado = _adaptador_real().enviar(_datos_completos())
+    assert resultado.ok is False
+    assert "EGRID" in (resultado.motivo or "")
+
+
+def test_consultar_con_respuesta_200_no_json_no_truena(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Un balanceador caído a veces regresa 200 con una página de error en vez del
+    JSON esperado — no debe propagar `JSONDecodeError`."""
+    def _post_200_html(self: httpx.Client, *args: object, **kwargs: object) -> httpx.Response:
+        return httpx.Response(200, content=b"<html>Service Unavailable</html>")
+
+    monkeypatch.setattr(httpx.Client, "post", _post_200_html)
+    resultado = _adaptador_real().consultar("FSOIR-1", "RPX200812C8A")
+    assert resultado.ok is False
+    assert "formato inesperado" in (resultado.motivo or "")
+
+
+def test_cancelar_con_respuesta_200_no_json_no_truena(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _post_200_texto_plano(
+        self: httpx.Client, *args: object, **kwargs: object
+    ) -> httpx.Response:
+        return httpx.Response(200, content=b"Gateway Timeout")
+
+    monkeypatch.setattr(httpx.Client, "post", _post_200_texto_plano)
+    resultado = _adaptador_real().cancelar(_datos_cancelacion())
+    assert resultado.ok is False
+    assert "formato inesperado" in (resultado.descripcion or "")
+
+
+def test_consultar_estatus_cancelacion_atrapa_proxy_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _post_que_truena(self: httpx.Client, *args: object, **kwargs: object) -> httpx.Response:
+        raise httpx.ProxyError("el proxy delante de EGRID no responde")
+
+    monkeypatch.setattr(httpx.Client, "post", _post_que_truena)
+    monkeypatch.setattr("app.integrations.egrid.adapter_real.time.sleep", lambda _s: None)
+    resultado = _adaptador_real().consultar_estatus_cancelacion(_datos_cancelacion())
+    assert resultado.ok is False
+    assert "EGRID" in (resultado.motivo or "")
+
+
+def test_obtener_documento_con_respuesta_200_no_json_no_truena(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _post_200_vacio(self: httpx.Client, *args: object, **kwargs: object) -> httpx.Response:
+        return httpx.Response(200, content=b"")
+
+    monkeypatch.setattr(httpx.Client, "post", _post_200_vacio)
+    resultado = _adaptador_real().obtener_documento(
+        "11111111-1111-1111-1111-111111111111", obtener_pdf=True, obtener_xml=True
+    )
+    assert resultado.ok is False
+    assert "formato inesperado" in (resultado.motivo or "")

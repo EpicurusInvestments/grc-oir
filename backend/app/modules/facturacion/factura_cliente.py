@@ -504,13 +504,6 @@ class FacturaCliente(Base):
     # Desviación aditiva 1: texto libre nullable, sin catálogo LayoutFactura.
     layout_factura: Mapped[str | None] = mapped_column(Unicode(200), default=None)
 
-    # Timbrado real vía EGRID (petición del usuario, 2026-12-13): check por factura —
-    # prendido, "Timbrar" la manda directo a EGRID (flujo de 2026-12-05); apagado,
-    # vuelve el flujo manual de siempre (archivo plano + captura a mano del folio).
-    # Default True: no cambia el comportamiento de las facturas que ya están en
-    # preparada/enviada_a_timbrado hoy — EGRID era el único flujo posible hasta ahora.
-    timbrado_via_egrid: Mapped[bool] = mapped_column(default=True)
-
     estado_facturacion: Mapped[str] = mapped_column(
         Unicode(30), default=EstadoFacturacion.PREPARADA.value
     )
@@ -529,6 +522,16 @@ class FacturaCliente(Base):
     # que ya calculó ESTE sistema (subtotal_factura/iva_factura/total_factura arriba); el
     # archivo/folio que se carga aquí puede traer un monto distinto, y es justo lo que
     # este campo distingue. No cambia ningún cálculo ni ninguna otra parte del flujo.
+    #
+    # Reutilizado (petición del usuario, 2026-12-15) como el control automático/manual
+    # del timbrado vía EGRID — reemplaza al check `timbrado_via_egrid` que se había
+    # agregado el 2026-12-13 (se elimina esa columna, ver migración de este cambio; "no
+    # crear campos nuevos, usar el que ya existe"). Semántica INVERTIDA respecto a aquel:
+    # apagado (default) → automático vía EGRID; prendido → manual (archivo plano +
+    # captura a mano del folio) — tiene sentido con el nombre: si la factura "se factura
+    # en sistema externo", EGRID no debe tocarla. Editable solo mientras `preparada`
+    # (antes se capturaba al "Registrar respuesta del timbrado"; ahora se decide ANTES
+    # de timbrar, no al registrar la respuesta — ver `update()`/`timbrar_via_egrid()`).
     facturado_en_sistema_externo: Mapped[bool] = mapped_column(default=False)
     # Fix (petición del usuario): "Cancelar factura" ya no se rechaza si la orden
     # quedó `cobrada` — ahora revierte en cascada (igual que ADR-286 hizo con
@@ -679,7 +682,6 @@ class FacturaClienteRead(BaseModel):
     tipo_relacion_sat: str | None = None
     info_cuenta_pago: str | None = None
     layout_factura: str | None = None
-    timbrado_via_egrid: bool = True
     estado_facturacion: str
     folio_fiscal_sat: str | None = None
     fecha_timbrado: date | None = None
@@ -988,9 +990,11 @@ class FacturaClienteUpdate(BaseModel):
     layout_factura: str | None = Field(default=None, max_length=200)
     motivo_nota_credito: str | None = None
     tipo_relacion_sat: str | None = Field(default=None, max_length=2)
-    # Timbrado real vía EGRID (petición del usuario, 2026-12-13): solo se puede
-    # cambiar mientras la factura sigue `preparada` — el servicio lo valida en `update()`.
-    timbrado_via_egrid: bool | None = None
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-13, reusando
+    # `facturado_en_sistema_externo` desde 2026-12-15 — ver el modelo, arriba): solo se
+    # puede cambiar mientras la factura sigue `preparada` — el servicio lo valida en
+    # `update()`.
+    facturado_en_sistema_externo: bool | None = None
 
     @field_validator("numero_factura")
     @classmethod
@@ -1009,9 +1013,6 @@ class TimbrarIn(BaseModel):
     # Claves de almacenamiento devueltas por el endpoint de adjuntos (no rutas de disco).
     xml_path: str | None = Field(default=None, max_length=500)
     pdf_path: str | None = Field(default=None, max_length=500)
-    # ADR-248 (petición del usuario): "Facturado en sistema externo" — solo identifica la
-    # factura, no cambia ningún otro campo ni cálculo (ver el modelo, más abajo).
-    facturado_en_sistema_externo: bool = False
 
     @field_validator("folio_fiscal_sat")
     @classmethod
@@ -1573,12 +1574,12 @@ class FacturaClienteService(
                 detalles={"estado_facturacion": obj.estado_facturacion},
             )
         if (
-            data.timbrado_via_egrid is not None
+            data.facturado_en_sistema_externo is not None
             and obj.estado_facturacion != EstadoFacturacion.PREPARADA.value
         ):
             raise ConflictError(
-                "El tipo de timbrado (EGRID o manual) solo se puede cambiar mientras "
-                "la factura está 'preparada'.",
+                "El tipo de timbrado (EGRID o manual / 'Facturado en sistema externo') "
+                "solo se puede cambiar mientras la factura está 'preparada'.",
                 detalles={"estado_facturacion": obj.estado_facturacion},
             )
         if data.numero_factura is not None:
@@ -1879,12 +1880,12 @@ class FacturaClienteService(
     def enviar_a_timbrado(self, factura_id: uuid.UUID, usuario: CurrentUser) -> FacturaClienteRead:
         """Flujo MANUAL (petición del usuario, 2026-12-13: reintroducido al lado de
         EGRID) — solo cambia el estado; el folio fiscal se captura después a mano con
-        "Registrar respuesta del timbrado". No valida `timbrado_via_egrid` a propósito
-        (a diferencia de `timbrar_via_egrid()`): la pantalla ya solo ofrece este botón
-        con el check apagado, y bloquearlo aquí también rompería a quien llame este
-        endpoint directo (como ya hacen varias pruebas de F2/F3 como atajo de fixture,
-        sin pasar por el check) — el scheduler es quien de verdad necesita el filtro
-        (no debe tratar de confirmar en EGRID algo que nunca se le mandó)."""
+        "Registrar respuesta del timbrado". No valida `facturado_en_sistema_externo` a
+        propósito (a diferencia de `timbrar_via_egrid()`): la pantalla ya solo ofrece
+        este botón con el check prendido, y bloquearlo aquí también rompería a quien
+        llame este endpoint directo (como ya hacen varias pruebas de F2/F3 como atajo de
+        fixture, sin pasar por el check) — el scheduler es quien de verdad necesita el
+        filtro (no debe tratar de confirmar en EGRID algo que nunca se le mandó)."""
         obj = self._get_or_404(factura_id)
         if self._validar_transicion(obj, EstadoFacturacion.ENVIADA_A_TIMBRADO.value):
             obj.estado_facturacion = EstadoFacturacion.ENVIADA_A_TIMBRADO.value
@@ -1910,10 +1911,11 @@ class FacturaClienteService(
             # Ya se mandó (o la factura no está en un estado del que se pueda mandar):
             # idempotente, mismo criterio que `enviar_a_timbrado`/`timbrar`.
             return self._enriquecida(self._to_read(obj))
-        if not obj.timbrado_via_egrid:
+        if obj.facturado_en_sistema_externo:
             raise ConflictError(
-                "Esta factura está marcada para timbrado manual — usa 'Archivo plano' "
-                "y 'Marcar enviada a timbrado', o activa el check para usar EGRID.",
+                "Esta factura está marcada para timbrado manual ('Facturado en sistema "
+                "externo') — usa 'Archivo plano' y 'Marcar enviada a timbrado', o "
+                "desactiva el check para usar EGRID.",
             )
 
         datos = self._datos_timbrado(obj)
@@ -1995,7 +1997,6 @@ class FacturaClienteService(
             obj.xml_path = input_.xml_path
         if input_.pdf_path is not None:
             obj.pdf_path = input_.pdf_path
-        obj.facturado_en_sistema_externo = input_.facturado_en_sistema_externo
         obj.estado_facturacion = EstadoFacturacion.TIMBRADA.value
 
         if obj.tipo_comprobante == "E":

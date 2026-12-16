@@ -26,13 +26,20 @@ from datetime import datetime
 # routers), nunca se usa su `app` de FastAPI ni abre conexión (el engine es perezoso).
 import app.main  # noqa: F401
 from app.core.db import get_sessionmaker
-from app.jobs import consultar_estatus_cancelacion, consultar_estatus_timbrado
+from app.jobs import (
+    consultar_estatus_cancelacion,
+    consultar_estatus_timbrado,
+    consultar_estatus_timbrado_complemento_pago,
+)
 from app.jobs.lock import JobOcupadoError, candado_job
 from app.jobs.models import JobEjecucion
 
 _JOBS = {
     consultar_estatus_timbrado.NOMBRE: consultar_estatus_timbrado.ejecutar,
     consultar_estatus_cancelacion.NOMBRE: consultar_estatus_cancelacion.ejecutar,
+    consultar_estatus_timbrado_complemento_pago.NOMBRE: (
+        consultar_estatus_timbrado_complemento_pago.ejecutar
+    ),
 }
 
 #: Tope de `JobEjecucion.error` — informativo, no hace falta guardar un traceback

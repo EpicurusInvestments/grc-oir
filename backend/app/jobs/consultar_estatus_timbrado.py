@@ -38,25 +38,38 @@ _PREFIJO_PDF = "facturacion/cfdi/pdf/"
 
 
 def _guardar_documento_descargado(
-    *, numero_factura: str, xml_bytes: bytes | None, pdf_bytes: bytes | None
+    *,
+    numero_factura: str,
+    xml_bytes: bytes | None,
+    pdf_bytes: bytes | None,
+    prefijo_xml: str = _PREFIJO_XML,
+    prefijo_pdf: str = _PREFIJO_PDF,
 ) -> tuple[str | None, str | None]:
     """Guarda el XML/PDF que EGRID regresó (si los regresó) y devuelve sus claves de
     almacenamiento (`xml_path`/`pdf_path` de `TimbrarIn`). `None` en lo que no se haya
     podido descargar — el timbrado ya se confirmó por `searching`, así que esto nunca
-    debe tumbarlo; se puede cargar a mano después, igual que hoy."""
+    debe tumbarlo; se puede cargar a mano después, igual que hoy.
+
+    `prefijo_xml`/`prefijo_pdf` son parametrizables (default: los de Factura) para que
+    `consultar_estatus_timbrado_complemento_pago.py` pueda reusar esta función sin
+    duplicarla, pasando el prefijo de `app/modules/cobranza/adjuntos.py`
+    (`TipoAdjuntoCobranza.COMPLEMENTO_PAGO_XML`/`_PDF`) — bug real corregido 2026-12-16:
+    guardar bajo el prefijo de Factura hacía que el endpoint de adjuntos de Cobranza
+    rechazara la descarga con 404 (cada router de adjuntos SOLO sirve sus propios
+    prefijos, `app/shared/adjuntos_router.py`)."""
     almacenamiento = get_almacenamiento()
     xml_path: str | None = None
     pdf_path: str | None = None
     if xml_bytes:
         xml_path = almacenamiento.subir(
-            prefijo=_PREFIJO_XML,
+            prefijo=prefijo_xml,
             nombre_archivo=f"{uuid_mod.uuid4().hex}_{numero_factura}.xml",
             contenido=xml_bytes,
             content_type="application/xml",
         )
     if pdf_bytes:
         pdf_path = almacenamiento.subir(
-            prefijo=_PREFIJO_PDF,
+            prefijo=prefijo_pdf,
             nombre_archivo=f"{uuid_mod.uuid4().hex}_{numero_factura}.pdf",
             contenido=pdf_bytes,
             content_type="application/pdf",
@@ -79,11 +92,12 @@ def ejecutar(db: Session) -> ResultadoJob:
     candidatas = db.scalars(
         select(FacturaCliente).where(
             FacturaCliente.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value,
-            # Check por factura (petición del usuario, 2026-12-13): una factura
+            # Check por factura (petición del usuario, 2026-12-13, reusando
+            # `facturado_en_sistema_externo` desde 2026-12-15): una factura
             # `enviada_a_timbrado` por el flujo MANUAL nunca se mandó a `sending` —
             # consultarla en EGRID estaría mal. El folio de esas lo captura a mano
             # "Registrar respuesta del timbrado", como siempre.
-            FacturaCliente.timbrado_via_egrid.is_(True),
+            FacturaCliente.facturado_en_sistema_externo.is_(False),
         )
     ).all()
 
@@ -129,7 +143,6 @@ def ejecutar(db: Session) -> ResultadoJob:
                     serie_timbrado=None,
                     xml_path=xml_path,
                     pdf_path=pdf_path,
-                    facturado_en_sistema_externo=False,
                 ),
                 USUARIO_SISTEMA,
             )

@@ -13322,6 +13322,193 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
     2 pruebas nuevas en `FacturasClientePage.test.tsx` (banner/botones condicionados
     al check; el check llama a `actualizar()` con el valor nuevo), suite de
     `src/modules/facturacion` en verde (41 pruebas).
+- **Corrección posterior (2026-12-15, petición del usuario) — se elimina
+  `timbrado_via_egrid`, se reusa `facturado_en_sistema_externo` para el mismo control:**
+  - El usuario pidió explícitamente "no crear campos nuevos, usar el que ya existe" —
+    el nombre evitado arriba ("facturar/timbrar en sistema externo", por chocar con
+    ADR-248) deja de ser un problema: el usuario decidió que sea el MISMO campo el que
+    sirva para ambas cosas, con **semántica INVERTIDA** respecto a `timbrado_via_egrid`
+    (apagado = automático vía EGRID; prendido = manual), que tiene sentido con su
+    nombre: si la factura "se factura en sistema externo", EGRID no debe tocarla.
+  - Columna `timbrado_via_egrid` **eliminada** (migración `74caf29590ab`, `DROP COLUMN`
+    con reversa simétrica en `downgrade()`, batch mode en SQLite). `FacturaClienteRead`/
+    `FacturaClienteUpdate` ya no la exponen; `FacturaClienteUpdate.facturado_en_sistema_
+    externo: bool | None` ocupa su lugar (misma restricción: solo editable mientras
+    `preparada`, mismo mensaje de error reescrito).
+  - **Bug real detectado al correr la migración contra SQL Server de verdad por primera
+    vez (2026-12-15, el usuario conectó una instancia local nueva)**: `op.drop_column()`
+    tronaba con `[42000] ... DF__factura_c__timbr__... is dependent on column
+    'timbrado_via_egrid' ... ALTER TABLE DROP COLUMN ... failed` — `timbrado_via_egrid`
+    se creó con `server_default=sa.true()` (migración `5181c6477347`), y en SQL Server
+    eso genera un DEFAULT CONSTRAINT con nombre AUTOGENERADO que bloquea el `DROP
+    COLUMN` si no se suelta antes; en SQLite nunca aparece (el batch mode recrea la
+    tabla entera). Se había probado solo en SQLite antes de este punto — hueco real del
+    checklist de la skill `migraciones-sqlserver` ("toda migración corre en SQL Server
+    **y** en SQLite antes de abrir el PR"), no detectado porque no había una instancia
+    de SQL Server local disponible hasta ahora. **Fix:** se agrega
+    `_drop_default_constraint_mssql()` (mismo patrón, copiado tal cual, que ya existía
+    en `d5e6f7a8b9c0_f2_facturado_en_sistema_externo.py` para este exacto problema —
+    localiza el constraint vía `sys.default_constraints` y lo suelta antes del `DROP
+    COLUMN`). **Verificado:** `alembic upgrade head` + viaje redondo `downgrade`/
+    `upgrade` contra la instancia SQL Server local del usuario (además del de SQLite ya
+    probado antes).
+  - **El checkbox se MUEVE de "Registrar respuesta del timbrado" al panel de detalle**,
+    exactamente donde vivía "Timbrar vía EGRID (automático)" — mismos mensajes/banners
+    (invertidos), mismos botones condicionados (`Archivo plano`/`Timbrar`/`Marcar
+    enviada a timbrado`). `TimbrarIn` (el payload de "Registrar respuesta del
+    timbrado") ya NO acepta `facturado_en_sistema_externo` — `timbrar()` deja el valor
+    que ya se decidió antes, en `preparada`, intacto. El badge informativo del
+    encabezado (ADR-248 original) sigue mostrándose igual, ahora reflejando lo que
+    decide este mismo checkbox.
+  - `timbrar_via_egrid()`: invierte la condición (`if obj.facturado_en_sistema_externo:
+    raise ConflictError(...)`). `app/jobs/consultar_estatus_timbrado.py`: filtro
+    `facturado_en_sistema_externo.is_(False)` en vez de `timbrado_via_egrid.is_(True)`;
+    ya no manda ese campo en el `TimbrarIn` que construye para el handoff del job.
+  - **Verificado:** backend — las 3 pruebas del check (arriba) se reescriben sobre
+    `facturado_en_sistema_externo` con la semántica invertida; `test_f2_02_facturacion_
+    escritura.py` reescribe la prueba que mandaba el campo al registrar el timbrado
+    para en vez setearlo por `PUT` mientras `preparada` y confirmar que persiste hasta
+    `timbrar()`. Suite completa de backend en verde, `ruff`/`mypy` sin errores nuevos
+    en los archivos tocados. Migración probada con `alembic upgrade head` + viaje
+    redondo `downgrade`/`upgrade` en SQLite. Frontend: `tsc --noEmit` limpio, suite de
+    `src/modules/facturacion` en verde (155 pruebas) — se quitan las 2 pruebas de
+    interacción del checkbox en "Registrar respuesta del timbrado" (ya no existe ahí) y
+    se agregan pruebas que confirman su ausencia y que el payload de `timbrar()` ya no
+    trae ese campo.
+- **Corrección posterior (2026-12-16, petición del usuario) — el timbrado real vía
+  EGRID se extiende al Complemento de Pago (CFDI "P"):**
+  - El usuario pidió que el Complemento de Pago (ADR-301) tenga el mismo control
+    automático/manual que ya tienen Factura y Nota de Crédito. Se preguntó
+    explícitamente si había documentación de EGRID para el JSON de un CFDI tipo
+    "Pago" (nodo `Pagos` del SAT, distinto del de Ingreso/Egreso) — **no la hay**. El
+    usuario decidió, de forma EXPLÍCITA e informada, usar el MISMO JSON de Factura/NC
+    de todas formas ("en caso de que esté mal lo corregimos") — no es una suposición
+    de Claude Code, es una instrucción directa del usuario, documentada aquí para que
+    el equipo la tenga presente al llegar la documentación real de EGRID para Pagos.
+  - `ComplementoPago.timbrado_via_egrid: bool` (default `True`) +
+    `ultimo_error_timbrado: str | None` — **aquí SÍ son columnas nuevas** (migración
+    `bf9295914a07`): a diferencia de `FacturaCliente`, no existe ningún campo previo
+    en `ComplementoPago` con significado compatible que reusar
+    (`PagoCliente.pagado_en_sistema_externo` ya significa otra cosa y ya excluye el
+    Complemento por completo cuando está prendido — ver `elegibilidad()`).
+  - `ComplementoPagoService._datos_timbrado_egrid()` (nuevo): arma un `DatosTimbrado`
+    (el MISMO dataclass de Factura/NC) reutilizando ÍNTEGRA la resolución de
+    emisor/receptor/domicilio/régimen de la PRIMERA factura relacionada
+    (`FacturaClienteService._datos_timbrado()`, mismo criterio que ya usaban
+    `archivo_plano()`/`validar_xml()` de este servicio) y sobrescribiendo solo lo
+    propio del pago: folio interno (mismo criterio que `archivo_plano()`:
+    `referencia_pago` o `numero_pago` o el id — también sirve como `folioInterno` de
+    `searching`), fecha/descripción del pago, `subtotal=monto_total/iva=0/
+    total=monto_total` (un CFDI de Pago no desglosa IVA propio), un renglón de
+    `Detalle` por documento relacionado, `tipo_comprobante="P"`,
+    `metodo_pago_clave="PPD"`, los folios fiscales de las facturas cubiertas, y
+    `uso_cfdi` forzado a **"CP01"** — esta última NO es una suposición: es la regla
+    real del SAT que `validar_xml()` de este mismo servicio ya validaba desde ADR-301.
+  - `ComplementoPagoService.identificador_egrid()` (nuevo, público): extrae
+    `(folio_interno, rfc_emisor)` sin armar el `DatosTimbrado` completo — lo usan
+    tanto `_datos_timbrado_egrid()` como el job nuevo (que solo necesita esos 2 datos
+    para `consultar()`).
+  - `ComplementoPagoService.timbrar_via_egrid()`/`actualizar()`: mismo mecanismo que
+    `FacturaClienteService.timbrar_via_egrid()`/`update()` — el check solo se puede
+    cambiar mientras `preparado`, `timbrar_via_egrid()` rechaza con 409 si está
+    apagado.
+  - Nuevo job `app/jobs/consultar_estatus_timbrado_complemento_pago.py` (se suma a los
+    otros 2 en `run.py`/`run_scheduler.py`) — mismo mecanismo que
+    `consultar_estatus_timbrado.py`, reutiliza `_guardar_documento_descargado()` de
+    ese módulo en vez de duplicarla.
+  - Nuevos endpoints `PUT /cobranza/pagos/{id}/complemento-pago` (el check) y
+    `POST /cobranza/pagos/{id}/complemento-pago/timbrar-egrid`.
+  - Frontend (`PagosClientePage.tsx`, sección "Complemento de Pago"): mismo patrón que
+    `FacturasClientePage.tsx` — checkbox "Timbrar vía EGRID (automático)" visible en
+    `preparado`, botón "Timbrar" reemplaza a "Archivo Plano"/"Marcar enviada a
+    timbrado" cuando está prendido, banners informativos para `preparado`/
+    `enviado_a_timbrado` (automático vs. manual), banner de error si EGRID rechaza.
+  - **Verificado:** backend — 7 pruebas nuevas en `test_f3_04_complemento_pago.py`
+    (timbrar vía EGRID exitoso, rechazo con el check apagado, `actualizar()` rechaza
+    fuera de `preparado`, el job promueve a `timbrado` reusando `timbrar()`, el job
+    ignora un complemento enviado por el flujo manual, y una prueba dedicada de
+    `_datos_timbrado_egrid()`/`a_json_egrid()` que confirma `TipoDeComprobante: "P"` y
+    `UsoCFDI: "CP01"` en el JSON armado). Suite completa de backend en verde,
+    `ruff`/`mypy` sin errores nuevos. Migración `bf9295914a07` probada con `alembic
+    upgrade head` + viaje redondo `downgrade`/`upgrade` en **ambos** motores — SQLite Y
+    la instancia SQL Server local real del usuario (lección del bug de
+    `74caf29590ab`: antes solo se probaba en SQLite). Frontend: `tsc --noEmit` limpio,
+    3 pruebas nuevas en `PagosClientePage.test.tsx` (banner/botones condicionados al
+    check; el check llama a `actualizar()`; el botón "Timbrar" llama a
+    `timbrarViaEgrid()`), suite de `src/modules/cobranza` en verde (79 pruebas).
+  - **Fuera de alcance, a propósito:** no se agrega cancelación asíncrona
+    (`pendiente_cancelado_pac`) al Complemento de Pago — hoy no existe NINGÚN flujo de
+    cancelación para `ComplementoPago` que extender, y no se inventa uno nuevo sin que
+    el usuario lo pida.
+- **Corrección posterior (2026-12-16, petición del usuario) — que una caída de EGRID
+  nunca tumbe la aplicación, en Factura/NC/Complemento de Pago por igual:**
+  - El usuario pidió validar bien y marcar error claro si EGRID está caído, sin que la
+    app truene, y poder seguir por el timbrado manual. Revisando `adapter_real.py` se
+    encontró un hueco real: solo se atrapaba `httpx.TimeoutException`/`NetworkError`
+    (timeout, sin conexión) — pero `httpx` tiene otras excepciones de transporte
+    (`ProtocolError`, `ProxyError`, `UnsupportedProtocol`, `DecodingError`) que un
+    servicio caído DETRÁS de un proxy/balanceador también puede disparar (HTTP mal
+    formado) y que antes se hubieran escapado sin control. No llegaban a tumbar el
+    proceso completo (`CatchAllErrorMiddleware`, `app/core/errors.py`, ya atrapa
+    cualquier excepción no manejada y regresa un 500 con el sobre uniforme), pero sí
+    daban "Ocurrió un error interno" genérico en vez de un motivo claro, y
+    `ultimo_error_timbrado` se quedaba vacío.
+  - **Fix en `_post_con_reintento()` y los 5 métodos del puerto**
+    (`enviar`/`consultar`/`obtener_documento`/`cancelar`/`consultar_estatus_
+    cancelacion`): el `except` se amplía de `(TimeoutException, NetworkError)` a
+    `httpx.HTTPError` completo (la clase base que cubre TODO lo de transporte).
+  - **Nuevo helper `_parsear_json_seguro()`**: antes, un 2xx se asumía automáticamente
+    JSON válido (`respuesta.json()` sin protección) — un balanceador caído a veces
+    regresa 200 con una página de error en vez del JSON esperado, lo que tronaba con
+    `JSONDecodeError`. Ahora se valida el cuerpo antes de leerlo; si no es JSON (o no es
+    un objeto), regresa `ok=False` con "EGRID respondió en un formato inesperado...".
+  - **Confirmado, no se tocó**: `timbrar_via_egrid()` (Factura/NC y Complemento de
+    Pago) ya dejaba el documento en `preparada`/`preparado` con `ultimo_error_timbrado`
+    y un 409 limpio cuando `enviar()` regresa `ok=False` — el flujo manual (apagar el
+    check → "Archivo plano"/"Marcar enviada a timbrado") ya quedaba disponible de
+    inmediato sin cambios de UI. Lo que faltaba era que `enviar()` SIEMPRE llegara a
+    regresar `ok=False` en vez de propagar una excepción — eso es lo que corrige este
+    fix.
+  - **Verificado:** `test_f2_07_egrid_timbrado.py` — 5 pruebas nuevas con `monkeypatch`
+    sobre `httpx.Client.post` (sin tocar la red real): `ProtocolError`/`ProxyError` ya
+    no se escapan, una respuesta 200 con cuerpo no-JSON/vacío en
+    `consultar`/`cancelar`/`obtener_documento` regresa `ok=False` en vez de
+    `JSONDecodeError`. `test_f2_08_jobs_egrid.py`/`test_f3_04_complemento_pago.py` — 1
+    prueba nueva cada uno, a nivel de servicio: `enviar()` forzado a `ok=False`
+    (monkeypatch del mock) → `POST .../timbrar-egrid` responde **409 limpio** (no 500),
+    la factura/complemento queda en `preparada`/`preparado` con `ultimo_error_timbrado`,
+    y se confirma de punta a punta que el flujo manual (`PUT` del check +
+    `enviar-a-timbrado`) sigue funcionando normal justo después. Suite completa de
+    backend en verde, `ruff`/`mypy` sin errores nuevos.
+- **Corrección posterior (2026-12-16, petición del usuario, probando en vivo con el
+  Mock Server de Postman) — 2 bugs reales detectados al simular la caída de verdad:**
+  1. **El job del Complemento de Pago guardaba el XML/PDF bajo el prefijo de Factura**
+     (`facturacion/cfdi/xml|pdf/` en vez de `cobranza/pagos/complemento/xml|pdf/`):
+     `consultar_estatus_timbrado_complemento_pago.py` reutilizaba
+     `_guardar_documento_descargado()` de `consultar_estatus_timbrado.py` SIN cambiar
+     sus prefijos — `GET /cobranza/adjuntos` rechazaba la descarga con 404 (cada router
+     de adjuntos, `app/shared/adjuntos_router.py`, solo sirve objetos de SUS PROPIOS
+     prefijos; guardarraíl de seguridad entre módulos, no un bug de ese router). **Fix:**
+     `_guardar_documento_descargado()` ahora acepta `prefijo_xml`/`prefijo_pdf`
+     opcionales (default: los de Factura, sin tocar el job de Factura); el job de
+     Complemento pasa los suyos explícitos. Detalle en `docs/modulos/jobs.md`. Los
+     registros ya guardados mal en la base de desarrollo se corrigieron a mano
+     (re-descarga vía `obtener_documento()` + update de `xml_path`/`pdf_path`).
+  2. **El mensaje de error de red exponía el detalle crudo del sistema operativo**
+     ("EGRID rechazó el envío a timbrado: Error de red con EGRID: [Errno 11001]
+     getaddrinfo failed") — ilegible para quien opera la pantalla. **Fix:** nuevo
+     helper `_motivo_error_red()` en `adapter_real.py` que traduce la excepción a un
+     mensaje legible ("No se pudo conectar con EGRID — el servicio parece estar caído
+     o no disponible..." / "EGRID no respondió a tiempo...") — el detalle técnico
+     completo se sigue imprimiendo en consola para diagnóstico, nunca se mete en el
+     mensaje que ve el usuario. Reemplaza los 5 usos de
+     `f"Error de red con EGRID: {exc}"` en los 5 métodos del puerto.
+  - **Verificado:** suite completa de backend en verde (47 pruebas de los 3 archivos de
+    EGRID), `ruff`/`mypy` sin errores nuevos. Probado en vivo contra el Mock Server de
+    Postman con `EGRID_BASE_URL_FACTURACION`/`EGRID_BASE_URL_CANCELACION` apuntando a
+    un dominio `.invalid` (nunca resuelve) para simular timbrado Y cancelación caídos:
+    ambos casos regresan 409 limpio con el mensaje nuevo, sin tocar el estado del
+    documento ni el check automático/manual.
 
 ### ADR-303 — "Número de pedido" de la Nota de Crédito se precarga de la factura de origen
 

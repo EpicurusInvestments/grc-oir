@@ -127,11 +127,6 @@ export interface FacturaCliente {
   tipo_relacion_sat: string | null;
   info_cuenta_pago: string | null;
   layout_factura: string | null;
-  /** Timbrado real vía EGRID (petición del usuario, 2026-12-13): check por factura,
-   *  editable solo mientras `preparada`. Prendido (default) → el botón "Timbrar" manda
-   *  directo a EGRID; apagado → vuelve el flujo manual de siempre ("Archivo plano" +
-   *  "Marcar enviada a timbrado"). */
-  timbrado_via_egrid: boolean;
   estado_facturacion: EstadoFacturacion;
   folio_fiscal_sat: string | null;
   fecha_timbrado: string | null;
@@ -141,7 +136,13 @@ export interface FacturaCliente {
   /** ADR-248 (petición del usuario, "NEW FEATURE"): solo IDENTIFICA que esta factura en
    *  realidad se facturó en otro sistema (p.ej. OIR) — no cambia ningún cálculo: el
    *  monto para OIR sigue siendo `total_factura` de arriba, el que ya calculó este
-   *  sistema. */
+   *  sistema.
+   *
+   *  Reutilizado (petición del usuario, 2026-12-15) como el control automático/manual
+   *  del timbrado vía EGRID (reemplaza al `timbrado_via_egrid` del 2026-12-13): editable
+   *  solo mientras `preparada`. Apagado (default) → el botón "Timbrar" manda directo a
+   *  EGRID; prendido → vuelve el flujo manual de siempre ("Archivo plano" + "Marcar
+   *  enviada a timbrado"). */
   facturado_en_sistema_externo: boolean;
   created_by: string;
   created_at: string;
@@ -228,10 +229,11 @@ export interface FacturaClienteCreate {
 }
 
 /** Edición de `FacturaCliente` (`PUT /clientes/{id}`) — hoy solo se usa desde la
- *  pantalla para el check de timbrado (petición del usuario, 2026-12-13); el backend
- *  acepta más campos (`FacturaClienteUpdate`) que aún no tienen UI de edición propia. */
+ *  pantalla para el check de timbrado (petición del usuario, 2026-12-13, reusa
+ *  `facturado_en_sistema_externo` desde 2026-12-15); el backend acepta más campos
+ *  (`FacturaClienteUpdate`) que aún no tienen UI de edición propia. */
 export interface FacturaClienteUpdate {
-  timbrado_via_egrid?: boolean;
+  facturado_en_sistema_externo?: boolean;
 }
 
 export interface TimbrarInput {
@@ -240,9 +242,6 @@ export interface TimbrarInput {
   serie_timbrado?: string | null;
   xml_path?: string | null;
   pdf_path?: string | null;
-  /** ADR-248 (petición del usuario, "NEW FEATURE"): "Facturado en sistema externo" —
-   *  solo identifica la factura, no cambia el monto ni ninguna otra parte del flujo. */
-  facturado_en_sistema_externo?: boolean;
 }
 
 // ── FacturaAfiliado ───────────────────────────────────────────────────────────

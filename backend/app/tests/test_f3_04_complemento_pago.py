@@ -9,6 +9,11 @@ PAC para un CFDI de Pago) — mientras tanto `archivo_plano()` genera un archivo
 EJEMPLO/PRUEBA (`TimbradoExportPagoEjemplo`, ADR-301, petición del usuario
 2026-12-02), NO el layout real; el resto del flujo (elegibilidad, crear, enviar a
 timbrado, registrar folio fiscal) se prueba completo.
+
+Timbrado real vía EGRID (petición del usuario, 2026-12-16, ver ADR-302 "Corrección
+posterior 2026-12-16"): mismo check `timbrado_via_egrid` por complemento, reusando el
+MISMO JSON de Factura/NC — decisión explícita del usuario, aunque un CFDI de Pago real
+del SAT traiga un nodo `Pagos` que esto no reproduce.
 """
 
 from __future__ import annotations
@@ -27,6 +32,10 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
+from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock
+from app.integrations.egrid.mapper import a_json_egrid
+from app.integrations.egrid.port import ResultadoEnvioCfdi
+from app.jobs import consultar_estatus_timbrado_complemento_pago
 from app.modules.catalogos.afiliado import Afiliado
 from app.modules.catalogos.agencia import Agencia
 from app.modules.catalogos.anunciante import Anunciante
@@ -38,6 +47,12 @@ from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
 from app.modules.catalogos.estacion import Estacion
 from app.modules.catalogos.plaza import Plaza
 from app.modules.catalogos.vendedor import Vendedor
+from app.modules.cobranza.cobranza_factura import (
+    ComplementoPago,
+    ComplementoPagoRepository,
+    ComplementoPagoService,
+    EstatusComplementoPago,
+)
 from app.modules.cobranza.requisicion import Requisicion  # noqa: F401 — registra la tabla
 from app.modules.cobranza.router import router as cobranza_router
 from app.modules.facturacion.factura_afiliado import EstatusFacturaProveedor  # noqa: F401
@@ -497,3 +512,181 @@ def test_obtener_sin_crear_regresa_404(
 
     r = client.get(f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago", headers=_hdr("cxc"))
     assert r.status_code == 404, r.text
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Timbrado real vía EGRID (petición del usuario, 2026-12-16)
+# ══════════════════════════════════════════════════════════════════════════════
+def _crear_complemento_preparado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], numero: str
+) -> tuple[str, str]:
+    """`(pago_id, complemento_pago_id)` de un Complemento recién preparado — default
+    `timbrado_via_egrid = True`, igual que `FacturaCliente`."""
+    factura_id = _crear_y_timbrar_factura(client, db, cat, numero, "PPD")
+    cobranza_id = _cobranza_id(client, factura_id)
+    pago_id = _pagar(client, cobranza_id, "11600.00", cat, "2026-03-05")
+    r = client.post(f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago", headers=_hdr("cxc"))
+    assert r.status_code == 201, r.text
+    assert r.json()["timbrado_via_egrid"] is True  # default: no rompe el flujo de hoy
+    return pago_id, r.json()["complemento_pago_id"]
+
+
+def test_timbrar_via_egrid_exitoso_pasa_a_enviado_a_timbrado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    pago_id, _ = _crear_complemento_preparado(client, db, cat, "FMEX-6001")
+
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["estatus_complemento_pago"] == "enviado_a_timbrado"
+
+
+def test_timbrar_via_egrid_rechaza_si_el_check_esta_apagado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    pago_id, _ = _crear_complemento_preparado(client, db, cat, "FMEX-6002")
+    r = client.put(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("cxc"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["timbrado_via_egrid"] is False
+
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 409, r.text
+
+
+def test_actualizar_solo_permite_cambiar_el_check_mientras_preparado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    pago_id, _ = _crear_complemento_preparado(client, db, cat, "FMEX-6003")
+    client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )  # ya enviado_a_timbrado
+
+    r = client.put(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("cxc"),
+    )
+    assert r.status_code == 409, r.text
+
+
+def test_job_complemento_promueve_a_timbrado_reusando_timbrar(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6004")
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+
+    resultado = consultar_estatus_timbrado_complemento_pago.ejecutar(db)
+    assert resultado.procesados == 1
+    assert resultado.fallidos == 0
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.TIMBRADO.value
+    assert complemento.folio_fiscal_sat
+    # Bug real corregido (2026-12-16, reportado por el usuario con captura): el job
+    # guardaba el XML/PDF bajo el prefijo de Factura (`facturacion/cfdi/...`) en vez
+    # del de Cobranza — `GET /cobranza/adjuntos` los rechazaba con 404 porque cada
+    # router de adjuntos solo sirve sus propios prefijos.
+    assert complemento.xml_path is not None
+    assert complemento.xml_path.startswith("cobranza/pagos/complemento/xml/")
+    assert complemento.pdf_path is not None
+    assert complemento.pdf_path.startswith("cobranza/pagos/complemento/pdf/")
+
+
+def test_job_complemento_ignora_uno_enviado_por_el_flujo_manual(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6005")
+    client.put(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("cxc"),
+    )
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/enviar-a-timbrado", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+
+    resultado = consultar_estatus_timbrado_complemento_pago.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 0
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.ENVIADO_A_TIMBRADO.value
+    assert complemento.folio_fiscal_sat is None
+
+
+def test_datos_timbrado_egrid_fuerza_tipo_p_y_uso_cfdi_cp01(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """El Complemento de Pago reusa el `DatosTimbrado`/mapper de Factura/NC (decisión
+    explícita del usuario), pero con 2 reglas reales del SAT que SÍ se respetan:
+    `TipoDeComprobante == "P"` y `UsoCFDI == "CP01"` (esta última ya la valida
+    `validar_xml()`, no es una suposición nueva)."""
+    pago_id, _ = _crear_complemento_preparado(client, db, cat, "FMEX-6006")
+    servicio = ComplementoPagoService(ComplementoPagoRepository(db, ComplementoPago))
+    datos = servicio._datos_timbrado_egrid(uuid.UUID(pago_id))
+    assert datos.tipo_comprobante == "P"
+    assert datos.uso_cfdi == "CP01"
+    assert datos.total == Decimal("11600.00")
+    assert len(datos.renglones) == 1
+
+    json_egrid = a_json_egrid(datos)
+    assert json_egrid["Comprobante"]["TipoDeComprobante"] == "P"
+    assert json_egrid["Receptor"]["UsoCFDI"] == "CP01"
+
+
+def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mismo caso que Factura/NC (petición del usuario, 2026-12-16): `enviar()` cae
+    (`ok=False`, EGRID caído/sin responder) — 409 limpio, el Complemento se queda en
+    `preparado` con `ultimo_error_timbrado`, y el flujo manual sigue disponible de
+    inmediato apagando el check."""
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "enviar",
+        lambda self, datos: ResultadoEnvioCfdi(
+            ok=False, motivo="EGRID no respondió tras reintentar."
+        ),
+    )
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6007")
+
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 409, r.text
+    assert "EGRID no respondió" in r.json()["error"]["mensaje"]
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.PREPARADO.value
+    assert complemento.ultimo_error_timbrado == "EGRID no respondió tras reintentar."
+
+    # El flujo manual sigue disponible de inmediato: apagar el check y mandar manual.
+    r_put = client.put(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago",
+        json={"timbrado_via_egrid": False},
+        headers=_hdr("cxc"),
+    )
+    assert r_put.status_code == 200, r_put.text
+    r_manual = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/enviar-a-timbrado", headers=_hdr("cxc")
+    )
+    assert r_manual.status_code == 200, r_manual.text
+    assert r_manual.json()["estatus_complemento_pago"] == "enviado_a_timbrado"

@@ -748,11 +748,22 @@ def test_timbrar_promueve_la_orden_a_facturada(
 
 
 # ADR-248 (petición del usuario, "NEW FEATURE"): "Facturado en sistema externo" — solo
-# identifica la factura, no cambia el monto ni ninguna otra parte del flujo.
-def test_timbrar_acepta_facturado_en_sistema_externo(
+# identifica la factura, no cambia el monto ni ninguna otra parte del flujo. Reusado
+# desde 2026-12-15 como el control automático/manual de EGRID (petición del usuario):
+# ahora se marca ANTES de timbrar (mientras `preparada`, vía `PUT`), no al registrar la
+# respuesta del timbrado — "Registrar respuesta del timbrado" ya no lo acepta.
+def test_facturado_en_sistema_externo_se_marca_antes_de_timbrar_y_persiste(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
     factura_id, orden_id = _crear_factura(client, db, cat)
+    r_put = client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"facturado_en_sistema_externo": True},
+        headers=_hdr("facturacion"),
+    )
+    assert r_put.status_code == 200, r_put.text
+    assert r_put.json()["facturado_en_sistema_externo"] is True
+
     client.post(
         f"/api/v1/facturacion/clientes/{factura_id}/enviar-a-timbrado", headers=_hdr("facturacion")
     )
@@ -762,7 +773,6 @@ def test_timbrar_acepta_facturado_en_sistema_externo(
         json={
             "folio_fiscal_sat": "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
             "fecha_timbrado": "2026-03-02",
-            "facturado_en_sistema_externo": True,
         },
         headers=_hdr("facturacion"),
     )

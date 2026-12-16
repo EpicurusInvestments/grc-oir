@@ -37,6 +37,7 @@ import { adjuntosCobranzaApi, complementoPagoApi } from "../../api";
 import { PagoMultipleForm } from "../../cobranzaFactura/components/PagoMultipleForm";
 import { fmtFecha, fmtMoneda, oGuion } from "../../format";
 import {
+  useActualizarComplementoPago,
   useAnunciantesInfo,
   useAsignarPago,
   useCancelarPago,
@@ -50,6 +51,7 @@ import {
   useNoAsignados,
   usePagoGrupoDetalle,
   useTimbrarComplementoPago,
+  useTimbrarComplementoPagoViaEgrid,
 } from "../../hooks";
 import {
   ESTATUS_COMPLEMENTO_PAGO_LABEL,
@@ -116,6 +118,8 @@ export function PagosClientePage() {
   const crearComplemento = useCrearComplementoPago();
   const enviarATimbradoComplemento = useEnviarATimbradoComplementoPago();
   const timbrarComplemento = useTimbrarComplementoPago();
+  const actualizarComplemento = useActualizarComplementoPago();
+  const timbrarComplementoViaEgrid = useTimbrarComplementoPagoViaEgrid();
   const [registrandoTimbradoComplemento, setRegistrandoTimbradoComplemento] = useState(false);
   const [errorComplemento, setErrorComplemento] = useState<string | null>(null);
   // Campos que el PAC exigiría y que el sistema todavía no puede llenar, igual que
@@ -144,6 +148,20 @@ export function PagosClientePage() {
     const id = setTimeout(() => setFaltantesComplemento(null), 4000);
     return () => clearTimeout(id);
   }, [faltantesComplemento]);
+
+  // Check "Timbrar vía EGRID" del Complemento de Pago (petición del usuario,
+  // 2026-12-16, mismo criterio que `FacturasClientePage.tsx`): decide, por
+  // complemento, entre el flujo automático (botón "Timbrar") y el manual de siempre.
+  // Solo editable mientras `preparado` — el backend lo rechaza con 409 fuera de ese
+  // estado.
+  const onCambiarTimbradoViaEgridComplemento = (valor: boolean) => {
+    if (!pagoIdSeleccionado) return;
+    setErrorComplemento(null);
+    actualizarComplemento.mutate(
+      { pagoId: pagoIdSeleccionado, data: { timbrado_via_egrid: valor } },
+      { onError: (e) => setErrorComplemento(mensajeDeError(e)) },
+    );
+  };
 
   const anunciantes = useAnunciantesInfo();
   const anuncianteMap = useMemo(
@@ -272,15 +290,15 @@ export function PagosClientePage() {
 
   const listNode = soloNoAsignados ? (
     <>
-      <table className="cat-table">
+      <table className="cat-table" style={{ tableLayout: "fixed" }}>
         <thead>
           <tr>
-            <th className="td-center" style={{ width: 90 }}>Fecha</th>
-            <th className="td-center" style={{ width: 260 }}>Referencia</th>
-            <th className="td-center">Factura</th>
-            <th className="td-center" style={{ width: 120 }}>Monto</th>
-            <th className="td-center">Parcialidad</th>
-            <th className="td-center">Método</th>
+            <th className="td-center" style={{ width: "9%" }}>Fecha</th>
+            <th className="td-center" style={{ width: "36%" }}>Referencia</th>
+            <th className="td-center" style={{ width: "16%" }}>Factura</th>
+            <th className="td-center" style={{ width: "14%" }}>Monto</th>
+            <th className="td-center" style={{ width: "13%" }}>Parcialidad</th>
+            <th className="td-center" style={{ width: "12%" }}>Método</th>
           </tr>
         </thead>
         <tbody>
@@ -297,7 +315,7 @@ export function PagosClientePage() {
               <td className="mono td-center" style={{ fontSize: 11, whiteSpace: "nowrap" }}>{fmtFecha(p.fecha_pago_cliente)}</td>
               <td
                 className="mono td-center"
-                style={{ fontSize: 11, maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
               >
                 {oGuion(p.referencia_pago)}
               </td>
@@ -321,14 +339,14 @@ export function PagosClientePage() {
     </>
   ) : (
     <>
-      <table className="cat-table">
+      <table className="cat-table" style={{ tableLayout: "fixed" }}>
         <thead>
           <tr>
-            <th className="td-center" style={{ width: 90 }}>Fecha</th>
-            <th className="td-center" style={{ width: 260 }}>Referencia</th>
-            <th className="td-center" style={{ width: 120 }}>Monto</th>
-            <th className="td-center" style={{ width: 160 }}>Factura</th>
-            <th className="td-center" style={{ width: 100 }}>Estatus</th>
+            <th className="td-center" style={{ width: "9%" }}>Fecha</th>
+            <th className="td-center" style={{ width: "38%" }}>Referencia</th>
+            <th className="td-center" style={{ width: "15%" }}>Monto</th>
+            <th className="td-center" style={{ width: "23%" }}>Factura</th>
+            <th className="td-center" style={{ width: "15%" }}>Estatus</th>
           </tr>
         </thead>
         <tbody>
@@ -345,7 +363,7 @@ export function PagosClientePage() {
               <td className="mono td-center" style={{ fontSize: 11, whiteSpace: "nowrap" }}>{fmtFecha(g.fecha_pago_cliente)}</td>
               <td
                 className="mono td-center"
-                style={{ fontSize: 11, maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                style={{ fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
               >
                 {oGuion(g.referencia_pago)}
               </td>
@@ -361,7 +379,7 @@ export function PagosClientePage() {
               </td>
               <td
                 className="td-center mono"
-                style={{ maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                 title={g.numeros_factura.join(", ")}
               >
                 {g.numeros_factura.join(", ")}
@@ -661,6 +679,62 @@ export function PagosClientePage() {
                         {ESTATUS_COMPLEMENTO_PAGO_LABEL[complemento.data.estatus_complemento_pago]}
                       </span>
                     </div>
+                    {complemento.data.estatus_complemento_pago === "enviado_a_timbrado" && (
+                      <div className="state-msg" style={{ textAlign: "left" }}>
+                        {complemento.data.timbrado_via_egrid ? (
+                          <>
+                            <strong>Esperando respuesta de EGRID.</strong> El scheduler
+                            consulta el estatus periódicamente; cuando confirme, el folio
+                            fiscal se registra solo.
+                          </>
+                        ) : (
+                          <>
+                            <strong>Enviado a timbrado (flujo manual).</strong> Captura el
+                            folio fiscal con "Registrar respuesta del timbrado" cuando el
+                            PAC lo regrese.
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {/* Check "Timbrar vía EGRID" (petición del usuario, 2026-12-16,
+                        mismo patrón que FacturasClientePage.tsx): elige, por
+                        complemento, entre el flujo automático y el manual de siempre. */}
+                    {complemento.data.estatus_complemento_pago === "preparado" && (
+                      <div className="state-msg" style={{ textAlign: "left", marginTop: 4 }}>
+                        <label
+                          style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, cursor: "pointer" }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={complemento.data.timbrado_via_egrid}
+                            disabled={actualizarComplemento.isPending}
+                            onChange={(e) => onCambiarTimbradoViaEgridComplemento(e.target.checked)}
+                          />
+                          Timbrar vía EGRID (automático)
+                        </label>
+                        {complemento.data.timbrado_via_egrid ? (
+                          <>
+                            <strong>Listo para timbrar.</strong> El botón "Timbrar" lo
+                            manda directo a EGRID; cuando confirme, el folio fiscal se
+                            registra solo.
+                          </>
+                        ) : (
+                          <>
+                            <strong>Listo para timbrar manualmente.</strong> Descarga el
+                            "Archivo Plano", súbelo al PAC y usa "Marcar enviada a
+                            timbrado →"; el folio fiscal se captura después a mano con
+                            "Registrar respuesta del timbrado".
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {complemento.data.estatus_complemento_pago === "preparado" &&
+                      complemento.data.ultimo_error_timbrado && (
+                        <div className="state-msg error" style={{ textAlign: "left" }}>
+                          <strong>EGRID rechazó el último envío:</strong>{" "}
+                          {complemento.data.ultimo_error_timbrado}
+                        </div>
+                      )}
                     {complemento.data.folio_fiscal_sat && (
                       <>
                         <div className="fl">Folio fiscal</div>
@@ -710,31 +784,56 @@ export function PagosClientePage() {
                       Preparar Complemento de Pago
                     </button>
                   )}
-                  {complemento.data && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="Archivo de EJEMPLO/PRUEBA — todavía no es el layout real del PAC (ADR-301)"
-                      onClick={descargarArchivoPlanoComplemento}
-                    >
-                      <i className="pi pi-download" aria-hidden="true" /> Archivo Plano (ejemplo)
-                    </button>
-                  )}
-                  {complemento.data?.estatus_complemento_pago === "preparado" && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={enviarATimbradoComplemento.isPending}
-                      onClick={() => {
-                        setErrorComplemento(null);
-                        enviarATimbradoComplemento.mutate(pagoIdSeleccionado as string, {
-                          onError: (e) => setErrorComplemento(mensajeDeError(e)),
-                        });
-                      }}
-                    >
-                      Marcar enviada a timbrado →
-                    </button>
-                  )}
+                  {/* En "preparado" solo se ofrece con "Timbrar vía EGRID" APAGADO
+                      (petición del usuario, 2026-12-16, mismo criterio que
+                      FacturasClientePage.tsx) — con el check prendido el botón
+                      "Timbrar" de abajo reemplaza este paso entero. Se conserva en los
+                      estados posteriores como respaldo/consulta. */}
+                  {complemento.data &&
+                    (complemento.data.estatus_complemento_pago !== "preparado" ||
+                      !complemento.data.timbrado_via_egrid) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        title="Archivo de EJEMPLO/PRUEBA — todavía no es el layout real del PAC (ADR-301)"
+                        onClick={descargarArchivoPlanoComplemento}
+                      >
+                        <i className="pi pi-download" aria-hidden="true" /> Archivo Plano (ejemplo)
+                      </button>
+                    )}
+                  {complemento.data?.estatus_complemento_pago === "preparado" &&
+                    complemento.data.timbrado_via_egrid && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={timbrarComplementoViaEgrid.isPending}
+                        title="Manda el Complemento de Pago directo a EGRID para timbrarlo."
+                        onClick={() => {
+                          setErrorComplemento(null);
+                          timbrarComplementoViaEgrid.mutate(pagoIdSeleccionado as string, {
+                            onError: (e) => setErrorComplemento(mensajeDeError(e)),
+                          });
+                        }}
+                      >
+                        {timbrarComplementoViaEgrid.isPending ? "Timbrando…" : "Timbrar"}
+                      </button>
+                    )}
+                  {complemento.data?.estatus_complemento_pago === "preparado" &&
+                    !complemento.data.timbrado_via_egrid && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={enviarATimbradoComplemento.isPending}
+                        onClick={() => {
+                          setErrorComplemento(null);
+                          enviarATimbradoComplemento.mutate(pagoIdSeleccionado as string, {
+                            onError: (e) => setErrorComplemento(mensajeDeError(e)),
+                          });
+                        }}
+                      >
+                        Marcar enviada a timbrado →
+                      </button>
+                    )}
                   {complemento.data?.estatus_complemento_pago === "enviado_a_timbrado" && (
                     <button
                       type="button"

@@ -29,6 +29,8 @@ const complementoMock = vi.fn();
 const crearComplementoMutate = vi.fn();
 const enviarATimbradoComplementoMutate = vi.fn();
 const timbrarComplementoMutate = vi.fn();
+const actualizarComplementoMutate = vi.fn();
+const timbrarComplementoViaEgridMutate = vi.fn();
 const descargarArchivoPlanoComplementoMock = vi.fn();
 const verAdjuntoCobranzaMock = vi.fn();
 const validarXmlComplementoMock = vi.fn();
@@ -77,6 +79,14 @@ vi.mock("../hooks", () => ({
     mutate: timbrarComplementoMutate,
     isPending: false,
     error: null,
+  }),
+  useActualizarComplementoPago: () => ({
+    mutate: actualizarComplementoMutate,
+    isPending: false,
+  }),
+  useTimbrarComplementoPagoViaEgrid: () => ({
+    mutate: timbrarComplementoViaEgridMutate,
+    isPending: false,
   }),
 }));
 
@@ -658,6 +668,8 @@ describe("PagosClientePage", () => {
         data: {
           complemento_pago_id: "cp-1",
           pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
           estatus_complemento_pago: "preparado",
           folio_fiscal_sat: null,
           fecha_timbrado: null,
@@ -689,6 +701,8 @@ describe("PagosClientePage", () => {
         data: {
           complemento_pago_id: "cp-1",
           pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
           estatus_complemento_pago: "preparado",
           folio_fiscal_sat: null,
           fecha_timbrado: null,
@@ -722,6 +736,8 @@ describe("PagosClientePage", () => {
         data: {
           complemento_pago_id: "cp-1",
           pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
           estatus_complemento_pago: "timbrado",
           folio_fiscal_sat: "11111111-2222-3333-4444-555555555555",
           fecha_timbrado: "2026-03-10",
@@ -749,6 +765,8 @@ describe("PagosClientePage", () => {
         data: {
           complemento_pago_id: "cp-1",
           pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
           estatus_complemento_pago: "enviado_a_timbrado",
           folio_fiscal_sat: null,
           fecha_timbrado: null,
@@ -794,6 +812,8 @@ describe("PagosClientePage", () => {
         data: {
           complemento_pago_id: "cp-1",
           pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
           estatus_complemento_pago: "enviado_a_timbrado",
           folio_fiscal_sat: null,
           fecha_timbrado: null,
@@ -821,6 +841,97 @@ describe("PagosClientePage", () => {
       expect(screen.getByText(/RFC del receptor/)).toBeInTheDocument();
       // No bloquea: el botón de guardar sigue habilitado.
       expect(screen.getByRole("button", { name: "Registrar timbrado" })).toBeEnabled();
+    });
+
+    // Check "Timbrar vía EGRID" (petición del usuario, 2026-12-16, mismo patrón que
+    // FacturasClientePage.tsx): reusa el timbrado real vía EGRID en el Complemento de Pago.
+    it("en 'preparado' con el check de EGRID prendido ofrece 'Timbrar', no el flujo manual", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: true,
+          ultimo_error_timbrado: null,
+          estatus_complemento_pago: "preparado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+
+      expect(screen.getByRole("button", { name: /^Timbrar$/ })).toBeInTheDocument();
+      expect(screen.queryByText("Marcar enviada a timbrado →")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: /Archivo Plano \(ejemplo\)/ })).not.toBeInTheDocument();
+    });
+
+    it("el check 'Timbrar vía EGRID' del Complemento de Pago manda el nuevo valor a actualizar()", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: false,
+          ultimo_error_timbrado: null,
+          estatus_complemento_pago: "preparado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+      const check = screen.getByLabelText(/Timbrar vía EGRID/);
+      fireEvent.click(check);
+
+      expect(actualizarComplementoMutate).toHaveBeenCalledWith(
+        { pagoId: grupoA.pago_cliente_id, data: { timbrado_via_egrid: true } },
+        expect.anything(),
+      );
+    });
+
+    it("botón 'Timbrar' del Complemento de Pago llama a timbrarViaEgrid()", () => {
+      const { container } = renderPagina();
+      elegibilidadMock.mockReturnValue({
+        data: { elegible: true, documentos_relacionados: [] },
+        isLoading: false,
+      });
+      complementoMock.mockReturnValue({
+        data: {
+          complemento_pago_id: "cp-1",
+          pago_cliente_id: grupoA.pago_cliente_id,
+          timbrado_via_egrid: true,
+          ultimo_error_timbrado: null,
+          estatus_complemento_pago: "preparado",
+          folio_fiscal_sat: null,
+          fecha_timbrado: null,
+          serie_timbrado: null,
+          xml_path: null,
+          pdf_path: null,
+        },
+        isLoading: false,
+      });
+      fireEvent.click(container.querySelectorAll("tbody tr")[0]);
+      fireEvent.click(screen.getByRole("button", { name: /^Timbrar$/ }));
+
+      expect(timbrarComplementoViaEgridMutate).toHaveBeenCalledWith(
+        grupoA.pago_cliente_id,
+        expect.anything(),
+      );
     });
   });
 });

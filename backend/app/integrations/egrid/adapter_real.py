@@ -9,6 +9,16 @@ token real todavía; se construye completo para el día que llegue (ADR del plan
 Un timeout o un 5xx se reintenta UNA vez con un backoff corto (falla transitoria de
 red/servidor); un 4xx NUNCA se reintenta (el PAC ya respondió que el request está mal,
 reintentar no lo arregla).
+
+Petición del usuario (2026-12-16): que una caída de EGRID (el servicio completo, o una
+respuesta rara de un proxy/balanceador delante de él) nunca tumbe la aplicación ni dé
+un error genérico — siempre un `ok=False` con un `motivo` claro, dejando la factura/NC/
+Complemento de Pago en su estado anterior para poder seguir por el flujo manual. Por
+eso se atrapa `httpx.HTTPError` completo (no solo `TimeoutException`/`NetworkError`):
+cubre también `ProtocolError`/`ProxyError`/`UnsupportedProtocol`/`DecodingError`, que sí
+pueden disparar cuando el servicio real está caído detrás de un balanceador y éste
+responde con HTTP mal formado. Y se valida que el cuerpo de una respuesta "exitosa" (2xx)
+de verdad sea JSON antes de leerlo — un 200 con una página de error no es un éxito real.
 """
 
 from __future__ import annotations
@@ -119,6 +129,37 @@ def _imprimir_peticion(
     _guardar_ultima_peticion(url, cuerpo)
 
 
+def _motivo_error_red(exc: httpx.HTTPError) -> str:
+    """Traduce una excepción de transporte a un mensaje legible para quien opera la
+    pantalla (petición del usuario, 2026-12-16: "Error de red con EGRID: [Errno 11001]
+    getaddrinfo failed" no le dice nada útil a nadie) — el detalle técnico completo se
+    imprime en consola para diagnóstico, nunca se mete tal cual en el mensaje."""
+    print(f"[EGRID] Error de transporte ({type(exc).__name__}): {exc}")
+    if isinstance(exc, httpx.TimeoutException):
+        return "EGRID no respondió a tiempo. Intenta de nuevo o usa el flujo manual."
+    return (
+        "No se pudo conectar con EGRID — el servicio parece estar caído o no "
+        "disponible en este momento. Intenta de nuevo más tarde o usa el flujo manual."
+    )
+
+
+def _parsear_json_seguro(respuesta: httpx.Response) -> tuple[dict[str, object] | None, str | None]:
+    """`(datos, None)` si el cuerpo es JSON válido; `(None, motivo)` si no — un 2xx con
+    un cuerpo que no es JSON (página de error de un proxy/balanceador cuando el
+    servicio real está caído detrás, por ejemplo) NO es un éxito real, aunque el
+    status code diga 2xx. Nunca deja escapar `json.JSONDecodeError`."""
+    try:
+        datos = respuesta.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, (
+            "EGRID respondió en un formato inesperado (no es JSON válido) — el "
+            "servicio podría estar caído o mal configurado."
+        )
+    if not isinstance(datos, dict):
+        return None, "EGRID respondió en un formato inesperado (no es un objeto JSON)."
+    return datos, None
+
+
 def _decodificar_base64(valor: object) -> bytes | None:
     """`None` si el campo vino vacío/ausente o si el base64 es inválido — un XML/PDF
     que no se pudo decodificar no debe tumbar el timbrado, que ya se confirmó por
@@ -174,7 +215,11 @@ class TimbradoExportEgrid:
                     time.sleep(_BACKOFF_SEGUNDOS)
                     continue
                 return respuesta
-            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            # `HTTPError` completo (petición del usuario, 2026-12-16), no solo
+            # `TimeoutException`/`NetworkError`: también cubre `ProtocolError`/
+            # `ProxyError`/`UnsupportedProtocol`/`DecodingError` — todas señales reales
+            # de que el servicio está caído o irresponsivo, no solo timeout/sin conexión.
+            except httpx.HTTPError as exc:
                 ultimo_error = exc
                 if intentos_restantes > 0:
                     time.sleep(_BACKOFF_SEGUNDOS)
@@ -191,8 +236,8 @@ class TimbradoExportEgrid:
             respuesta = self._post_con_reintento(
                 url, files={"file": (f"{datos.numero_factura}.json", cuerpo, "application/json")}
             )
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            return ResultadoEnvioCfdi(ok=False, motivo=f"Error de red con EGRID: {exc}")
+        except httpx.HTTPError as exc:
+            return ResultadoEnvioCfdi(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
             return ResultadoEnvioCfdi(ok=False, motivo="EGRID no respondió tras reintentar.")
         if respuesta.is_success:
@@ -207,8 +252,8 @@ class TimbradoExportEgrid:
         cuerpo = {"folioInterno": numero_factura, "rfcEmisor": rfc_emisor}
         try:
             respuesta = self._post_con_reintento(url, json_body=cuerpo)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            return ResultadoConsultaCfdi(ok=False, motivo=f"Error de red con EGRID: {exc}")
+        except httpx.HTTPError as exc:
+            return ResultadoConsultaCfdi(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
             return ResultadoConsultaCfdi(ok=False, motivo="EGRID no respondió tras reintentar.")
         if not respuesta.is_success:
@@ -217,7 +262,9 @@ class TimbradoExportEgrid:
                 motivo=f"EGRID rechazó la consulta ({respuesta.status_code}): "
                 f"{respuesta.text[:500]}",
             )
-        datos = respuesta.json()
+        datos, motivo_error = _parsear_json_seguro(respuesta)
+        if datos is None:
+            return ResultadoConsultaCfdi(ok=False, motivo=motivo_error)
         return ResultadoConsultaCfdi(
             ok=True,
             uuid=datos.get("uuid"),
@@ -241,8 +288,8 @@ class TimbradoExportEgrid:
         }
         try:
             respuesta = self._post_con_reintento(url, json_body=cuerpo)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            return ResultadoObtenerDocumento(ok=False, motivo=f"Error de red con EGRID: {exc}")
+        except httpx.HTTPError as exc:
+            return ResultadoObtenerDocumento(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
             return ResultadoObtenerDocumento(ok=False, motivo="EGRID no respondió tras reintentar.")
         if not respuesta.is_success:
@@ -251,7 +298,9 @@ class TimbradoExportEgrid:
                 motivo=f"EGRID rechazó la descarga del documento ({respuesta.status_code}): "
                 f"{respuesta.text[:500]}",
             )
-        datos_resp = respuesta.json()
+        datos_resp, motivo_error = _parsear_json_seguro(respuesta)
+        if datos_resp is None:
+            return ResultadoObtenerDocumento(ok=False, motivo=motivo_error)
         xml_bytes = _decodificar_base64(datos_resp.get("xmlBase64"))
         pdf_bytes = _decodificar_base64(datos_resp.get("pdfBase64"))
         return ResultadoObtenerDocumento(ok=True, xml_bytes=xml_bytes, pdf_bytes=pdf_bytes)
@@ -269,9 +318,9 @@ class TimbradoExportEgrid:
             cuerpo["UUID_NEW"] = datos.uuid_new
         try:
             respuesta = self._post_con_reintento(url, json_body=cuerpo)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except httpx.HTTPError as exc:
             return ResultadoCancelacionCfdi(
-                ok=False, clave="", descripcion=f"Error de red con EGRID: {exc}"
+                ok=False, clave="", descripcion=_motivo_error_red(exc)
             )
         if respuesta is None:
             return ResultadoCancelacionCfdi(
@@ -284,7 +333,9 @@ class TimbradoExportEgrid:
                 descripcion=f"EGRID rechazó la cancelación ({respuesta.status_code}): "
                 f"{respuesta.text[:500]}",
             )
-        cuerpo_resp = respuesta.json()
+        cuerpo_resp, motivo_error = _parsear_json_seguro(respuesta)
+        if cuerpo_resp is None:
+            return ResultadoCancelacionCfdi(ok=False, clave="", descripcion=motivo_error)
         clave = str(cuerpo_resp.get("clave", ""))
         return ResultadoCancelacionCfdi(
             ok=clave in CLAVES_CANCELACION_ACEPTADAS,
@@ -306,10 +357,8 @@ class TimbradoExportEgrid:
         }
         try:
             respuesta = self._post_con_reintento(url, json_body=cuerpo)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            return ResultadoConsultaEstatusCancelacion(
-                ok=False, motivo=f"Error de red con EGRID: {exc}"
-            )
+        except httpx.HTTPError as exc:
+            return ResultadoConsultaEstatusCancelacion(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
             return ResultadoConsultaEstatusCancelacion(
                 ok=False, motivo="EGRID no respondió tras reintentar."
@@ -320,7 +369,9 @@ class TimbradoExportEgrid:
                 motivo=f"EGRID rechazó la consulta de estatus ({respuesta.status_code}): "
                 f"{respuesta.text[:500]}",
             )
-        datos_resp = respuesta.json()
+        datos_resp, motivo_error = _parsear_json_seguro(respuesta)
+        if datos_resp is None:
+            return ResultadoConsultaEstatusCancelacion(ok=False, motivo=motivo_error)
         return ResultadoConsultaEstatusCancelacion(
             ok=True,
             estado_sat=datos_resp.get("estadoSAT"),

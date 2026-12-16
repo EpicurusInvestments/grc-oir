@@ -25,7 +25,8 @@ from sqlalchemy.pool import StaticPool
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
 from app.integrations.almacenamiento.adapter_local import AlmacenamientoLocal
-from app.integrations.egrid.port import ResultadoConsultaEstatusCancelacion
+from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock
+from app.integrations.egrid.port import ResultadoConsultaEstatusCancelacion, ResultadoEnvioCfdi
 from app.jobs import consultar_estatus_cancelacion, consultar_estatus_timbrado
 from app.jobs.lock import JobOcupadoError, candado_job
 from app.jobs.models import JobEjecucion, JobLock
@@ -283,7 +284,9 @@ def test_job_es_idempotente_si_ya_no_hay_candidatas(db: Session) -> None:
     assert resultado.fallidos == 0
 
 
-# ── check timbrado_via_egrid (petición del usuario, 2026-12-13) ─────────────────
+# ── check "Facturado en sistema externo" como control de EGRID/manual (petición del
+# usuario, 2026-12-13; reusa el campo ya existente desde 2026-12-15 en vez del
+# `timbrado_via_egrid` original — semántica INVERTIDA: prendido = manual) ───────────
 def _crear_factura_preparada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID], numero: str
 ) -> str:
@@ -309,21 +312,22 @@ def _crear_factura_preparada(
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 201, r.text
-    assert r.json()["timbrado_via_egrid"] is True  # default: no rompe el flujo de hoy
+    # Default False: no rompe el flujo de hoy (automático vía EGRID).
+    assert r.json()["facturado_en_sistema_externo"] is False
     return str(r.json()["factura_id"])
 
 
-def test_timbrar_via_egrid_rechaza_si_el_check_esta_apagado(
+def test_timbrar_via_egrid_rechaza_si_el_check_esta_prendido(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
     factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5101")
     r = client.put(
         f"/api/v1/facturacion/clientes/{factura_id}",
-        json={"timbrado_via_egrid": False},
+        json={"facturado_en_sistema_externo": True},
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 200, r.text
-    assert r.json()["timbrado_via_egrid"] is False
+    assert r.json()["facturado_en_sistema_externo"] is True
 
     r = client.post(
         f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
@@ -337,7 +341,7 @@ def test_update_solo_permite_cambiar_el_check_mientras_preparada(
     factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5102")  # ya enviada_a_timbrado
     r = client.put(
         f"/api/v1/facturacion/clientes/{factura_id}",
-        json={"timbrado_via_egrid": False},
+        json={"facturado_en_sistema_externo": True},
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 409, r.text
@@ -346,12 +350,12 @@ def test_update_solo_permite_cambiar_el_check_mientras_preparada(
 def test_job_ignora_una_factura_enviada_a_timbrado_por_el_flujo_manual(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
-    """El flujo manual (check apagado) nunca le mandó el `sending` a EGRID — el job no
+    """El flujo manual (check prendido) nunca le mandó el `sending` a EGRID — el job no
     debe tratar de confirmarla ahí ni tocarla."""
     factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5103")
     client.put(
         f"/api/v1/facturacion/clientes/{factura_id}",
-        json={"timbrado_via_egrid": False},
+        json={"facturado_en_sistema_externo": True},
         headers=_hdr("facturacion"),
     )
     r = client.post(
@@ -493,3 +497,45 @@ def test_ejecutar_job_nombre_desconocido_regresa_2(
 
     monkeypatch.setattr(run_module, "get_sessionmaker", lambda: lambda: db)
     assert ejecutar_job("no-existe") == 2
+
+
+# ── EGRID caído al mandar "Timbrar" (petición del usuario, 2026-12-16) ───────────────
+def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simula que `enviar()` regresa `ok=False` (EGRID caído/sin responder, mismo
+    resultado que ya produce `adapter_real.py` tras agotar reintentos) — el endpoint
+    debe responder 409 LIMPIO (nunca 500), dejar la factura en `preparada` con
+    `ultimo_error_timbrado`, y el flujo manual debe seguir disponible sin fricción
+    (apagar el check y usar 'Marcar enviada a timbrado')."""
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "enviar",
+        lambda self, datos: ResultadoEnvioCfdi(
+            ok=False, motivo="EGRID no respondió tras reintentar."
+        ),
+    )
+    factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5201")
+
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
+    )
+    assert r.status_code == 409, r.text
+    assert "EGRID no respondió" in r.json()["error"]["mensaje"]
+
+    r_get = client.get(f"/api/v1/facturacion/clientes/{factura_id}", headers=_hdr("facturacion"))
+    assert r_get.json()["estado_facturacion"] == "preparada"
+    assert r_get.json()["ultimo_error_timbrado"] == "EGRID no respondió tras reintentar."
+
+    # El flujo manual sigue disponible de inmediato: apagar el check y mandar manual.
+    r_put = client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"facturado_en_sistema_externo": True},
+        headers=_hdr("facturacion"),
+    )
+    assert r_put.status_code == 200, r_put.text
+    r_manual = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/enviar-a-timbrado", headers=_hdr("facturacion")
+    )
+    assert r_manual.status_code == 200, r_manual.text
+    assert r_manual.json()["estado_facturacion"] == "enviada_a_timbrado"
