@@ -22,6 +22,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
+from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock
 from app.modules.catalogos.afiliado import Afiliado
 from app.modules.catalogos.agencia import Agencia
 from app.modules.catalogos.anunciante import Anunciante
@@ -3114,6 +3115,44 @@ def test_cancelar_una_timbrada_regresa_la_orden_a_cerrada(
     assert factura is not None and orden is not None
     assert factura.estado_facturacion == "cancelada"
     assert orden.estatus_orden == "orden_cerrada"
+
+
+def test_cancelar_timbrada_en_sistema_externo_no_llama_a_egrid(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug encontrado en la ronda de pruebas QA (petición del usuario, 2026-12-17):
+    `cancelar()` solo miraba el ESTADO (`timbrada`/`entregada`) para decidir si
+    preguntarle a EGRID, sin importar si el folio realmente se mandó por `sending` —
+    una factura marcada `facturado_en_sistema_externo = True` (timbrada en un sistema
+    externo, el flujo manual de siempre) terminaba también llamando a
+    `CancelarCFDI` y quedando en `pendiente_cancelado_pac`, cuando debe cancelarse
+    LOCAL e instantáneo como antes de EGRID — nunca se le mandó ese CFDI a EGRID."""
+    llamadas: list[object] = []
+    monkeypatch.setattr(
+        TimbradoExportEgridMock, "cancelar", lambda self, datos: llamadas.append(datos)
+    )
+
+    factura_id, orden_id = _crear_factura(client, db, cat, "FMEX-9017")
+    r_put = client.put(
+        f"/api/v1/facturacion/clientes/{factura_id}",
+        json={"facturado_en_sistema_externo": True},
+        headers=_hdr("facturacion"),
+    )
+    assert r_put.status_code == 200, r_put.text
+    _timbrar(client, factura_id)
+
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/cancelar",
+        json={"motivo": "Cancelacion de prueba."},
+        headers=_hdr("facturacion"),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["estado_facturacion"] == "cancelada"
+    assert llamadas == []
+
+    db.expire_all()
+    orden = db.get(OrdenCliente, orden_id)
+    assert orden is not None and orden.estatus_orden == "orden_cerrada"
 
 
 def test_tras_cancelar_se_puede_facturar_de_nuevo_la_misma_orden(

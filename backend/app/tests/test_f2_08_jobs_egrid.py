@@ -24,9 +24,15 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
+from app.core.integraciones_log import LogErrorIntegracion
 from app.integrations.almacenamiento.adapter_local import AlmacenamientoLocal
 from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock
-from app.integrations.egrid.port import ResultadoConsultaEstatusCancelacion, ResultadoEnvioCfdi
+from app.integrations.egrid.port import (
+    ResultadoCancelacionCfdi,
+    ResultadoConsultaCfdi,
+    ResultadoConsultaEstatusCancelacion,
+    ResultadoEnvioCfdi,
+)
 from app.jobs import consultar_estatus_cancelacion, consultar_estatus_timbrado
 from app.jobs.lock import JobOcupadoError, candado_job
 from app.jobs.models import JobEjecucion, JobLock
@@ -284,6 +290,103 @@ def test_job_es_idempotente_si_ya_no_hay_candidatas(db: Session) -> None:
     assert resultado.fallidos == 0
 
 
+def test_job_guarda_el_msgerror_de_searching_sin_cambiar_el_estado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Petición del usuario (2026-12-17): un rechazo LÓGICO real de `searching`
+    (`estatus` != "OK" con `msgError`) no debe quedar en silencio — se guarda en
+    `ultimo_error_timbrado` tal cual, SIN cambiar el estado (sigue
+    `enviada_a_timbrado`, el job lo puede seguir reintentando) y SIN contar como
+    "fallido" del job (la llamada a EGRID sí funcionó)."""
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5005")
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "consultar",
+        lambda self, numero_factura, rfc_emisor: ResultadoConsultaCfdi(
+            ok=True, uuid=None, estatus="ERROR", msg_error="CFDI no encontrado"
+        ),
+    )
+    resultado = consultar_estatus_timbrado.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 0
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value
+    assert factura.ultimo_error_timbrado == "ERROR: CFDI no encontrado"
+
+
+def test_job_guarda_motivo_de_error_de_red_en_ultimo_error_timbrado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug real detectado en la ronda de pruebas QA (petición del usuario, 2026-12-20):
+    un error técnico/de red al consultar (EGRID caído) solo quedaba en la bitácora
+    interna del job (`job_ejecucion`, sin pantalla propia) — la factura se quedaba
+    `enviada_a_timbrado` sin ningún aviso visible para el usuario. Ahora se guarda en
+    `ultimo_error_timbrado` igual que un rechazo de negocio, para que se vea en el
+    banner de la pantalla; el job la sigue reintentando (no cambia el estado)."""
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5006")
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "consultar",
+        lambda self, numero_factura, rfc_emisor: ResultadoConsultaCfdi(
+            ok=False,
+            motivo="El servicio no está disponible en este momento",
+        ),
+    )
+    resultado = consultar_estatus_timbrado.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 1
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.ENVIADA_A_TIMBRADO.value
+    assert (
+        factura.ultimo_error_timbrado
+        == "El servicio no está disponible en este momento"
+    )
+
+    # Bitácora de errores de integración (petición del usuario, 2026-12-20): el mismo
+    # error, pero en un registro durable e independiente del campo del documento.
+    log = db.query(LogErrorIntegracion).one()
+    assert log.sistema == "egrid"
+    assert log.operacion == "consultar"
+    assert log.entidad_tipo == "factura_cliente"
+    assert str(log.entidad_id) == factura_id
+    assert log.documento == "FMEX-5006"
+    assert log.mensaje == "El servicio no está disponible en este momento"
+    assert log.origen == "job"
+    assert log.job_nombre == consultar_estatus_timbrado.NOMBRE
+
+
+def test_timbrar_limpia_ultimo_error_timbrado_de_un_rechazo_previo(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """Bug real detectado en la ronda de pruebas QA (petición del usuario, 2026-12-20):
+    si una factura fue rechazada antes (o tuvo una caída), `ultimo_error_timbrado` se
+    quedaba con ese mensaje para siempre aunque el timbrado luego se confirmara
+    exitoso — ahora se limpia justo al confirmarse."""
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5007")
+
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    factura.ultimo_error_timbrado = "Rechazado: mensaje viejo que ya no aplica."
+    db.commit()
+
+    resultado = consultar_estatus_timbrado.ejecutar(db)
+    assert resultado.procesados == 1
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.TIMBRADA.value
+    assert factura.ultimo_error_timbrado is None
+
+
 # ── check "Facturado en sistema externo" como control de EGRID/manual (petición del
 # usuario, 2026-12-13; reusa el campo ya existente desde 2026-12-15 en vez del
 # `timbrado_via_egrid` original — semántica INVERTIDA: prendido = manual) ───────────
@@ -333,6 +436,41 @@ def test_timbrar_via_egrid_rechaza_si_el_check_esta_prendido(
         f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
     )
     assert r.status_code == 409, r.text
+
+
+def test_timbrar_via_egrid_rechazado_registra_en_la_bitacora_de_integracion(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bitácora de errores de integración (petición del usuario, 2026-12-20): un
+    rechazo del envío a EGRID (el botón "Timbrar", acción interactiva) también debe
+    quedar en `LogErrorIntegracion`, no solo en `ultimo_error_timbrado`."""
+    factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5104")
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "enviar",
+        lambda self, datos: ResultadoEnvioCfdi(
+            ok=False, motivo="El servicio no está disponible en este momento"
+        ),
+    )
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
+    )
+    assert r.status_code == 409, r.text
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.PREPARADA.value
+    assert factura.ultimo_error_timbrado == "El servicio no está disponible en este momento"
+
+    log = db.query(LogErrorIntegracion).one()
+    assert log.operacion == "enviar"
+    assert log.entidad_tipo == "factura_cliente"
+    assert log.documento == "FMEX-5104"
+    assert log.mensaje == "El servicio no está disponible en este momento"
+    assert log.origen == "interactivo"
+    assert log.usuario_id is not None
 
 
 def test_update_solo_permite_cambiar_el_check_mientras_preparada(
@@ -448,6 +586,102 @@ def test_cancelar_timbrada_rechazada_por_egrid_regresa_a_timbrada(
     assert factura.ultimo_error_cancelacion
 
 
+def test_job_cancelacion_guarda_motivo_de_error_de_red_en_ultimo_error_cancelacion(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mismo bug/fix que `consultar_estatus_timbrado.py` (petición del usuario,
+    2026-12-20): un error técnico/de red al consultar el estatus de cancelación debe
+    quedar visible en la propia factura (`ultimo_error_cancelacion`), no solo en la
+    bitácora interna del job — sin cambiar el estado, el job lo sigue reintentando."""
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5009")
+    consultar_estatus_timbrado.ejecutar(db)
+    db.expire_all()
+
+    client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/cancelar",
+        json={"motivo": "Cancelación de prueba."},
+        headers=_hdr("facturacion"),
+    )
+
+    class _PortCaido:
+        def consultar_estatus_cancelacion(
+            self, datos: object
+        ) -> ResultadoConsultaEstatusCancelacion:
+            return ResultadoConsultaEstatusCancelacion(
+                ok=False,
+                motivo="El servicio no está disponible en este momento",
+            )
+
+    monkeypatch.setattr(consultar_estatus_cancelacion, "get_timbrado_egrid", lambda: _PortCaido())
+    resultado = consultar_estatus_cancelacion.ejecutar(db)
+    assert resultado.fallidos == 1
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == "pendiente_cancelado_pac"
+    assert (
+        factura.ultimo_error_cancelacion
+        == "El servicio no está disponible en este momento"
+    )
+
+    log = db.query(LogErrorIntegracion).one()
+    assert log.operacion == "consultar_estatus_cancelacion"
+    assert log.entidad_tipo == "factura_cliente"
+    assert log.documento == "FMEX-5009"
+    assert log.origen == "job"
+    assert log.job_nombre == consultar_estatus_cancelacion.NOMBRE
+
+
+def test_cancelar_timbrada_rechazo_logico_de_cancelarcfdi_muestra_clave_y_descripcion(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rechazo LÓGICO al pedir la cancelación en sí (`CancelarCFDI`, no la consulta de
+    estatus después) — petición del usuario, 2026-12-17: el mensaje debe traer el
+    CÓDIGO y la descripción tal cual los regresa EGRID (ej. "205: Folio Fiscal No
+    Existente"), no solo la descripción a secas. La factura NO debe cambiar de
+    estado (se queda `timbrada`, nunca pasa a `pendiente_cancelado_pac`)."""
+    factura_id = _crear_y_enviar_a_egrid(client, db, cat, "FMEX-5004")
+    consultar_estatus_timbrado.ejecutar(db)
+    db.expire_all()
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "cancelar",
+        lambda self, datos: ResultadoCancelacionCfdi(
+            ok=False, clave="205", descripcion="Folio Fiscal No Existente"
+        ),
+    )
+    r = client.post(
+        f"/api/v1/facturacion/clientes/{factura_id}/cancelar",
+        json={"motivo": "Cancelación de prueba."},
+        headers=_hdr("facturacion"),
+    )
+    assert r.status_code == 409, r.text
+    assert r.json()["error"]["mensaje"] == (
+        "EGRID rechazó la cancelación: 205: Folio Fiscal No Existente"
+    )
+    assert r.json()["error"]["detalles"]["clave"] == "205"
+
+    db.expire_all()
+    factura = db.get(FacturaCliente, uuid.UUID(factura_id))
+    assert factura is not None
+    assert factura.estado_facturacion == EstadoFacturacion.TIMBRADA.value
+    assert factura.ultimo_error_cancelacion == "205: Folio Fiscal No Existente"
+
+    # Bitácora de errores de integración (petición del usuario, 2026-12-20): este
+    # rechazo vino de una acción interactiva (botón "Cancelar"), no de un job.
+    log = db.query(LogErrorIntegracion).one()
+    assert log.operacion == "cancelar"
+    assert log.entidad_tipo == "factura_cliente"
+    assert log.documento == "FMEX-5004"
+    assert log.mensaje == "205: Folio Fiscal No Existente"
+    assert log.detalle_tecnico == "Folio Fiscal No Existente"
+    assert log.origen == "interactivo"
+    assert log.job_nombre is None
+    assert log.usuario_id is not None
+
+
 # ── candado anti-duplicado ───────────────────────────────────────────────────────
 def test_candado_job_bloquea_una_segunda_corrida_concurrente(db: Session) -> None:
     with candado_job(db, "job-de-prueba"):
@@ -512,7 +746,7 @@ def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
         TimbradoExportEgridMock,
         "enviar",
         lambda self, datos: ResultadoEnvioCfdi(
-            ok=False, motivo="EGRID no respondió tras reintentar."
+            ok=False, motivo="El servicio no está disponible en este momento"
         ),
     )
     factura_id = _crear_factura_preparada(client, db, cat, "FMEX-5201")
@@ -521,11 +755,11 @@ def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
         f"/api/v1/facturacion/clientes/{factura_id}/timbrar-egrid", headers=_hdr("facturacion")
     )
     assert r.status_code == 409, r.text
-    assert "EGRID no respondió" in r.json()["error"]["mensaje"]
+    assert "El servicio no está disponible en este momento" in r.json()["error"]["mensaje"]
 
     r_get = client.get(f"/api/v1/facturacion/clientes/{factura_id}", headers=_hdr("facturacion"))
     assert r_get.json()["estado_facturacion"] == "preparada"
-    assert r_get.json()["ultimo_error_timbrado"] == "EGRID no respondió tras reintentar."
+    assert r_get.json()["ultimo_error_timbrado"] == "El servicio no está disponible en este momento"
 
     # El flujo manual sigue disponible de inmediato: apagar el check y mandar manual.
     r_put = client.put(

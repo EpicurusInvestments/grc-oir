@@ -17,8 +17,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.auth.identity import Area, CurrentUser
+from app.core.integraciones_log import registrar_error_integracion
 from app.integrations.egrid import get_timbrado_egrid
-from app.jobs.consultar_estatus_timbrado import _guardar_documento_descargado
+from app.jobs.consultar_estatus_timbrado import (
+    _guardar_documento_descargado,
+    _usuario_sistema_id,
+)
 from app.jobs.resultado import ResultadoJob
 from app.modules.cobranza.cobranza_factura import (
     ComplementoPago,
@@ -67,12 +71,38 @@ def ejecutar(db: Session) -> ResultadoJob:
             identificador = folio_interno
             consulta = get_timbrado_egrid().consultar(folio_interno, rfc_emisor)
             if not consulta.ok:
+                # Mismo bug/fix que `consultar_estatus_timbrado.py` (petición del
+                # usuario, 2026-12-20): un error técnico/de red debe quedar visible en
+                # el propio Complemento de Pago, no solo en la bitácora del job.
+                complemento.ultimo_error_timbrado = consulta.motivo
+                registrar_error_integracion(
+                    db=db,
+                    operacion="consultar",
+                    entidad_tipo="complemento_pago",
+                    entidad_id=complemento.complemento_pago_id,
+                    documento=folio_interno,
+                    mensaje=consulta.motivo or "Rechazado por EGRID, sin más detalle.",
+                    origen="job",
+                    job_nombre=NOMBRE,
+                    usuario_id=_usuario_sistema_id(db),
+                )
+                db.commit()
                 resultado.fallidos += 1
                 resultado.errores.append(f"{folio_interno}: {consulta.motivo}")
                 continue
             if not consulta.uuid or consulta.estatus != "OK":
-                # Todavía no hay folio que registrar — se reintenta en la siguiente
-                # corrida, no es un error.
+                # Mismo criterio que `consultar_estatus_timbrado.py` (petición del
+                # usuario, 2026-12-17): rechazo LÓGICO real (EGRID contestó con un
+                # estatus/msgError distinto de "OK") vs. "todavía pendiente, sin más
+                # info" — si trae mensaje, se guarda en `ultimo_error_timbrado` tal
+                # cual, sin cambiar el estado ni contar como "fallido" del job.
+                if consulta.msg_error:
+                    complemento.ultimo_error_timbrado = (
+                        f"{consulta.estatus}: {consulta.msg_error}"
+                        if consulta.estatus
+                        else consulta.msg_error
+                    )
+                    db.commit()
                 continue
 
             # Descarga del XML/PDF: "mejor esfuerzo", mismo criterio que la Factura —

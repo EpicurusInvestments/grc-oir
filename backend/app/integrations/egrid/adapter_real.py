@@ -129,18 +129,21 @@ def _imprimir_peticion(
     _guardar_ultima_peticion(url, cuerpo)
 
 
+#: Mensaje único y genérico para TODA caída/no-respuesta de EGRID, en los 4
+#: documentos fiscales (Factura/NC/Complemento de Pago) y las 5 operaciones
+#: (enviar/consultar/obtener_documento/cancelar/consultar_estatus_cancelacion) —
+#: petición del usuario, 2026-12-20: sin excepción, y sin mencionar el flujo manual
+#: como si fuera una "alternativa" (es un flujo DISTINTO, no un respaldo del
+#: automático). El detalle técnico completo se imprime en consola para diagnóstico,
+#: nunca se mete en el mensaje que ve el usuario.
+MENSAJE_SERVICIO_NO_DISPONIBLE = "El servicio no está disponible en este momento"
+
+
 def _motivo_error_red(exc: httpx.HTTPError) -> str:
-    """Traduce una excepción de transporte a un mensaje legible para quien opera la
-    pantalla (petición del usuario, 2026-12-16: "Error de red con EGRID: [Errno 11001]
-    getaddrinfo failed" no le dice nada útil a nadie) — el detalle técnico completo se
-    imprime en consola para diagnóstico, nunca se mete tal cual en el mensaje."""
+    """Traduce una excepción de transporte al mensaje único de caída de EGRID (ver
+    `MENSAJE_SERVICIO_NO_DISPONIBLE`)."""
     print(f"[EGRID] Error de transporte ({type(exc).__name__}): {exc}")
-    if isinstance(exc, httpx.TimeoutException):
-        return "EGRID no respondió a tiempo. Intenta de nuevo o usa el flujo manual."
-    return (
-        "No se pudo conectar con EGRID — el servicio parece estar caído o no "
-        "disponible en este momento. Intenta de nuevo más tarde o usa el flujo manual."
-    )
+    return MENSAJE_SERVICIO_NO_DISPONIBLE
 
 
 def _parsear_json_seguro(respuesta: httpx.Response) -> tuple[dict[str, object] | None, str | None]:
@@ -239,7 +242,7 @@ class TimbradoExportEgrid:
         except httpx.HTTPError as exc:
             return ResultadoEnvioCfdi(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
-            return ResultadoEnvioCfdi(ok=False, motivo="EGRID no respondió tras reintentar.")
+            return ResultadoEnvioCfdi(ok=False, motivo=MENSAJE_SERVICIO_NO_DISPONIBLE)
         if respuesta.is_success:
             return ResultadoEnvioCfdi(ok=True)
         return ResultadoEnvioCfdi(
@@ -255,7 +258,7 @@ class TimbradoExportEgrid:
         except httpx.HTTPError as exc:
             return ResultadoConsultaCfdi(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
-            return ResultadoConsultaCfdi(ok=False, motivo="EGRID no respondió tras reintentar.")
+            return ResultadoConsultaCfdi(ok=False, motivo=MENSAJE_SERVICIO_NO_DISPONIBLE)
         if not respuesta.is_success:
             return ResultadoConsultaCfdi(
                 ok=False,
@@ -291,7 +294,7 @@ class TimbradoExportEgrid:
         except httpx.HTTPError as exc:
             return ResultadoObtenerDocumento(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
-            return ResultadoObtenerDocumento(ok=False, motivo="EGRID no respondió tras reintentar.")
+            return ResultadoObtenerDocumento(ok=False, motivo=MENSAJE_SERVICIO_NO_DISPONIBLE)
         if not respuesta.is_success:
             return ResultadoObtenerDocumento(
                 ok=False,
@@ -324,7 +327,7 @@ class TimbradoExportEgrid:
             )
         if respuesta is None:
             return ResultadoCancelacionCfdi(
-                ok=False, clave="", descripcion="EGRID no respondió tras reintentar."
+                ok=False, clave="", descripcion=MENSAJE_SERVICIO_NO_DISPONIBLE
             )
         if not respuesta.is_success:
             return ResultadoCancelacionCfdi(
@@ -361,7 +364,7 @@ class TimbradoExportEgrid:
             return ResultadoConsultaEstatusCancelacion(ok=False, motivo=_motivo_error_red(exc))
         if respuesta is None:
             return ResultadoConsultaEstatusCancelacion(
-                ok=False, motivo="EGRID no respondió tras reintentar."
+                ok=False, motivo=MENSAJE_SERVICIO_NO_DISPONIBLE
             )
         if not respuesta.is_success:
             return ResultadoConsultaEstatusCancelacion(

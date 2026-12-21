@@ -19,7 +19,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.auth.identity import Area, CurrentUser
+from app.core.integraciones_log import registrar_error_integracion
 from app.integrations.egrid import DatosCancelacionCfdi, get_timbrado_egrid
+from app.jobs.consultar_estatus_timbrado import _usuario_sistema_id
 from app.jobs.resultado import ResultadoJob
 from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
 from app.modules.facturacion.factura_cliente import (
@@ -59,6 +61,22 @@ def ejecutar(db: Session) -> ResultadoJob:
             )
             consulta = get_timbrado_egrid().consultar_estatus_cancelacion(datos)
             if not consulta.ok:
+                # Mismo bug/fix que `consultar_estatus_timbrado.py` (petición del
+                # usuario, 2026-12-20): un error técnico/de red debe quedar visible en
+                # la propia factura, no solo en la bitácora del job.
+                factura.ultimo_error_cancelacion = consulta.motivo
+                registrar_error_integracion(
+                    db=db,
+                    operacion="consultar_estatus_cancelacion",
+                    entidad_tipo="factura_cliente",
+                    entidad_id=factura.factura_id,
+                    documento=factura.numero_factura,
+                    mensaje=consulta.motivo or "Rechazado por EGRID, sin más detalle.",
+                    origen="job",
+                    job_nombre=NOMBRE,
+                    usuario_id=_usuario_sistema_id(db),
+                )
+                db.commit()
                 resultado.fallidos += 1
                 resultado.errores.append(f"{factura.numero_factura}: {consulta.motivo}")
                 continue

@@ -2304,7 +2304,20 @@ class ComplementoPagoService:
         datos = self._datos_timbrado_egrid(pago_id)
         resultado = get_timbrado_egrid().enviar(datos)
         if not resultado.ok:
+            from app.core.integraciones_log import registrar_error_integracion
+            from app.modules.usuarios.lookup import resolver_usuario_id
+
             obj.ultimo_error_timbrado = resultado.motivo
+            registrar_error_integracion(
+                db=self._repo.db,
+                operacion="enviar",
+                entidad_tipo="complemento_pago",
+                entidad_id=obj.complemento_pago_id,
+                documento=self.identificador_egrid(pago_id)[0],
+                mensaje=resultado.motivo or "Rechazado por EGRID, sin más detalle.",
+                origen="interactivo",
+                usuario_id=resolver_usuario_id(self._repo.db, usuario.username),
+            )
             self._repo.db.commit()
             self._repo.db.refresh(obj)
             raise ConflictError(
@@ -2333,6 +2346,10 @@ class ComplementoPagoService:
             if input_.pdf_path is not None:
                 obj.pdf_path = input_.pdf_path
             obj.estatus_complemento_pago = EstatusComplementoPago.TIMBRADO.value
+            # Mismo bug/fix que `FacturaClienteService.timbrar()` (petición del
+            # usuario, 2026-12-20): un rechazo previo no debe quedar visible para
+            # siempre una vez que el timbrado se confirma.
+            obj.ultimo_error_timbrado = None
             self._repo.db.commit()
             self._repo.db.refresh(obj)
         return ComplementoPagoRead.model_validate(obj)

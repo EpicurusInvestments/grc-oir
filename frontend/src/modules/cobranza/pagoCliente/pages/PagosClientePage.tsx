@@ -728,7 +728,13 @@ export function PagosClientePage() {
                         )}
                       </div>
                     )}
-                    {complemento.data.estatus_complemento_pago === "preparado" &&
+                    {/* Visible también en "enviado_a_timbrado" (petición del usuario,
+                        2026-12-17): el job de `searching` puede guardar aquí un
+                        rechazo LÓGICO de EGRID (estatus/msgError) sin cambiar el
+                        estado — mismo criterio que FacturasClientePage.tsx. */}
+                    {["preparado", "enviado_a_timbrado"].includes(
+                      complemento.data.estatus_complemento_pago,
+                    ) &&
                       complemento.data.ultimo_error_timbrado && (
                         <div className="state-msg error" style={{ textAlign: "left" }}>
                           <strong>EGRID rechazó el último envío:</strong>{" "}

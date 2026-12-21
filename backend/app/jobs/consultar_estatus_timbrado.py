@@ -17,6 +17,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.auth.identity import Area, CurrentUser
+from app.core.errors import NotFoundError
+from app.core.integraciones_log import registrar_error_integracion
 from app.integrations.almacenamiento import get_almacenamiento
 from app.integrations.egrid import get_timbrado_egrid
 from app.jobs.resultado import ResultadoJob
@@ -28,6 +30,7 @@ from app.modules.facturacion.factura_cliente import (
     FacturaClienteService,
     TimbrarIn,
 )
+from app.modules.usuarios.lookup import resolver_usuario_id
 
 #: Mismo prefijo que usa la subida manual de "Registrar respuesta del timbrado"
 #: (`app/modules/facturacion/adjuntos.py`, `TipoAdjuntoFacturacion.CFDI_XML`/`_PDF`) —
@@ -86,6 +89,17 @@ NOMBRE = "consultar_estatus_timbrado"
 USUARIO_SISTEMA = CurrentUser(username="dev.admin", area=Area.ADMIN)
 
 
+def _usuario_sistema_id(db: Session) -> uuid_mod.UUID | None:
+    """`usuario_id` del "usuario sistema" para la bitácora de errores de integración
+    (petición del usuario, 2026-12-20) — "mejor esfuerzo": si el entorno no tiene
+    sembrado ese username (algunos fixtures de prueba usan otro), NO debe tumbar el
+    registro del error real que SÍ importa (`ultimo_error_timbrado`)."""
+    try:
+        return resolver_usuario_id(db, USUARIO_SISTEMA.username)
+    except NotFoundError:
+        return None
+
+
 def ejecutar(db: Session) -> ResultadoJob:
     resultado = ResultadoJob()
     servicio = FacturaClienteService(FacturaClienteRepository(db, FacturaCliente))
@@ -108,12 +122,44 @@ def ejecutar(db: Session) -> ResultadoJob:
                 factura.numero_factura, emisor.rfc_empresa if emisor else ""
             )
             if not consulta.ok:
+                # Bug real detectado en la ronda de pruebas QA (petición del usuario,
+                # 2026-12-20): un error técnico/de red al consultar solo quedaba en la
+                # bitácora interna del job (`job_ejecucion`, sin pantalla propia) — la
+                # factura se quedaba `enviada_a_timbrado` sin ningún aviso visible para
+                # el usuario. Se guarda aquí igual que un rechazo de negocio, para que
+                # se vea en el banner de la pantalla; el job lo sigue reintentando.
+                factura.ultimo_error_timbrado = consulta.motivo
+                registrar_error_integracion(
+                    db=db,
+                    operacion="consultar",
+                    entidad_tipo="factura_cliente",
+                    entidad_id=factura.factura_id,
+                    documento=factura.numero_factura,
+                    mensaje=consulta.motivo or "Rechazado por EGRID, sin más detalle.",
+                    origen="job",
+                    job_nombre=NOMBRE,
+                    usuario_id=_usuario_sistema_id(db),
+                )
+                db.commit()
                 resultado.fallidos += 1
                 resultado.errores.append(f"{factura.numero_factura}: {consulta.motivo}")
                 continue
             if not consulta.uuid or consulta.estatus != "OK":
-                # Todavía no hay folio que registrar — se reintenta en la siguiente
-                # corrida, no es un error.
+                # Rechazo LÓGICO real (EGRID contestó, pero con un estatus/msgError
+                # que no es "OK") vs. "todavía pendiente, sin más info" (petición del
+                # usuario, 2026-12-17): si trae mensaje, se guarda en
+                # `ultimo_error_timbrado` para que el usuario lo vea tal cual — el
+                # estado NO cambia (sigue `enviada_a_timbrado`), el job lo sigue
+                # reintentando; no cuenta como "fallido" del job (la llamada a EGRID
+                # sí funcionó, solo que el CFDI todavía no está listo o fue
+                # rechazado).
+                if consulta.msg_error:
+                    factura.ultimo_error_timbrado = (
+                        f"{consulta.estatus}: {consulta.msg_error}"
+                        if consulta.estatus
+                        else consulta.msg_error
+                    )
+                    db.commit()
                 continue
 
             # Descarga del XML/PDF (petición del usuario, 2026-12-09): "mejor

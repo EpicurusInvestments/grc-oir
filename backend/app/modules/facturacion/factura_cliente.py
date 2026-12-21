@@ -1921,7 +1921,20 @@ class FacturaClienteService(
         datos = self._datos_timbrado(obj)
         resultado = get_timbrado_egrid().enviar(datos)
         if not resultado.ok:
+            from app.core.integraciones_log import registrar_error_integracion
+            from app.modules.usuarios.lookup import resolver_usuario_id
+
             obj.ultimo_error_timbrado = resultado.motivo
+            registrar_error_integracion(
+                db=self._repo.db,
+                operacion="enviar",
+                entidad_tipo="factura_cliente",
+                entidad_id=obj.factura_id,
+                documento=obj.numero_factura,
+                mensaje=resultado.motivo or "Rechazado por EGRID, sin más detalle.",
+                origen="interactivo",
+                usuario_id=resolver_usuario_id(self._repo.db, usuario.username),
+            )
             self._repo.db.commit()
             self._repo.db.refresh(obj)
             raise ConflictError(
@@ -1998,6 +2011,11 @@ class FacturaClienteService(
         if input_.pdf_path is not None:
             obj.pdf_path = input_.pdf_path
         obj.estado_facturacion = EstadoFacturacion.TIMBRADA.value
+        # Bug real detectado en la ronda de pruebas QA (petición del usuario,
+        # 2026-12-20): un rechazo previo (automático o por caída de EGRID) dejaba su
+        # mensaje en `ultimo_error_timbrado` para siempre, aunque el timbrado luego se
+        # confirmara exitoso — se limpia aquí, justo al confirmarse.
+        obj.ultimo_error_timbrado = None
 
         if obj.tipo_comprobante == "E":
             origen = db.scalar(
@@ -2175,10 +2193,16 @@ class FacturaClienteService(
 
         - `preparada`/`enviada_a_timbrado` (nunca se timbró en el SAT): cancelación
           LOCAL e instantánea — `_cancelar_efectivo` directo, igual que siempre.
-        - `timbrada`/`entregada` (ya tiene `folio_fiscal_sat`): hay que avisarle al
-          PAC primero — ver `_cancelar_via_egrid`. La cancelación en el SAT es
-          asíncrona; puede completarse de inmediato (EGRID ya la tenía cancelada) o
-          quedar pendiente de que el scheduler confirme.
+        - `timbrada`/`entregada` **y** `facturado_en_sistema_externo = False` (se
+          timbró vía EGRID): hay que avisarle al PAC primero — ver
+          `_cancelar_via_egrid`. La cancelación en el SAT es asíncrona; puede
+          completarse de inmediato (EGRID ya la tenía cancelada) o quedar pendiente de
+          que el scheduler confirme.
+        - `timbrada`/`entregada` **y** `facturado_en_sistema_externo = True` (se
+          timbró en un sistema externo — el flujo manual de siempre, el folio nunca
+          pasó por `sending`): cancelación LOCAL e instantánea, igual que antes de
+          EGRID — preguntarle a EGRID por un CFDI que nunca le mandamos no tiene
+          sentido (petición del usuario, 2026-12-17).
         - `cancelada`/`pendiente_cancelado_pac`: idempotente, no se repite nada (en el
           segundo caso ya se le preguntó a EGRID y se está esperando al scheduler).
         - `cobrada` (terminal): lo bloquea `_cancelar_efectivo` tal como siempre.
@@ -2192,9 +2216,13 @@ class FacturaClienteService(
             EstadoFacturacion.PENDIENTE_CANCELADO_PAC.value,
         ):
             return self._enriquecida(self._to_read(obj))
-        if obj.estado_facturacion in (
-            EstadoFacturacion.TIMBRADA.value,
-            EstadoFacturacion.ENTREGADA.value,
+        if (
+            obj.estado_facturacion
+            in (
+                EstadoFacturacion.TIMBRADA.value,
+                EstadoFacturacion.ENTREGADA.value,
+            )
+            and not obj.facturado_en_sistema_externo
         ):
             return self._cancelar_via_egrid(obj, usuario, motivo)
         return self._cancelar_efectivo(obj, usuario, motivo)
@@ -2239,11 +2267,37 @@ class FacturaClienteService(
             db.refresh(obj)
             return self._enriquecida(self._to_read(obj))
 
-        obj.ultimo_error_cancelacion = resultado.descripcion
+        # Petición del usuario (2026-12-17): un rechazo LÓGICO (el servicio contestó,
+        # solo que con una clave distinta a "aceptado") debe mostrar el código Y la
+        # descripción tal cual los regresa EGRID — p.ej. "205: Folio Fiscal No
+        # Existente" — no solo la descripción a secas (antes se perdía el código, que
+        # es justo lo que permite identificar la causa exacta en la documentación del
+        # PAC). Mensaje técnico de RED (servicio caído/sin responder) es un caso
+        # aparte, ver `_motivo_error_red()` en `adapter_real.py` — ese no trae clave.
+        mensaje = (
+            f"{resultado.clave}: {resultado.descripcion}"
+            if resultado.clave
+            else (resultado.descripcion or "Rechazado por EGRID, sin más detalle.")
+        )
+        obj.ultimo_error_cancelacion = mensaje
+        from app.core.integraciones_log import registrar_error_integracion
+        from app.modules.usuarios.lookup import resolver_usuario_id
+
+        registrar_error_integracion(
+            db=db,
+            operacion="cancelar",
+            entidad_tipo="factura_cliente",
+            entidad_id=obj.factura_id,
+            documento=obj.numero_factura,
+            mensaje=mensaje,
+            detalle_tecnico=resultado.descripcion,
+            origen="interactivo",
+            usuario_id=resolver_usuario_id(db, usuario.username),
+        )
         db.commit()
         db.refresh(obj)
         raise ConflictError(
-            f"EGRID rechazó la cancelación: {resultado.descripcion}",
+            f"EGRID rechazó la cancelación: {mensaje}",
             detalles={"clave": resultado.clave, "descripcion": resultado.descripcion},
         )
 

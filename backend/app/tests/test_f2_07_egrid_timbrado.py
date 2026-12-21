@@ -229,7 +229,9 @@ def test_enviar_atrapa_protocol_error_no_solo_timeout_o_conexion(
     monkeypatch.setattr("app.integrations.egrid.adapter_real.time.sleep", lambda _s: None)
     resultado = _adaptador_real().enviar(_datos_completos())
     assert resultado.ok is False
-    assert "EGRID" in (resultado.motivo or "")
+    # Mensaje genérico y único para toda caída/no-respuesta (petición del usuario,
+    # 2026-12-20): sin excepción, sin mencionar el flujo manual como "alternativa".
+    assert resultado.motivo == "El servicio no está disponible en este momento"
 
 
 def test_consultar_con_respuesta_200_no_json_no_truena(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -264,7 +266,7 @@ def test_consultar_estatus_cancelacion_atrapa_proxy_error(monkeypatch: pytest.Mo
     monkeypatch.setattr("app.integrations.egrid.adapter_real.time.sleep", lambda _s: None)
     resultado = _adaptador_real().consultar_estatus_cancelacion(_datos_cancelacion())
     assert resultado.ok is False
-    assert "EGRID" in (resultado.motivo or "")
+    assert resultado.motivo == "El servicio no está disponible en este momento"
 
 
 def test_obtener_documento_con_respuesta_200_no_json_no_truena(

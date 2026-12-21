@@ -32,9 +32,10 @@ from sqlalchemy.pool import StaticPool
 
 from app.core.db import Base, get_db
 from app.core.errors import register_error_handlers
+from app.core.integraciones_log import LogErrorIntegracion
 from app.integrations.egrid.adapter_mock import TimbradoExportEgridMock
 from app.integrations.egrid.mapper import a_json_egrid
-from app.integrations.egrid.port import ResultadoEnvioCfdi
+from app.integrations.egrid.port import ResultadoConsultaCfdi, ResultadoEnvioCfdi
 from app.jobs import consultar_estatus_timbrado_complemento_pago
 from app.modules.catalogos.afiliado import Afiliado
 from app.modules.catalogos.agencia import Agencia
@@ -661,7 +662,7 @@ def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
         TimbradoExportEgridMock,
         "enviar",
         lambda self, datos: ResultadoEnvioCfdi(
-            ok=False, motivo="EGRID no respondió tras reintentar."
+            ok=False, motivo="El servicio no está disponible en este momento"
         ),
     )
     pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6007")
@@ -670,13 +671,13 @@ def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
         f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
     )
     assert r.status_code == 409, r.text
-    assert "EGRID no respondió" in r.json()["error"]["mensaje"]
+    assert "El servicio no está disponible en este momento" in r.json()["error"]["mensaje"]
 
     db.expire_all()
     complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
     assert complemento is not None
     assert complemento.estatus_complemento_pago == EstatusComplementoPago.PREPARADO.value
-    assert complemento.ultimo_error_timbrado == "EGRID no respondió tras reintentar."
+    assert complemento.ultimo_error_timbrado == "El servicio no está disponible en este momento"
 
     # El flujo manual sigue disponible de inmediato: apagar el check y mandar manual.
     r_put = client.put(
@@ -690,3 +691,114 @@ def test_timbrar_via_egrid_si_egrid_esta_caido_no_truena_y_deja_ir_manual(
     )
     assert r_manual.status_code == 200, r_manual.text
     assert r_manual.json()["estatus_complemento_pago"] == "enviado_a_timbrado"
+
+    # Bitácora de errores de integración (petición del usuario, 2026-12-20): el
+    # rechazo interactivo del envío también debe quedar en `LogErrorIntegracion`.
+    log = db.query(LogErrorIntegracion).one()
+    assert log.operacion == "enviar"
+    assert log.entidad_tipo == "complemento_pago"
+    assert str(log.entidad_id) == complemento_id
+    assert log.mensaje == "El servicio no está disponible en este momento"
+    assert log.origen == "interactivo"
+    assert log.usuario_id is not None
+
+
+def test_job_complemento_guarda_el_msgerror_de_searching_sin_cambiar_el_estado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mismo caso que Factura/NC (petición del usuario, 2026-12-17): un rechazo
+    LÓGICO real de `searching` no debe quedar en silencio — se guarda en
+    `ultimo_error_timbrado` tal cual, sin cambiar el estado ni contar como
+    "fallido" del job."""
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6008")
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "consultar",
+        lambda self, numero_factura, rfc_emisor: ResultadoConsultaCfdi(
+            ok=True, uuid=None, estatus="ERROR", msg_error="CFDI no encontrado"
+        ),
+    )
+    resultado = consultar_estatus_timbrado_complemento_pago.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 0
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.ENVIADO_A_TIMBRADO.value
+    assert complemento.ultimo_error_timbrado == "ERROR: CFDI no encontrado"
+
+
+def test_job_complemento_guarda_motivo_de_error_de_red_en_ultimo_error_timbrado(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mismo bug/fix que Factura/NC (petición del usuario, 2026-12-20): un error
+    técnico/de red al consultar (EGRID caído) solo quedaba en la bitácora interna del
+    job — el Complemento se quedaba `enviado_a_timbrado` sin ningún aviso visible.
+    Ahora se guarda en `ultimo_error_timbrado` igual que un rechazo de negocio."""
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6009")
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+
+    monkeypatch.setattr(
+        TimbradoExportEgridMock,
+        "consultar",
+        lambda self, numero_factura, rfc_emisor: ResultadoConsultaCfdi(
+            ok=False,
+            motivo="El servicio no está disponible en este momento",
+        ),
+    )
+    resultado = consultar_estatus_timbrado_complemento_pago.ejecutar(db)
+    assert resultado.procesados == 0
+    assert resultado.fallidos == 1
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.ENVIADO_A_TIMBRADO.value
+    assert (
+        complemento.ultimo_error_timbrado
+        == "El servicio no está disponible en este momento"
+    )
+
+    log = db.query(LogErrorIntegracion).one()
+    assert log.operacion == "consultar"
+    assert log.entidad_tipo == "complemento_pago"
+    assert str(log.entidad_id) == complemento_id
+    assert log.origen == "job"
+    assert log.job_nombre == consultar_estatus_timbrado_complemento_pago.NOMBRE
+
+
+def test_job_complemento_limpia_ultimo_error_timbrado_de_un_rechazo_previo(
+    client: TestClient, db: Session, cat: dict[str, uuid.UUID]
+) -> None:
+    """Bug real detectado en la ronda de pruebas QA (petición del usuario, 2026-12-20):
+    si un Complemento de Pago fue rechazado antes (o tuvo una caída),
+    `ultimo_error_timbrado` se quedaba con ese mensaje para siempre aunque el timbrado
+    luego se confirmara exitoso — ahora se limpia justo al confirmarse."""
+    pago_id, complemento_id = _crear_complemento_preparado(client, db, cat, "FMEX-6010")
+    r = client.post(
+        f"/api/v1/cobranza/pagos/{pago_id}/complemento-pago/timbrar-egrid", headers=_hdr("cxc")
+    )
+    assert r.status_code == 200, r.text
+
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    complemento.ultimo_error_timbrado = "Rechazado: mensaje viejo que ya no aplica."
+    db.commit()
+
+    resultado = consultar_estatus_timbrado_complemento_pago.ejecutar(db)
+    assert resultado.procesados == 1
+
+    db.expire_all()
+    complemento = db.get(ComplementoPago, uuid.UUID(complemento_id))
+    assert complemento is not None
+    assert complemento.estatus_complemento_pago == EstatusComplementoPago.TIMBRADO.value
+    assert complemento.ultimo_error_timbrado is None
