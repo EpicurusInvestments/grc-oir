@@ -138,7 +138,6 @@ export function OrdenClienteListPage({
         isEdit={modo === "edit"}
         estatusActual={selected?.estatus_orden}
         defaultValues={modo === "edit" ? selected ?? undefined : undefined}
-        oeCount={modo === "edit" && selected ? selected.oe_count : 0}
         historialComisiones={modo === "edit" ? (historialQuery.data ?? []) : []}
         submitError={submitError}
         submitting={submitting}
@@ -222,6 +221,11 @@ export function OrdenClienteListPage({
       />
 
       <ListDetailLayout
+        // Pendientes 1812 (petición del usuario, 2026-12-23): con la tabla "Desglose
+        // económico por emisora" (7 columnas) los ~420px por default obligaban a hacer
+        // scroll horizontal para ver el total — mismo criterio que ya usan las pantallas
+        // de Facturación (`detailWidth="560px"`) para paneles con tablas anchas.
+        detailWidth={selected ? "560px" : undefined}
         list={
           <>
           <table className="cat-table">

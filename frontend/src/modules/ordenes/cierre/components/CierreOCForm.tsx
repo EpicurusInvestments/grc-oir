@@ -12,17 +12,20 @@
  * (el botón "Cerrar orden →" del detalle de la OC solo aparece cuando ya se cumple).
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { SavingOverlay } from "@/shared/ui";
 
 import { AdjuntoOrdenInput } from "../../components/AdjuntoOrdenInput";
+import { listarDocumentosOrdenClienteApi } from "../../adapters/escrituraApi";
+import { ordenClienteDocumentoFromApi } from "../../adapters/fromApi";
 import type { CerrarOCInput } from "../../state/OrdenesContext";
 import { IVA_RATE } from "../../constants";
 import { fmtFolio, fmtMonto } from "../../format";
 import { findAgencia, findVendedor } from "../../state/catalogosCache";
 import { ajusteIncidenciasDeOEs, totalRealDeOE, totalesOC } from "../../state/selectors";
-import type { Incidencia, OrdenCliente, OrdenEstacion } from "../../types";
+import type { Incidencia, OrdenCliente, OrdenClienteDocumento, OrdenEstacion } from "../../types";
+import { DocumentosAdicionales } from "./DocumentosAdicionales";
 
 interface CierreOCFormProps {
   oc: OrdenCliente;
@@ -37,6 +40,26 @@ interface CierreOCFormProps {
 export function CierreOCForm({ oc, oesDeLaOC, incidencias, submitting, submitError, onConfirmar, onCancelar }: CierreOCFormProps) {
   const [odcCerradaRef, setOdcCerradaRef] = useState<string | null>(oc.odc_cerrada_ref ?? null);
   const [cartaRef, setCartaRef] = useState<string | null>(oc.carta_conciliacion_ref ?? null);
+  // Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): "Notas a
+  // Facturación" — antes era "Observaciones libres" de la orden, ahora se captura aquí.
+  const [notasFacturacion, setNotasFacturacion] = useState(oc.notas_facturacion ?? "");
+  // Pendientes 1812 (petición del usuario, 2026-12-21): checkbox "Por conducto de la
+  // Agencia" — Facturación lo lee para precargar la nota correspondiente.
+  const [porConductoAgencia, setPorConductoAgencia] = useState(
+    oc.facturacion_por_conducto_agencia ?? false,
+  );
+  // Pendientes 1812: "Documentos adicionales" — N archivos, subida/baja inmediata
+  // (igual que Material a Transmitir), no se "confirman" al cerrar.
+  const [documentos, setDocumentos] = useState<OrdenClienteDocumento[]>([]);
+  useEffect(() => {
+    let cancelado = false;
+    listarDocumentosOrdenClienteApi(oc.id).then((dtos) => {
+      if (!cancelado) setDocumentos(dtos.map(ordenClienteDocumentoFromApi));
+    });
+    return () => {
+      cancelado = true;
+    };
+  }, [oc.id]);
 
   const vp = findVendedor(oc.vendedor_principal_id);
   const vs = findVendedor(oc.vendedor_secundario_id);
@@ -72,6 +95,8 @@ export function CierreOCForm({ oc, oesDeLaOC, incidencias, submitting, submitErr
       cartaConciliacionRef: cartaRef,
       documentosFaltantes: faltantes,
       comisiones: { vp: comisionVp, vs: comisionVs, ag: comisionAg },
+      notasFacturacion,
+      facturacionPorConductoAgencia: porConductoAgencia,
     });
   };
 
@@ -113,6 +138,31 @@ export function CierreOCForm({ oc, oesDeLaOC, incidencias, submitting, submitErr
                 </div>
               )}
             </div>
+
+            {/* Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): antes
+                "Observaciones libres" de la orden, ahora se captura aquí, en el cierre. */}
+            <div className="form-card">
+              <div className="form-card-title">Notas a Facturación</div>
+              <textarea
+                className="ftxt"
+                rows={3}
+                value={notasFacturacion}
+                onChange={(e) => setNotasFacturacion(e.target.value)}
+                placeholder="Nota que verá Facturación al preparar el CFDI (opcional)"
+              />
+              {oc.agencia_id && (
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, marginTop: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={porConductoAgencia}
+                    onChange={(e) => setPorConductoAgencia(e.target.checked)}
+                  />
+                  Por conducto de la Agencia
+                </label>
+              )}
+            </div>
+
+            <DocumentosAdicionales ordenId={oc.id} documentos={documentos} onDocumentosChange={setDocumentos} />
           </div>
 
           <div>

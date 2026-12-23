@@ -246,6 +246,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion=None,
         dias=[
             OrdenEstacionDiaCreate(
@@ -541,6 +542,7 @@ def _crear_oc_oe_http(client: TestClient, cat: dict[str, uuid.UUID]) -> str:
             "producto_tarifa": "spot",
             "duracion_spot": "30s",
             "precio_spot": "800.00",
+            "precio_unitario_cliente": "1000.00",
             "dias": [
                 {
                     "fecha_transmision": str(date.today() + timedelta(days=2)),

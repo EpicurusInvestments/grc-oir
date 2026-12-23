@@ -944,7 +944,7 @@ def seed_ordenes_cliente(db: Session, cat: dict[str, dict[str, uuid.UUID]]) -> d
                 subtotal=subtotal,
                 iva=iva,
                 total=total,
-                observaciones_libres=oc["obs_libres"],
+                notas_facturacion=oc["obs_libres"],
                 estatus_orden=estatus,
                 estatus_pago_afiliado=oc.get("estatus_pago_afiliado", "pendiente"),
                 estatus_pago_agencia=oc.get("estatus_pago_agencia", "pendiente"),
@@ -1282,6 +1282,21 @@ def seed_ordenes_estacion(
         importe_emisora = importe_estacion - importe_oir
         iva_emisora = (importe_emisora * IVA_RATE).quantize(Decimal("0.01"))
 
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): los mocks
+        # v5 no traen una tarifa de venta propia por estación — se deriva de `pct_oir`
+        # (ya sembrado) despejando la misma fórmula del servicio, para que el seed quede
+        # internamente consistente sin inventar un número suelto.
+        precio_unitario_cliente = (
+            (precio_spot / (Decimal(1) - pct_oir / Decimal(100))).quantize(Decimal("0.01"))
+            if pct_oir < 100
+            else precio_spot
+        )
+        subtotal_venta = (Decimal(total_asignado) * precio_unitario_cliente).quantize(
+            Decimal("0.01")
+        )
+        iva_venta = (subtotal_venta * IVA_RATE).quantize(Decimal("0.01"))
+        total_venta = subtotal_venta + iva_venta
+
         estatus_oe = MAPEO_ESTATUS_OE[oe["estatus_v5"]]
         ya_programado = oe["estatus_v5"] in ("programados_conciliados", "reales_conciliados")
 
@@ -1306,6 +1321,10 @@ def seed_ordenes_estacion(
                 duracion_spot="30s",
                 precio_spot=precio_spot,
                 importe_estacion=importe_estacion,
+                precio_unitario_cliente=precio_unitario_cliente,
+                subtotal_venta=subtotal_venta,
+                iva_venta=iva_venta,
+                total_venta=total_venta,
                 porcentaje_participacion_oir=pct_oir,
                 importe_oir=importe_oir,
                 iva_oir=iva_oir,

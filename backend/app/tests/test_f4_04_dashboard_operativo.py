@@ -215,6 +215,7 @@ def _oe(
             producto_tarifa="spot",
             duracion_spot="30s",
             precio_spot=Decimal("800.00"),
+            precio_unitario_cliente=Decimal("1000.00"),
             cantidad_spots_bonificables=cantidad_spots_bonificables,
             dias=dias,
         ),

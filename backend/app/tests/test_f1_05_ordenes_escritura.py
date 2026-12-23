@@ -37,7 +37,7 @@ from app.modules.catalogos.estacion import Estacion
 from app.modules.catalogos.plaza import Plaza
 from app.modules.catalogos.tarifa import TarifaPlaza
 from app.modules.catalogos.vendedor import Vendedor
-from app.modules.ordenes.incidencia import Incidencia
+from app.modules.ordenes.incidencia import Incidencia, ResolucionIncidencia
 from app.modules.ordenes.orden_cliente import (
     EstatusOrden,
     OrdenCliente,
@@ -252,12 +252,15 @@ def test_crear_oc_calcula_totales_y_folio(
     oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
 ) -> None:
     oc = oc_svc.create(_oc_payload(cat), VENTAS)
-    # Nota: `oc` es la instancia Pydantic en memoria (llamada de servicio directa, no
-    # HTTP) — el `@field_serializer` a string solo aplica al serializar a JSON, así que
-    # aquí se compara contra `Decimal` (las pruebas HTTP más abajo sí comparan strings).
-    assert oc.subtotal == Decimal("100000.00")
-    assert oc.iva == Decimal("16000.00")
-    assert oc.total == Decimal("116000.00")
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `subtotal`/
+    # `iva`/`total`/`total_spots` ya NO se capturan al crear la OC — son un rollup de
+    # sus `OrdenEstacion` hijas (ver `recalcular_rollup_oc`), y una OC recién creada
+    # todavía no tiene ninguna. El rollup con OE real se cubre en
+    # `test_crear_oe_hace_rollup_de_tarifa_venta_en_la_oc` (sección Tarifa de Venta).
+    assert oc.subtotal == Decimal("0.00")
+    assert oc.iva == Decimal("0.00")
+    assert oc.total == Decimal("0.00")
+    assert oc.total_spots == 0
     assert oc.anio_venta == 2026
     assert oc.mes_venta == 1
     assert oc.total_dias_campania == 28
@@ -593,69 +596,14 @@ def test_crear_oc_pasa_directo_a_capturada(
 
 
 # ── Edición normal ────────────────────────────────────────────────────────────
-def test_editar_oc_recalcula_totales(
-    oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
-) -> None:
-    oc = oc_svc.create(_oc_payload(cat), VENTAS)
-    editada = oc_svc.update(oc.orden_id, OrdenClienteUpdate(total_spots=50), VENTAS)
-    assert editada.subtotal == Decimal("50000.00")
-    assert editada.total == Decimal("58000.00")
-
-
-# ── Spots bonificables (ADR-067) ──────────────────────────────────────────────
-def test_crear_oc_con_spots_bonificables_calcula_sobre_lo_facturable(
-    oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
-) -> None:
-    """Ejemplo de la especificación: 25 spots a $1,000.00 c/u, 10 bonificables ->
-    15 facturables. `subtotal`/`iva`/`total` se calculan sobre lo facturable; el
-    bonificado queda aparte en `subtotal_spots_bonificables`."""
-    oc = oc_svc.create(
-        _oc_payload(cat, total_spots=25, cantidad_spots_bonificables=10), VENTAS
-    )
-    assert oc.cantidad_spots_bonificables == 10
-    assert oc.subtotal_spots_bonificables == Decimal("10000.00")
-    assert oc.subtotal == Decimal("15000.00")
-    assert oc.iva == Decimal("2400.00")
-    assert oc.total == Decimal("17400.00")
-    # total_spots NO cambia de significado: sigue siendo lo que se asigna a OE.
-    assert oc.total_spots == 25
-
-
-def test_crear_oc_spots_bonificables_excede_total_400(
-    oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
-) -> None:
-    """A nivel de schema no se valida (ver comentario en `OrdenClienteCreate`): el
-    rechazo ocurre en `_calcular_montos`, dentro del servicio."""
-    with pytest.raises(DomainError):
-        oc_svc.create(_oc_payload(cat, total_spots=10, cantidad_spots_bonificables=11), VENTAS)
-
-
-def test_crear_oc_spots_bonificables_excede_total_por_edicion_400(
-    oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
-) -> None:
-    """El CHECK de la BD cubre alta+edición a la vez, pero el servicio valida antes de
-    llegar ahí para dar un error de dominio legible en vez de un IntegrityError crudo."""
-    oc = oc_svc.create(_oc_payload(cat, total_spots=10), VENTAS)
-    with pytest.raises(DomainError):
-        oc_svc.update(
-            oc.orden_id, OrdenClienteUpdate(cantidad_spots_bonificables=11), VENTAS
-        )
-
-
-def test_editar_oc_recalcula_solo_al_cambiar_spots_bonificables(
-    oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
-) -> None:
-    """Editar SOLO `cantidad_spots_bonificables` (sin tocar total_spots/precio_unitario)
-    debe recalcular igual — la condición de disparo incluye este campo por separado."""
-    oc = oc_svc.create(_oc_payload(cat, total_spots=100), VENTAS)
-    editada = oc_svc.update(
-        oc.orden_id, OrdenClienteUpdate(cantidad_spots_bonificables=20), VENTAS
-    )
-    assert editada.subtotal_spots_bonificables == Decimal("20000.00")
-    assert editada.subtotal == Decimal("80000.00")
-    assert editada.iva == Decimal("12800.00")
-    assert editada.total == Decimal("92800.00")
-    assert editada.total_spots == 100
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): las pruebas de
+# cálculo de tarifa/spots bonificables/subtotal/IVA/total sobre OrdenCliente
+# (`test_editar_oc_recalcula_totales`, `test_crear_oc_con_spots_bonificables_
+# calcula_sobre_lo_facturable`, `test_crear_oc_spots_bonificables_excede_total_400`,
+# `test_crear_oc_spots_bonificables_excede_total_por_edicion_400`,
+# `test_editar_oc_recalcula_solo_al_cambiar_spots_bonificables`) se quitan: esos campos
+# ya no se capturan/editan en OrdenCliente — ahora viven en OrdenEstacion (sección
+# "Tarifa de Venta por Estación" más abajo), donde está la cobertura equivalente.
 
 
 def test_editar_oc_con_campania_ya_pasada_no_se_bloquea(
@@ -672,8 +620,10 @@ def test_editar_oc_con_campania_ya_pasada_no_se_bloquea(
     obj.fecha_fin_campania = date.today() + timedelta(days=5)
     db.commit()
 
-    editada = oc_svc.update(oc.orden_id, OrdenClienteUpdate(total_spots=50), VENTAS)
-    assert editada.total_spots == 50
+    editada = oc_svc.update(
+        oc.orden_id, OrdenClienteUpdate(numero_orden_cliente="PO-OTRO"), VENTAS
+    )
+    assert editada.numero_orden_cliente == "PO-OTRO"
 
 
 def test_editar_oc_rechaza_cambiar_fecha_inicio_a_pasada(
@@ -879,8 +829,10 @@ def test_editar_oc_sin_tocar_fechas_no_exige_motivo(
     oc_svc: OrdenClienteService, cat: dict[str, uuid.UUID]
 ) -> None:
     oc = oc_svc.create(_oc_payload(cat), VENTAS)
-    editada = oc_svc.update(oc.orden_id, OrdenClienteUpdate(total_spots=75), VENTAS)
-    assert editada.total_spots == 75
+    editada = oc_svc.update(
+        oc.orden_id, OrdenClienteUpdate(numero_orden_cliente="PO-OTRO"), VENTAS
+    )
+    assert editada.numero_orden_cliente == "PO-OTRO"
 
 
 def test_editar_oc_congelada_409(
@@ -974,6 +926,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion=None,
         # Mismo rango relativo que la campaña de `_oc_payload` (hoy+30 .. hoy+57).
         dias=[
@@ -1069,9 +1022,12 @@ def test_crear_oe_con_hora_inicio_igual_a_hora_fin_no_falla(
 def test_crear_oe_precio_mayor_a_tarifa_cliente_se_rechaza(
     oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
 ) -> None:
-    """ADR-222 (petición del usuario, revierte ADR-101): `precio_spot` NO puede exceder
-    `precio_unitario` de la OC — se rechaza con un mensaje claro, no se deja guardar."""
-    oc = oc_svc.create(_oc_payload(cat), VENTAS)  # precio_unitario=1000.00
+    """ADR-222 (petición del usuario, revierte ADR-101): `precio_spot` (costo) NO puede
+    exceder `precio_unitario_cliente` (venta) de la misma OE — se rechaza con un mensaje
+    claro, no se deja guardar. Tarifa de Cliente por Estación (2026-12-21): la tarifa de
+    venta ya no vive en la OC, vive en esta misma OE (`_oe_payload` la fija en 1000.00
+    por default)."""
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
     with pytest.raises(DomainError):
         oe_svc.create(_oe_payload(cat, oc.orden_id, precio_spot=Decimal("1500.00")), VENTAS)
 
@@ -1079,9 +1035,9 @@ def test_crear_oe_precio_mayor_a_tarifa_cliente_se_rechaza(
 def test_crear_oe_precio_igual_a_tarifa_cliente_se_permite(
     oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
 ) -> None:
-    """Caso límite de ADR-222: igual a la tarifa de la OC SÍ se permite (pct_oir = 0.0) —
+    """Caso límite de ADR-222: igual a la tarifa de venta SÍ se permite (pct_oir = 0.0) —
     solo se rechaza si la EXCEDE, no si la iguala."""
-    oc = oc_svc.create(_oc_payload(cat), VENTAS)  # precio_unitario=1000.00
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
     oe = oe_svc.create(_oe_payload(cat, oc.orden_id, precio_spot=Decimal("1000.00")), VENTAS)
     assert oe.porcentaje_participacion_oir == Decimal("0.0")
 
@@ -1089,13 +1045,13 @@ def test_crear_oe_precio_igual_a_tarifa_cliente_se_permite(
 def test_crear_oe_tarifa_desproporcionada_se_rechaza(
     oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
 ) -> None:
-    """Bug reportado 2026-10-30: una tarifa muy por encima de la de la OC producía un
-    `porcentaje_participacion_oir` que desbordaba la columna `NUMERIC(5,2)` (±999.99) — en
-    SQL Server eso tronaba con un error crudo de BD que el front veía como "Network Error".
-    ADR-222 corrige esto de raíz: CUALQUIER exceso sobre la tarifa de la OC se rechaza
-    desde `_validar_tarifa_no_excede_oc`, mucho antes de llegar a calcular el % o escribir
-    en BD — ya no existe un "extremo tolerado"."""
-    oc = oc_svc.create(_oc_payload(cat), VENTAS)  # precio_unitario=1000.00
+    """Bug reportado 2026-10-30: una tarifa muy por encima de la tarifa de venta producía
+    un `porcentaje_participacion_oir` que desbordaba la columna `NUMERIC(5,2)` (±999.99) —
+    en SQL Server eso tronaba con un error crudo de BD que el front veía como "Network
+    Error". ADR-222 corrige esto de raíz: CUALQUIER exceso sobre la tarifa de venta se
+    rechaza desde `_validar_costo_no_excede_venta`, mucho antes de llegar a calcular el %
+    o escribir en BD — ya no existe un "extremo tolerado"."""
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
     with pytest.raises(DomainError):
         oe_svc.create(_oe_payload(cat, oc.orden_id, precio_spot=Decimal("100000.00")), VENTAS)
 
@@ -1103,8 +1059,8 @@ def test_crear_oe_tarifa_desproporcionada_se_rechaza(
 def test_editar_oe_tarifa_mayor_a_la_de_la_oc_se_rechaza(
     oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
 ) -> None:
-    """ADR-222: idem alta — editar para poner una tarifa mayor a la de la OC también se
-    rechaza (antes, bajo ADR-101, se permitía)."""
+    """ADR-222: idem alta — editar para poner una tarifa de costo mayor a la de venta de
+    la misma OE también se rechaza (antes, bajo ADR-101, se permitía)."""
     oc = oc_svc.create(_oc_payload(cat), VENTAS)
     oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
     with pytest.raises(DomainError):
@@ -1113,12 +1069,10 @@ def test_editar_oe_tarifa_mayor_a_la_de_la_oc_se_rechaza(
         )
 
 
-def test_crear_oe_excede_balance_de_spots_400(
-    oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
-) -> None:
-    oc = oc_svc.create(_oc_payload(cat, total_spots=15), VENTAS)
-    with pytest.raises(DomainError):
-        oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)  # 20 spots > 15
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21):
+# `test_crear_oe_excede_balance_de_spots_400` se quita — comparaba contra
+# `OrdenCliente.total_spots` como presupuesto CAPTURADO, que ya no existe (ahora es un
+# rollup, no un tope independiente). Ver "Decisión de diseño" del feature.
 
 
 # ── Spots bonificables de la OE (ADR-068) ─────────────────────────────────────
@@ -1144,6 +1098,59 @@ def test_crear_oe_spots_bonificables_excede_asignados_400(
     with pytest.raises(DomainError):
         # 20 spots asignados, 21 bonificables.
         oe_svc.create(_oe_payload(cat, oc.orden_id, cantidad_spots_bonificables=21), VENTAS)
+
+
+# ── Tarifa de Venta por Estación (petición del usuario, 2026-12-21) ───────────────
+def test_crear_oe_calcula_tarifa_venta_y_hace_rollup_en_la_oc(
+    oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
+) -> None:
+    """20 spots asignados a $1,000.00 de venta (default de `_oe_payload`), sin
+    bonificables al cliente: subtotal_venta=20000.00, iva_venta=3200.00,
+    total_venta=23200.00 — y la OC (que ya NO captura nada de esto) refleja el mismo
+    total como rollup (`recalcular_rollup_oc`)."""
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    assert oe.precio_unitario_cliente == Decimal("1000.00")
+    assert oe.subtotal_venta == Decimal("20000.00")
+    assert oe.iva_venta == Decimal("3200.00")
+    assert oe.total_venta == Decimal("23200.00")
+
+    oc_tras = oc_svc.get(oc.orden_id)
+    assert oc_tras.total_spots == 20
+    assert oc_tras.subtotal == Decimal("20000.00")
+    assert oc_tras.iva == Decimal("3200.00")
+    assert oc_tras.total == Decimal("23200.00")
+
+
+def test_crear_oe_spots_bonificables_cliente_reduce_subtotal_venta(
+    oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
+) -> None:
+    """20 asignados, 5 bonificables al cliente -> 15 facturables: subtotal_venta =
+    15*1000 = 15000.00 (antes hubiera sido 20000.00) — y el rollup de la OC lo refleja."""
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(
+        _oe_payload(cat, oc.orden_id, cantidad_spots_bonificables_cliente=5), VENTAS
+    )
+    assert oe.cantidad_spots_bonificables_cliente == 5
+    assert oe.subtotal_venta == Decimal("15000.00")
+    assert oe.iva_venta == Decimal("2400.00")
+    assert oe.total_venta == Decimal("17400.00")
+
+    oc_tras = oc_svc.get(oc.orden_id)
+    assert oc_tras.cantidad_spots_bonificables == 5
+    assert oc_tras.subtotal_spots_bonificables == Decimal("5000.00")
+    assert oc_tras.subtotal == Decimal("15000.00")
+
+
+def test_crear_oe_spots_bonificables_cliente_excede_asignados_400(
+    oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    with pytest.raises(DomainError):
+        # 20 spots asignados, 21 bonificables al cliente.
+        oe_svc.create(
+            _oe_payload(cat, oc.orden_id, cantidad_spots_bonificables_cliente=21), VENTAS
+        )
 
 
 def test_editar_oe_recalcula_al_cambiar_solo_spots_bonificables(
@@ -1251,26 +1258,9 @@ def test_editar_oe_rechaza_dia_fuera_de_campania(
         )
 
 
-def test_editar_oe_rechaza_exceder_balance_de_spots_de_la_oc(
-    oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService, cat: dict[str, uuid.UUID]
-) -> None:
-    oc = oc_svc.create(_oc_payload(cat, total_spots=25), VENTAS)
-    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)  # 20 de 25 ya asignados
-    with pytest.raises(DomainError):
-        oe_svc.update(
-            oe.orden_estacion_id,
-            OrdenEstacionUpdate(
-                dias=[
-                    OrdenEstacionDiaCreate(
-                        fecha_transmision=date.today() + timedelta(days=33),
-                        hora_inicio=time(7, 0),
-                        hora_fin=time(9, 0),
-                        spots_asignados=30,  # excede los 25 de la OC
-                    )
-                ]
-            ),
-            VENTAS,
-        )
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21):
+# `test_editar_oe_rechaza_exceder_balance_de_spots_de_la_oc` se quita por el mismo
+# motivo que `test_crear_oe_excede_balance_de_spots_400` (comentario arriba).
 
 
 def test_editar_oe_congelada_en_transmision_409(
@@ -1760,6 +1750,394 @@ def test_avanzar_reales_directo_desde_asignada_salta_2_2(
     # spots_programados): faltante calculado contra el ASIGNADO, no contra un
     # "programado" que en este flujo nunca se llegó a capturar.
     assert inc.diferencia_spots == -4  # 6 verificados vs 10 asignados
+
+
+# ── Pendientes 1812 (petición del usuario, 2026-12-23): reabrir Reales ────────────
+# "Avanzar a 2.3" dejaba la OE 'cerrada' de forma terminal. El usuario pidió poder
+# seguir editando la captura de Reales mientras la OrdenCliente padre NO esté
+# cerrada — solo al cerrar la ORDEN (no la OT) se vuelve de verdad definitivo.
+def test_avanzar_reales_reabre_oe_cerrada_actualiza_sin_duplicar(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+
+    cerrada = oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=6)
+            ],
+            notas_transmision="Primer corte.",
+        ),
+        VENTAS,
+    )
+    assert cerrada.estatus == EstatusOrdenEstacion.CERRADA
+    assert len(db.scalars(select(Verificacion)).all()) == 2
+    assert len(db.scalars(select(Incidencia)).all()) == 1
+
+    # Se reabre: la OC sigue sin cerrarse (quedó en 'en_verificacion', no es
+    # 'orden_cerrada'/'facturada'/'cobrada') — se corrige el spot verificado.
+    oc_tras = oc_svc.get(oc.orden_id)
+    assert oc_tras.estatus_orden == EstatusOrden.EN_VERIFICACION
+
+    reabierta = oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=7)
+            ],
+            notas_transmision="Corrección tras reabrir.",
+        ),
+        VENTAS,
+    )
+    assert reabierta.estatus == EstatusOrdenEstacion.CERRADA
+
+    # Sin duplicar: sigue habiendo una Verificacion por día (no una segunda) y una
+    # sola Incidencia (se ACTUALIZÓ, no se agregó otra).
+    verificaciones = db.scalars(select(Verificacion)).all()
+    assert len(verificaciones) == 2
+    verificacion_dia = next(v for v in verificaciones if v.orden_estacion_dia_id == primer_dia_id)
+    assert verificacion_dia.spots_verificados == 7
+
+    incidencias = db.scalars(select(Incidencia)).all()
+    assert len(incidencias) == 1
+    assert incidencias[0].diferencia_spots == -3  # 7 verificados vs 10 asignados
+    assert incidencias[0].resolucion == "pendiente"
+
+
+def test_avanzar_reales_reabre_conserva_resolucion_ya_dada_a_la_incidencia(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    """Si CxC/CxP ya resolvió la Incidencia (p.ej. 'descuento_afiliado'), reabrir y
+    corregir los spots NO debe resetearla a 'pendiente' — solo se actualizan los
+    números (spots/diferencia/monto), la resolución ya dada se conserva."""
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=6)
+            ],
+        ),
+        VENTAS,
+    )
+    incidencia = db.scalars(select(Incidencia)).one()
+    incidencia.resolucion = ResolucionIncidencia.DESCUENTO_AFILIADO.value
+    db.commit()
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=7)
+            ],
+        ),
+        VENTAS,
+    )
+
+    incidencias = db.scalars(select(Incidencia)).all()
+    assert len(incidencias) == 1
+    assert incidencias[0].diferencia_spots == -3
+    assert incidencias[0].resolucion == "descuento_afiliado"
+
+
+def test_avanzar_reales_reabre_quita_incidencia_si_ya_no_hay_diferencia(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=6)
+            ],
+        ),
+        VENTAS,
+    )
+    assert len(db.scalars(select(Incidencia)).all()) == 1
+
+    # Se corrige el spot verificado al asignado original (10) — ya no hay diferencia.
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(orden_estacion_dia_id=primer_dia_id, spots_verificados=10)
+            ],
+        ),
+        VENTAS,
+    )
+
+    assert len(db.scalars(select(Verificacion)).all()) == 2
+    assert db.scalars(select(Incidencia)).all() == []
+
+
+def test_avanzar_reales_bloqueado_si_la_orden_ya_esta_cerrada(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    oe_svc.avanzar_programados(oe.orden_estacion_id, OrdenEstacionProgramadosIn(), VENTAS)
+    oe_svc.avanzar_reales(oe.orden_estacion_id, OrdenEstacionRealesIn(), VENTAS)
+    oc_svc.cerrar(oc.orden_id, OrdenClienteCerrarIn(odc_cerrada_ref="odc.pdf"), VENTAS)
+
+    with pytest.raises(StateTransitionError):
+        oe_svc.avanzar_reales(oe.orden_estacion_id, OrdenEstacionRealesIn(), VENTAS)
+
+
+def test_avanzar_reales_mover_fecha_a_una_que_ya_ocupa_otro_dia_400_no_truena(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    """Corrige un bug real (petición del usuario, con captura del error): mover un día a
+    una fecha+hora que YA ocupa otro día de la misma OE violaba
+    `uq_orden_estacion_dia_oe_fecha_hora` sin validar antes — IntegrityError/500 crudo en
+    vez de un 400 claro. `_oe_payload` crea 2 días, ambos a las 7:00 (hoy+32 y hoy+39)."""
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    segundo_dia_fecha = date.today() + timedelta(days=39)
+
+    with pytest.raises(DomainError):
+        oe_svc.avanzar_reales(
+            oe.orden_estacion_id,
+            OrdenEstacionRealesIn(
+                dias=[
+                    OrdenEstacionDiaRealIn(
+                        orden_estacion_dia_id=primer_dia_id,
+                        spots_verificados=10,
+                        fecha_transmision_real=segundo_dia_fecha,
+                    )
+                ],
+            ),
+            VENTAS,
+        )
+
+    # Nada quedó a medias — ni la OE avanzó ni se generó ninguna Verificacion.
+    assert oe_svc.get(oe.orden_estacion_id).estatus == EstatusOrdenEstacion.ASIGNADA
+    assert db.scalars(select(Verificacion)).all() == []
+
+
+def test_avanzar_reales_mover_fecha_sin_choque_audita_y_se_refleja_en_historial(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    fecha_real = date.today() + timedelta(days=33)  # libre, sin choque
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=primer_dia_id,
+                    spots_verificados=10,
+                    fecha_transmision_real=fecha_real,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    dia = next(
+        d for d in oe_svc.dias(oe.orden_estacion_id) if d.orden_estacion_dia_id == primer_dia_id
+    )
+    assert dia.fecha_transmision == fecha_real
+
+    log = (
+        db.query(LogCambioParametro)
+        .filter_by(
+            entidad="OrdenEstacion",
+            entidad_id=str(oe.orden_estacion_id),
+            campo="fecha_transmision_real",
+        )
+        .one()
+    )
+    assert log.valor_nuevo == str(fecha_real)
+
+
+def test_avanzar_reales_mover_horario_a_uno_que_ya_ocupa_otro_dia_de_la_misma_fecha_400(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    """Corrige un bug real (petición del usuario, con captura del PDF): el campo
+    "Horario" de un día existente en "Capturar Reales" se veía editable pero nunca se
+    mandaba al backend — ahora sí se persiste, con la misma validación de choque que ya
+    tiene mover la fecha."""
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(
+        _oe_payload(
+            cat,
+            oc.orden_id,
+            dias=[
+                OrdenEstacionDiaCreate(
+                    fecha_transmision=date.today() + timedelta(days=32),
+                    hora_inicio=time(7, 0),
+                    hora_fin=time(9, 0),
+                    spots_asignados=5,
+                ),
+                OrdenEstacionDiaCreate(
+                    fecha_transmision=date.today() + timedelta(days=32),
+                    hora_inicio=time(11, 0),
+                    hora_fin=time(13, 0),
+                    spots_asignados=5,
+                ),
+            ],
+        ),
+        VENTAS,
+    )
+    dias = oe_svc.dias(oe.orden_estacion_id)
+    primer_dia_id = next(d.orden_estacion_dia_id for d in dias if d.hora_inicio == time(7, 0))
+
+    with pytest.raises(DomainError):
+        oe_svc.avanzar_reales(
+            oe.orden_estacion_id,
+            OrdenEstacionRealesIn(
+                dias=[
+                    OrdenEstacionDiaRealIn(
+                        orden_estacion_dia_id=primer_dia_id,
+                        spots_verificados=5,
+                        hora_transmision_real=time(11, 0),
+                    )
+                ],
+            ),
+            VENTAS,
+        )
+    assert db.scalars(select(Verificacion)).all() == []
+
+
+def test_avanzar_reales_mover_horario_sin_choque_persiste_y_audita(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    hora_real = time(7, 0, 5)  # mismo minuto, con segundos — libre, sin choque
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=primer_dia_id,
+                    spots_verificados=10,
+                    hora_transmision_real=hora_real,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    dia = next(
+        d for d in oe_svc.dias(oe.orden_estacion_id) if d.orden_estacion_dia_id == primer_dia_id
+    )
+    assert dia.hora_inicio == hora_real
+    assert dia.hora_fin == hora_real  # ADR-196: un solo punto en el tiempo, no un rango
+
+    log = (
+        db.query(LogCambioParametro)
+        .filter_by(
+            entidad="OrdenEstacion",
+            entidad_id=str(oe.orden_estacion_id),
+            campo="hora_transmision_real",
+        )
+        .one()
+    )
+    assert log.valor_nuevo == str(hora_real)
+
+
+def test_avanzar_reales_mover_fecha_y_horario_juntos_a_una_combinacion_libre(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    """Mover la fecha al día del otro spot (hoy+39) Y el horario a uno libre en esa
+    fecha, en la MISMA captura — cada cambio por separado podría parecer sospechoso
+    (la fecha "choca" con el otro día si se evaluara antes de mover también el horario),
+    pero la combinación FINAL (hoy+39, 09:00) no choca con nada."""
+    oc = oc_svc.create(_oc_payload(cat, total_spots=20), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    primer_dia_id = next(
+        d.orden_estacion_dia_id
+        for d in oe_svc.dias(oe.orden_estacion_id)
+        if d.fecha_transmision == date.today() + timedelta(days=32)
+    )
+    nueva_fecha = date.today() + timedelta(days=39)
+    nueva_hora = time(9, 0)
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=primer_dia_id,
+                    spots_verificados=10,
+                    fecha_transmision_real=nueva_fecha,
+                    hora_transmision_real=nueva_hora,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    dia = next(
+        d for d in oe_svc.dias(oe.orden_estacion_id) if d.orden_estacion_dia_id == primer_dia_id
+    )
+    assert dia.fecha_transmision == nueva_fecha
+    assert dia.hora_inicio == nueva_hora
 
 
 def test_avanzar_reales_con_2_spots_misma_fecha_no_se_pisan(

@@ -66,12 +66,14 @@ import { DateInput, SavingOverlay } from "@/shared/ui";
 
 import {
   eliminarLayoutRealOrdenEstacionApi,
+  listarAudiosOrdenEstacionApi,
   listarEvidenciasOrdenEstacionApi,
   listarFormatosRealesClienteOrdenEstacionApi,
   listarFormatosRealesOrdenEstacionApi,
   listarLayoutRealesOrdenEstacionApi,
 } from "../../adapters/escrituraApi";
 import {
+  ordenEstacionAudioFromApi,
   ordenEstacionEvidenciaFromApi,
   ordenEstacionFormatoRealClienteFromApi,
   ordenEstacionFormatoRealFromApi,
@@ -85,6 +87,7 @@ import type {
   LayoutRealNuevo,
   OrdenCliente,
   OrdenEstacion,
+  OrdenEstacionAudio,
   OrdenEstacionEvidencia,
   OrdenEstacionFormatoReal,
   OrdenEstacionFormatoRealCliente,
@@ -99,8 +102,30 @@ import { FormatoRealesCliente } from "./FormatoRealesCliente";
 type Draft = PeriodoTransmisionRow & { editing: boolean };
 type DiaNuevoDraft = LayoutRealNuevo & { editing: boolean };
 
-function distinto(a: PeriodoTransmisionRow, b: PeriodoTransmisionRow): boolean {
-  return a.hora_inicio !== b.hora_inicio || a.hora_termino !== b.hora_termino || a.spots_diarios !== b.spots_diarios;
+// Siempre se llama (programado, candidato) — ese orden importa para "Versión del
+// material" (Pendientes 1812): el candidato trae `orden_estacion_audio_id_real` (lo que
+// de verdad se capturó), que se compara contra el `orden_estacion_audio_id` PROGRAMADO
+// del otro lado, no contra el mismo campo (ninguno de los dos trae `_real` seteado).
+function distinto(programado: PeriodoTransmisionRow, candidato: PeriodoTransmisionRow): boolean {
+  return (
+    programado.fecha !== candidato.fecha ||
+    programado.hora_inicio !== candidato.hora_inicio ||
+    programado.hora_termino !== candidato.hora_termino ||
+    programado.spots_diarios !== candidato.spots_diarios ||
+    (candidato.orden_estacion_audio_id_real != null &&
+      candidato.orden_estacion_audio_id_real !== (programado.orden_estacion_audio_id ?? null))
+  );
+}
+
+// Pendientes 1812 (petición del usuario, 2026-12-23): un horario programado
+// capturado sin segundos ("HH:MM", por ejemplo desde "Generar días desde
+// calendario") llega aquí incompleto. Se completa con ":00" tanto para el
+// input editable (`step="1"` solo muestra segundos editables si el valor YA
+// trae "HH:MM:SS") como para la columna de solo lectura de esta tabla, para
+// que los segundos se vean desde que se despliega la pantalla, no solo al
+// editar.
+function conSegundos(hora: string): string {
+  return hora.length === 5 ? `${hora}:00` : hora;
 }
 
 // ADR-247 (petición del usuario): la hora real de una fila se marca "fuera de horario"
@@ -211,6 +236,26 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
   // `spots=0` — se siguen viendo en la tabla, con su incidencia de faltante marcada.
   const [layoutCargado, setLayoutCargado] = useState(false);
 
+  // Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" — lista
+  // de "Material a Transmitir" de esta OE, para el selector de cada fila (mismo criterio
+  // que Evidencias/Formato de Horarios Reales, abajo).
+  const [audios, setAudios] = useState<OrdenEstacionAudio[]>([]);
+  useEffect(() => {
+    let cancelado = false;
+    listarAudiosOrdenEstacionApi(oe.id).then((dtos) => {
+      if (!cancelado) setAudios(dtos.map(ordenEstacionAudioFromApi));
+    });
+    return () => {
+      cancelado = true;
+    };
+  }, [oe.id]);
+  const audioDefaultId = audios.find((a) => a.orden === 0)?.id ?? null;
+  const nombreAudio = (id: string | null | undefined): string => {
+    const real = id ?? audioDefaultId;
+    if (!real) return "— Sin material —";
+    return audios.find((a) => a.id === real)?.nombre_archivo ?? "—";
+  };
+
   // ADR-119: "Evidencias de lo Transmitido" — requiere el `orden_estacion_id` real de
   // esta OE (siempre lo hay: `RealesForm` solo se abre sobre una OE ya guardada).
   const [evidencias, setEvidencias] = useState<OrdenEstacionEvidencia[]>([]);
@@ -310,7 +355,7 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
     setOverrides((prev) => {
       const draft = prev[diaId];
       if (!draft) return prev;
-      if (!distinto(draft, programado)) {
+      if (!distinto(programado, draft)) {
         const copia = { ...prev };
         delete copia[diaId];
         return copia;
@@ -444,6 +489,7 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
         hora_termino: o.hora_termino,
         spots_diarios: o.spots_diarios,
         orden_estacion_dia_id: o.orden_estacion_dia_id,
+        orden_estacion_audio_id_real: o.orden_estacion_audio_id_real,
       }));
     onAvanzar(horariosReales, {
       notasTransmision: notas.trim() || null,
@@ -475,13 +521,18 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
           <table className="cat-table" style={{ fontSize: 12, width: "100%", tableLayout: "fixed" }}>
             <thead>
               <tr>
-                <th className="td-center" style={{ width: "15%" }}>Día</th>
-                <th className="td-center" style={{ width: "17%" }}>Fecha</th>
+                <th className="td-center" style={{ width: "10%" }}>Día</th>
+                <th className="td-center" style={{ width: "13%" }}>Fecha</th>
                 {/* ADR-247 (petición del usuario): angostada — solo necesita un valor
-                    (HH:MM:SS), no un rango. */}
-                <th className="td-center" style={{ width: "17%" }}>Horario de transmisión</th>
-                <th className="td-center" style={{ width: "26%" }}>Resultado</th>
-                <th style={{ width: "25%" }} />
+                    (HH:MM:SS), no un rango. Pendientes 1812 (petición del usuario,
+                    2026-12-23): etiqueta abreviada — "Horario de transmisión" no cabía
+                    en el 13% y se veía cortado. */}
+                <th className="td-center" style={{ width: "13%" }}>Horario</th>
+                {/* Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del
+                    material" — qué audio de verdad se transmitió este día. */}
+                <th className="td-center" style={{ width: "19%" }}>Versión del material</th>
+                <th className="td-center" style={{ width: "22%" }}>Resultado</th>
+                <th style={{ width: "23%" }} />
               </tr>
             </thead>
             <tbody>
@@ -498,21 +549,39 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                   // excluyentes entre sí. Ver `horaFueraDeVentana` (solo informativo).
                   const ventana = ventanaDelDia(oe, row.fecha);
                   const horaFuera = modificado && !!ventana && horaFueraDeVentana(fila.hora_inicio, ventana);
+                  // Pendientes 1812: "Diferencia en material" — solo tiene sentido
+                  // comparar cuando de verdad se capturó una versión real distinta.
+                  const difMaterial =
+                    modificado &&
+                    fila.orden_estacion_audio_id_real != null &&
+                    fila.orden_estacion_audio_id_real !== (programado.orden_estacion_audio_id ?? null);
+                  // Pendientes 1812 (petición del usuario, 2026-12-23): "cambio de fecha"
+                  // — mismo criterio que "dif. material", pero en la columna Resultado
+                  // (antes esta fila se veía "en blanco" ahí cuando el único cambio real
+                  // era la fecha, sin spots ni horario fuera de ventana).
+                  const difFecha = modificado && fila.fecha !== programado.fecha;
 
                   return (
                     <tr key={diaId} style={modificado ? { background: "var(--amber-bg)" } : undefined}>
                       <td className="td-2 td-center" style={{ fontSize: 11 }}>
                         {diaDeSemana(row.fecha)}
                       </td>
-                      <td className="td-mono td-center">{fmtFecha(row.fecha)}</td>
                       {ov?.editing ? (
                         <>
                           <td>
+                            <DateInput
+                              style={{ marginBottom: 0 }}
+                              value={fila.fecha}
+                              onChange={(v) => actualizarDraft(diaId, { fecha: v })}
+                            />
+                          </td>
+                          <td>
                             <input
                               type="time"
+                              step="1"
                               className="fi"
                               style={{ marginBottom: 0 }}
-                              value={fila.hora_inicio}
+                              value={conSegundos(fila.hora_inicio)}
                               onChange={(e) =>
                                 actualizarDraft(diaId, {
                                   hora_inicio: e.target.value,
@@ -520,6 +589,23 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                                 })
                               }
                             />
+                          </td>
+                          <td>
+                            <select
+                              className="fi"
+                              style={{ marginBottom: 0 }}
+                              value={fila.orden_estacion_audio_id_real ?? fila.orden_estacion_audio_id ?? audioDefaultId ?? ""}
+                              onChange={(e) =>
+                                actualizarDraft(diaId, { orden_estacion_audio_id_real: e.target.value || null })
+                              }
+                            >
+                              {audios.length === 0 && <option value="">— Sin material —</option>}
+                              {audios.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.nombre_archivo}
+                                </option>
+                              ))}
+                            </select>
                           </td>
                           <td className="td-center">—</td>
                           <td>
@@ -530,7 +616,16 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                         </>
                       ) : (
                         <>
-                          <td className="td-mono td-center">{fila.hora_inicio}</td>
+                          <td className="td-mono td-center">{fmtFecha(fila.fecha)}</td>
+                          <td className="td-mono td-center">{conSegundos(fila.hora_inicio)}</td>
+                          <td style={{ fontSize: 11 }}>
+                            {nombreAudio(fila.orden_estacion_audio_id_real ?? fila.orden_estacion_audio_id)}
+                            {difMaterial && (
+                              <div>
+                                <span className="badge b-amber">dif. material</span>
+                              </div>
+                            )}
+                          </td>
                           <td className="td-center">
                             {!modificado ? (
                               <span style={{ fontSize: 11, color: "var(--green-text)" }}>sin cambio</span>
@@ -539,6 +634,7 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                                 {diff > 0 && <span className="badge b-teal">+{diff} bonif.</span>}
                                 {diff < 0 && <span className="badge b-red">{diff} desc.</span>}
                                 {horaFuera && <span className="badge b-amber">fuera de horario</span>}
+                                {difFecha && <span className="badge b-amber">cambio de fecha</span>}
                               </div>
                             )}
                           </td>
@@ -577,21 +673,33 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                   const diff = modificado ? ov.spots_diarios - programado.spots_diarios : 0;
                   const ventana = ventanaDelDia(oe, original.fecha);
                   const horaFuera = modificado && !!ventana && horaFueraDeVentana(ov.hora_inicio, ventana);
+                  const difMaterial =
+                    modificado &&
+                    ov.orden_estacion_audio_id_real != null &&
+                    ov.orden_estacion_audio_id_real !== (programado.orden_estacion_audio_id ?? null);
+                  const difFecha = modificado && ov.fecha !== programado.fecha;
 
                   return (
                     <tr key={diaId} style={{ background: "var(--amber-bg)" }}>
                       <td className="td-2 td-center" style={{ fontSize: 11 }}>
                         {diaDeSemana(ov.fecha)}
                       </td>
-                      <td className="td-mono td-center">{fmtFecha(ov.fecha)}</td>
                       {ov.editing ? (
                         <>
                           <td>
+                            <DateInput
+                              style={{ marginBottom: 0 }}
+                              value={ov.fecha}
+                              onChange={(v) => actualizarDraft(diaId, { fecha: v })}
+                            />
+                          </td>
+                          <td>
                             <input
                               type="time"
+                              step="1"
                               className="fi"
                               style={{ marginBottom: 0 }}
-                              value={ov.hora_inicio}
+                              value={conSegundos(ov.hora_inicio)}
                               onChange={(e) =>
                                 actualizarDraft(diaId, {
                                   hora_inicio: e.target.value,
@@ -599,6 +707,23 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                                 })
                               }
                             />
+                          </td>
+                          <td>
+                            <select
+                              className="fi"
+                              style={{ marginBottom: 0 }}
+                              value={ov.orden_estacion_audio_id_real ?? ov.orden_estacion_audio_id ?? audioDefaultId ?? ""}
+                              onChange={(e) =>
+                                actualizarDraft(diaId, { orden_estacion_audio_id_real: e.target.value || null })
+                              }
+                            >
+                              {audios.length === 0 && <option value="">— Sin material —</option>}
+                              {audios.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.nombre_archivo}
+                                </option>
+                              ))}
+                            </select>
                           </td>
                           <td className="td-center">—</td>
                           <td>
@@ -609,7 +734,16 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                         </>
                       ) : (
                         <>
-                          <td className="td-mono td-center">{ov.hora_inicio}</td>
+                          <td className="td-mono td-center">{fmtFecha(ov.fecha)}</td>
+                          <td className="td-mono td-center">{conSegundos(ov.hora_inicio)}</td>
+                          <td style={{ fontSize: 11 }}>
+                            {nombreAudio(ov.orden_estacion_audio_id_real ?? ov.orden_estacion_audio_id)}
+                            {difMaterial && (
+                              <div>
+                                <span className="badge b-amber">dif. material</span>
+                              </div>
+                            )}
+                          </td>
                           <td className="td-center">
                             {!modificado ? (
                               <span style={{ fontSize: 11, color: "var(--green-text)" }}>sin cambio</span>
@@ -618,6 +752,7 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                                 {diff > 0 && <span className="badge b-teal">+{diff} bonif.</span>}
                                 {diff < 0 && <span className="badge b-red">{diff} desc.</span>}
                                 {horaFuera && <span className="badge b-amber">fuera de horario</span>}
+                                {difFecha && <span className="badge b-amber">cambio de fecha</span>}
                               </div>
                             )}
                           </td>
@@ -667,12 +802,16 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                           <td>
                             <input
                               type="time"
+                              step="1"
                               className="fi"
                               style={{ marginBottom: 0 }}
-                              value={d.hora}
+                              value={conSegundos(d.hora)}
                               onChange={(e) => actualizarDraftNuevo(i, { hora: e.target.value })}
                             />
                           </td>
+                          {/* Pendientes 1812: un día nuevo del layout no tiene "programado"
+                              contra qué comparar material — sin selector aquí, a propósito. */}
+                          <td className="td-center">—</td>
                           <td className="td-center">—</td>
                           <td>
                             <button type="button" className="btn btn-xs btn-teal" onClick={() => cerrarEdicionNuevo(i)}>
@@ -683,7 +822,8 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                       ) : (
                         <>
                           <td className="td-mono td-center">{fmtFecha(d.fecha)}</td>
-                          <td className="td-mono td-center">{d.hora}</td>
+                          <td className="td-mono td-center">{conSegundos(d.hora)}</td>
+                          <td className="td-center">—</td>
                           <td className="td-center">
                             <span className="badge b-purple">Nuevo</span>
                             {motivoInvalido && (

@@ -47,7 +47,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
 from sqlalchemy import (
     CheckConstraint,
@@ -65,6 +65,13 @@ from app.core.config import settings
 from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import DomainError, NotFoundError, PermissionDeniedError, StateTransitionError
 from app.core.security import Area, CurrentUser, requiere_permiso
+from app.integrations.almacenamiento import get_almacenamiento
+from app.integrations.almacenamiento.documentos import (
+    EXTENSIONES_PELIGROSAS,
+    content_type_de_extension,
+    leer_adjunto_libre,
+)
+from app.integrations.almacenamiento.port import AlmacenamientoPort
 from app.modules.catalogos.agencia import Agencia
 from app.modules.catalogos.anunciante import Anunciante, Marca
 from app.modules.catalogos.categoria import Categoria
@@ -170,7 +177,12 @@ class OrdenCliente(Base):
         # `orden_estacion` (rango del %) en la MISMA migración. Sistema financiero: nada
         # impedía un precio_unitario negativo ni un total en cero/negativo.
         CheckConstraint("precio_unitario >= 0", name="ck_orden_cliente_precio_unitario"),
-        CheckConstraint("total_spots > 0", name="ck_orden_cliente_total_spots"),
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `total_spots`
+        # (y el resto de los montos de abajo) ya NO se capturan aquí — son un ROLLUP de
+        # las OrdenEstacion hijas (ver `recalcular_rollup_oc`). Una OC recién creada, sin
+        # ninguna OE todavía, legítimamente tiene total_spots=0 — el CHECK se relaja de
+        # `> 0` a `>= 0`.
+        CheckConstraint("total_spots >= 0", name="ck_orden_cliente_total_spots"),
         # Extensión aditiva: spots bonificables (ADR-067) — se siguen transmitiendo y
         # asignando a estaciones igual que cualquier spot (no tocan `total_spots` ni
         # `OrdenEstacion`); solo dejan de cobrarse al cliente. No pueden ser más que el
@@ -267,26 +279,38 @@ class OrdenCliente(Base):
     # dejarlos sin capturar (p.ej. Mención, cuyo catálogo solo tiene "sin resultado").
     producto_tarifa: Mapped[str | None] = mapped_column(Unicode(60), default=None)
     duracion_spot: Mapped[str | None] = mapped_column(Unicode(60), default=None)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `precio_unitario`
+    # deja de capturarse — la tarifa de venta ahora es por estación
+    # (`OrdenEstacion.precio_unitario_cliente`). Esta columna queda CONGELADA en 0 al
+    # crear la orden (ya no hay un solo precio que tenga sentido mostrar aquí); nada la
+    # vuelve a tocar después.
     precio_unitario: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    # CALCULADO — rollup de `OrdenEstacion` hijas no canceladas (antes se capturaba
+    # aquí; ver `recalcular_rollup_oc`, llamado desde `OrdenEstacionService` tras
+    # alta/edición de cualquier OE de esta orden).
     total_spots: Mapped[int] = mapped_column()
-    # Extensión aditiva (ADR-067): spots que se transmiten normalmente (siguen contando
-    # en `total_spots` y en la asignación a `OrdenEstacion`) pero no se le cobran al
-    # cliente. `subtotal_spots_bonificables` es CALCULADO
-    # (`cantidad_spots_bonificables * precio_unitario`), igual criterio que `subtotal`
-    # de abajo: nunca lo captura el cliente, lo persiste el servicio.
+    # CALCULADO — rollup de `OrdenEstacion.cantidad_spots_bonificables_cliente`.
+    # `subtotal_spots_bonificables` = rollup de (bonificables_cliente * precio_unitario_
+    # cliente) por OE. Ambos nunca los captura el cliente, los persiste el servicio.
     cantidad_spots_bonificables: Mapped[int] = mapped_column(default=0)
     subtotal_spots_bonificables: Mapped[Decimal] = mapped_column(
         Numeric(14, 2), default=Decimal("0")
     )
-    # Calculados (spec + ADR-067): spots_facturables = total_spots - cantidad_spots_bonificables;
-    # subtotal = spots_facturables * precio_unitario; iva = subtotal * IVA_RATE;
-    # total = subtotal + iva. Persistidos por el servicio, nunca aceptados del cliente.
+    # CALCULADOS — rollup de `OrdenEstacion.subtotal_venta/iva_venta/total_venta` de las
+    # OE no canceladas de esta orden. Persistidos por el servicio, nunca aceptados del
+    # cliente.
     subtotal: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     iva: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     total: Mapped[Decimal] = mapped_column(Numeric(14, 2))
 
-    observaciones_predefinidas: Mapped[str | None] = mapped_column(texto_largo(), default=None)
-    observaciones_libres: Mapped[str | None] = mapped_column(texto_largo(), default=None)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): el combo
+    # "Observación predefinida" (`observaciones_predefinidas`) desaparece — era texto
+    # libre sin catálogo real detrás (ver docstring de ADR en el módulo), no aportaba
+    # nada que `notas_facturacion` no cubra. `observaciones_libres` se renombra a
+    # `notas_facturacion`: cambia de propósito (deja de ser una nota interna de la orden
+    # y pasa a ser la nota que ve Facturación al preparar el CFDI) y de pantalla (se
+    # captura en el Cierre, no en la captura/edición normal de la orden).
+    notas_facturacion: Mapped[str | None] = mapped_column(texto_largo(), default=None)
 
     # Indexado: filtro real de `OrdenClienteRepository._apply_filters` (pantallas de lista).
     estatus_orden: Mapped[str] = mapped_column(
@@ -327,6 +351,39 @@ class OrdenCliente(Base):
     cierre_sin_odc_cerrada: Mapped[bool] = mapped_column(default=False)
     cierre_sin_carta_conciliacion: Mapped[bool] = mapped_column(default=False)
     fecha_cierre: Mapped[date | None] = mapped_column(fecha_sql(), default=None)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): checkbox del
+    # Cierre — si la factura se emite "por conducto de" la agencia de esta orden.
+    # Facturación lee esta bandera para agregar la nota correspondiente en
+    # `observaciones_adicionales` de la FacturaCliente; aquí solo se persiste la
+    # decisión capturada en el Cierre, no se construye ningún texto.
+    facturacion_por_conducto_agencia: Mapped[bool] = mapped_column(default=False)
+
+
+# ── Documentos adicionales del Cierre (petición del usuario, 2026-12-21) ───────────────
+class OrdenClienteDocumento(Base):
+    """Archivo adicional subido en el Cierre de la orden (cualquier formato salvo
+    ejecutables/scripts, mismo criterio que "Material a Transmitir" —
+    `leer_adjunto_libre`/`EXTENSIONES_PELIGROSAS`). Lista plana (sin concepto de
+    "default" ni orden de reproducción, a diferencia de `OrdenEstacionAudio`): altas/bajas
+    van por endpoints dedicados (`POST`/`GET`/`DELETE /clientes/{id}/documentos`), no por
+    `cerrar()`/`update()` — igual criterio que `OrdenEstacionEvidencia`."""
+
+    __tablename__ = "orden_cliente_documento"
+
+    orden_cliente_documento_id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, default=uuid4
+    )
+    orden_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey(
+            "orden_cliente.orden_id",
+            name="fk_orden_cliente_documento_orden_cliente",
+            ondelete="NO ACTION",
+        ),
+        index=True,
+    )
+    ref: Mapped[str] = mapped_column(Unicode(500))
+    nombre_archivo: Mapped[str] = mapped_column(Unicode(150))
+    created_at: Mapped[datetime] = mapped_column(datetime2(), default=datetime.now)
 
 
 # ── Schemas de lectura (Tanda 3 — API de lectura; Create/Update llegan en Tanda 5) ────
@@ -366,8 +423,7 @@ class OrdenClienteRead(BaseModel):
     subtotal: Decimal
     iva: Decimal
     total: Decimal
-    observaciones_predefinidas: str | None = None
-    observaciones_libres: str | None = None
+    notas_facturacion: str | None = None
     estatus_orden: EstatusOrden
     estatus_pago_afiliado: EstatusPago
     estatus_pago_agencia: EstatusPago
@@ -383,6 +439,7 @@ class OrdenClienteRead(BaseModel):
     cierre_sin_odc_cerrada: bool
     cierre_sin_carta_conciliacion: bool
     fecha_cierre: date | None = None
+    facturacion_por_conducto_agencia: bool = False
     #: ADR-285 (petición del usuario): cuántas `OrdenEstacion` tiene esta orden (columna
     #: "OT" de la lista) — se resuelve en el servicio, en lote por página, NUNCA trayendo
     #: las OE completas solo para contarlas (mismo patrón que `ordenes_asignadas` en
@@ -457,12 +514,10 @@ class OrdenClienteCreate(BaseModel):
     # (ADR-166) aquí SÍ se puede dejar sin capturar una duración real.
     producto_tarifa: str = Field(min_length=1, max_length=60)
     duracion_spot: str | None = Field(default=None, max_length=60)
-    precio_unitario: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
-    total_spots: int = Field(gt=0)
-    # Extensión aditiva (ADR-067): se valida contra `total_spots` en el servicio, no
-    # aquí — a nivel de schema no se conocen todavía los dos valores juntos si alguno
-    # cambia por separado en la edición.
-    cantidad_spots_bonificables: int = Field(default=0, ge=0)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `precio_unitario`/
+    # `total_spots`/`cantidad_spots_bonificables` dejan de capturarse aquí — se mueven a
+    # `OrdenEstacionCreate` (tarifa de venta por estación). El servicio los deja en 0 al
+    # crear; se recalculan como rollup en cuanto se da de alta la primera OrdenEstacion.
     # PARÁMETROS SENSIBLES (snapshot, ADR-029): captura inicial libre por Ventas — no es
     # "cambio" (no requiere motivo); editarlos DESPUÉS sí lo es (ver
     # `OrdenClienteComisionesUpdate`, Dirección/Admin únicamente).
@@ -475,8 +530,7 @@ class OrdenClienteCreate(BaseModel):
     porcentaje_comision_agencia_snap: Decimal | None = Field(
         default=None, ge=0, le=100, max_digits=5, decimal_places=2
     )
-    observaciones_predefinidas: str | None = Field(default=None, max_length=1000)
-    observaciones_libres: str | None = Field(default=None, max_length=1000)
+    notas_facturacion: str | None = Field(default=None, max_length=1000)
     # ADR-249 (petición del usuario, reversa puntual de ADR-029): transitorio — nunca
     # llega a la BD (se descarta en `create()`). El servicio solo lo exige si algún % de
     # comisión capturado diverge del sugerido del catálogo (mismo criterio que el badge
@@ -529,11 +583,9 @@ class OrdenClienteUpdate(BaseModel):
     fecha_fin_campania: date | None = None
     producto_tarifa: str | None = Field(default=None, max_length=60)
     duracion_spot: str | None = Field(default=None, max_length=60)
-    precio_unitario: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
-    total_spots: int | None = Field(default=None, gt=0)
-    cantidad_spots_bonificables: int | None = Field(default=None, ge=0)
-    observaciones_predefinidas: str | None = Field(default=None, max_length=1000)
-    observaciones_libres: str | None = Field(default=None, max_length=1000)
+    # Tarifa de Cliente por Estación: ver comentario de `OrdenClienteCreate` — ya no se
+    # editan aquí, viven en `OrdenEstacionUpdate`.
+    notas_facturacion: str | None = Field(default=None, max_length=1000)
     motivo_cambio_fecha: str | None = Field(default=None, max_length=500)
 
 
@@ -563,6 +615,22 @@ class OrdenClienteCerrarIn(BaseModel):
 
     odc_cerrada_ref: str | None = Field(default=None, max_length=500)
     carta_conciliacion_ref: str | None = Field(default=None, max_length=500)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): la nota que ve
+    # Facturación al preparar el CFDI se captura aquí, en el cierre — ya no en la
+    # captura/edición normal de la orden (ver `OrdenCliente.notas_facturacion`).
+    notas_facturacion: str | None = Field(default=None, max_length=1000)
+    # Checkbox del Cierre — Facturación agrega "Por conducto de <agencia>" en
+    # `observaciones_adicionales` cuando viene en `True` (requiere `agencia_id`).
+    facturacion_por_conducto_agencia: bool = False
+
+
+class OrdenClienteDocumentoRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    orden_cliente_documento_id: uuid.UUID
+    orden_id: uuid.UUID
+    nombre_archivo: str
+    created_at: datetime
 
 
 # ── Repositorio ───────────────────────────────────────────────────────────────
@@ -628,6 +696,16 @@ class OrdenClienteRepository(BaseRepository[OrdenCliente]):
             )
         return stmt
 
+    def listar_documentos(self, orden_id: uuid.UUID) -> Sequence[OrdenClienteDocumento]:
+        return (
+            self.db.scalars(
+                select(OrdenClienteDocumento)
+                .where(OrdenClienteDocumento.orden_id == orden_id)
+                .order_by(OrdenClienteDocumento.created_at)
+            )
+            .all()
+        )
+
 
 # ADR-237 (petición del usuario): formato nuevo `OS-AAAA-MM-######` (antes `OC-AAAA-####`).
 # El viejo (`_FOLIO_RE_VIEJO`) NO se vuelve a generar, pero sigue haciendo falta para
@@ -636,6 +714,79 @@ class OrdenClienteRepository(BaseRepository[OrdenCliente]):
 # considerar AMBOS formatos o el consecutivo se reiniciaría de golpe.
 _FOLIO_RE_NUEVO = re.compile(r"^OS-\d{4}-\d{2}-(\d+)$")
 _FOLIO_RE_VIEJO = re.compile(r"^OC-\d{4}-(\d+)$")
+
+
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `total_spots`/
+# `cantidad_spots_bonificables`/`subtotal_spots_bonificables`/`subtotal`/`iva`/`total` de
+# OrdenCliente dejaron de capturarse — ahora son un ROLLUP de sus `OrdenEstacion` hijas NO
+# canceladas. Función de módulo (no método del servicio) para que
+# `OrdenEstacionService.create()`/`update()` la llamen sin tener que instanciar
+# `OrdenClienteService` — mismo criterio que ya usan los imports diferidos entre ambos
+# archivos para evitar el ciclo.
+def recalcular_rollup_oc(db: Session, orden_id: uuid.UUID) -> None:
+    """Agregados por SQL (no un loop en Python con una subconsulta por OE): una orden
+    con muchas estaciones no debe pagar O(n) consultas extra cada vez que se da de alta
+    una OE más.
+
+    La sesión corre con `autoflush=False` (`app/core/db.py`) — las consultas de abajo
+    van directo a la BD, así que un `OrdenEstacion`/`OrdenEstacionDia` recién agregado
+    en la misma transacción (`db.add(...)` sin flush explícito, p.ej. el loop de días
+    de `create()`) no sería visible para ellas sin este `flush()` inicial."""
+    db.flush()
+
+    from app.modules.ordenes.orden_estacion import (
+        EstatusOrdenEstacion,
+        OrdenEstacion,
+        OrdenEstacionDia,
+    )
+
+    oc = db.get(OrdenCliente, orden_id)
+    if oc is None:  # pragma: no cover — defensivo, el llamador siempre tiene una OC real
+        return
+
+    total_spots = (
+        db.scalar(
+            select(func.coalesce(func.sum(OrdenEstacionDia.spots_asignados), 0))
+            .select_from(OrdenEstacionDia)
+            .join(
+                OrdenEstacion,
+                OrdenEstacion.orden_estacion_id == OrdenEstacionDia.orden_estacion_id,
+            )
+            .where(
+                OrdenEstacion.orden_id == orden_id,
+                OrdenEstacion.estatus != EstatusOrdenEstacion.CANCELADA.value,
+                OrdenEstacionDia.cancelada == False,  # noqa: E712
+            )
+        )
+        or 0
+    )
+
+    agregados = db.execute(
+        select(
+            func.coalesce(func.sum(OrdenEstacion.cantidad_spots_bonificables_cliente), 0),
+            func.coalesce(
+                func.sum(
+                    OrdenEstacion.cantidad_spots_bonificables_cliente
+                    * OrdenEstacion.precio_unitario_cliente
+                ),
+                0,
+            ),
+            func.coalesce(func.sum(OrdenEstacion.subtotal_venta), 0),
+            func.coalesce(func.sum(OrdenEstacion.iva_venta), 0),
+            func.coalesce(func.sum(OrdenEstacion.total_venta), 0),
+        ).where(
+            OrdenEstacion.orden_id == orden_id,
+            OrdenEstacion.estatus != EstatusOrdenEstacion.CANCELADA.value,
+        )
+    ).one()
+    cantidad_spots_bonificables, subtotal_spots_bonificables, subtotal, iva, total = agregados
+
+    oc.total_spots = total_spots
+    oc.cantidad_spots_bonificables = cantidad_spots_bonificables
+    oc.subtotal_spots_bonificables = Decimal(subtotal_spots_bonificables).quantize(CENTAVOS)
+    oc.subtotal = Decimal(subtotal)
+    oc.iva = Decimal(iva)
+    oc.total = Decimal(total)
 
 
 # ── Servicio ──────────────────────────────────────────────────────────────────
@@ -809,33 +960,6 @@ class OrdenClienteService(
             )
 
     # ── alta ──────────────────────────────────────────────────────────────────────
-    def _calcular_montos(
-        self, total_spots: int, cantidad_spots_bonificables: int, precio_unitario: Decimal
-    ) -> dict[str, Any]:
-        """Spots bonificables (ADR-067): se transmiten y se asignan a `OrdenEstacion`
-        igual que cualquier spot (no tocan `total_spots`), solo dejan de cobrarse al
-        cliente — `subtotal` se calcula sobre los spots FACTURABLES, no sobre el total."""
-        if cantidad_spots_bonificables > total_spots:
-            raise DomainError(
-                "Los spots bonificables no pueden exceder el total de spots de la orden.",
-                detalles={
-                    "total_spots": total_spots,
-                    "cantidad_spots_bonificables": cantidad_spots_bonificables,
-                },
-            )
-        spots_facturables = total_spots - cantidad_spots_bonificables
-        subtotal_bonificables = (
-            Decimal(cantidad_spots_bonificables) * precio_unitario
-        ).quantize(CENTAVOS)
-        subtotal = (Decimal(spots_facturables) * precio_unitario).quantize(CENTAVOS)
-        iva = (subtotal * IVA_RATE).quantize(CENTAVOS)
-        return {
-            "subtotal_spots_bonificables": subtotal_bonificables,
-            "subtotal": subtotal,
-            "iva": iva,
-            "total": subtotal + iva,
-        }
-
     def _requiere_motivo_comision_en_alta(self, db: Session, payload: dict[str, Any]) -> bool:
         """ADR-249 (petición del usuario, reversa puntual de ADR-029): en alta, el
         motivo compartido de los 3 % de comisión se exige SOLO si alguno de los
@@ -928,13 +1052,16 @@ class OrdenClienteService(
         payload["total_dias_campania"] = (
             payload["fecha_fin_campania"] - payload["fecha_inicio_campania"]
         ).days + 1
-        payload.update(
-            self._calcular_montos(
-                payload["total_spots"],
-                payload["cantidad_spots_bonificables"],
-                payload["precio_unitario"],
-            )
-        )
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): nada que
+        # capturar todavía — se deja en 0 y `recalcular_rollup_oc` lo llena en cuanto se
+        # dé de alta la primera `OrdenEstacion`.
+        payload["precio_unitario"] = Decimal("0")
+        payload["total_spots"] = 0
+        payload["cantidad_spots_bonificables"] = 0
+        payload["subtotal_spots_bonificables"] = Decimal("0")
+        payload["subtotal"] = Decimal("0")
+        payload["iva"] = Decimal("0")
+        payload["total"] = Decimal("0")
 
         payload["orden_id"] = uuid4()
         payload["created_by"] = resolver_usuario_id(db, usuario.username)
@@ -1105,20 +1232,10 @@ class OrdenClienteService(
         if "fecha_venta" in payload:
             payload["anio_venta"] = payload["fecha_venta"].year
             payload["mes_venta"] = payload["fecha_venta"].month
-
-        if (
-            "total_spots" in payload
-            or "precio_unitario" in payload
-            or "cantidad_spots_bonificables" in payload
-        ):
-            total_spots = payload.get("total_spots", obj.total_spots)
-            precio_unitario = payload.get("precio_unitario", obj.precio_unitario)
-            cantidad_spots_bonificables = payload.get(
-                "cantidad_spots_bonificables", obj.cantidad_spots_bonificables
-            )
-            payload.update(
-                self._calcular_montos(total_spots, cantidad_spots_bonificables, precio_unitario)
-            )
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21):
+        # `precio_unitario`/`total_spots`/`cantidad_spots_bonificables`/`subtotal`/`iva`/
+        # `total` ya no se editan por este PUT normal (no están en `OrdenClienteUpdate`)
+        # — son rollup de las `OrdenEstacion`, recalculado por `recalcular_rollup_oc`.
 
     # ── comisiones (canal sensible dedicado — Hallazgo 2 del plan) ─────────────────
     def actualizar_comisiones(
@@ -1233,12 +1350,85 @@ class OrdenClienteService(
         obj.carta_conciliacion_ref = input_.carta_conciliacion_ref
         obj.cierre_sin_odc_cerrada = input_.odc_cerrada_ref is None
         obj.cierre_sin_carta_conciliacion = input_.carta_conciliacion_ref is None
+        if input_.notas_facturacion is not None:
+            obj.notas_facturacion = input_.notas_facturacion
+        obj.facturacion_por_conducto_agencia = input_.facturacion_por_conducto_agencia
         obj.fecha_cierre = _hoy_mexico()
         obj.estatus_orden = EstatusOrden.ORDEN_CERRADA.value
 
         db.commit()
         db.refresh(obj)
         return self._to_read(obj)
+
+    # ── Documentos adicionales del Cierre (petición del usuario, 2026-12-21) ────────
+    def documentos(self, orden_id: uuid.UUID) -> Sequence[OrdenClienteDocumentoRead]:
+        self._get_or_404(orden_id)
+        return [
+            OrdenClienteDocumentoRead.model_validate(d)
+            for d in self._repo.listar_documentos(orden_id)
+        ]
+
+    def agregar_documento(
+        self,
+        orden_id: uuid.UUID,
+        archivo: UploadFile,
+        usuario: CurrentUser,
+        almacenamiento: AlmacenamientoPort,
+    ) -> OrdenClienteDocumentoRead:
+        db = self._repo.db
+        self._get_or_404(orden_id)
+
+        contenido, nombre_sano, extension = leer_adjunto_libre(
+            archivo,
+            max_bytes=settings.s3_max_pdf_bytes,
+            extensiones_bloqueadas=EXTENSIONES_PELIGROSAS,
+        )
+        clave = almacenamiento.subir(
+            prefijo=f"orden_cliente/documentos/{orden_id}/",
+            nombre_archivo=f"{uuid4().hex}_{nombre_sano}",
+            contenido=contenido,
+            content_type=content_type_de_extension(extension),
+        )
+        obj = OrdenClienteDocumento(
+            orden_cliente_documento_id=uuid4(),
+            orden_id=orden_id,
+            ref=clave,
+            nombre_archivo=nombre_sano,
+        )
+        db.add(obj)
+        db.commit()
+        db.refresh(obj)
+        return OrdenClienteDocumentoRead.model_validate(obj)
+
+    def _get_documento_or_404(
+        self, db: Session, orden_id: uuid.UUID, documento_id: uuid.UUID
+    ) -> OrdenClienteDocumento:
+        obj = db.get(OrdenClienteDocumento, documento_id)
+        if obj is None or obj.orden_id != orden_id:
+            raise NotFoundError(
+                "Documento no encontrado para esta orden.",
+                detalles={"orden_cliente_documento_id": str(documento_id)},
+            )
+        return obj
+
+    def obtener_documento(
+        self, orden_id: uuid.UUID, documento_id: uuid.UUID
+    ) -> OrdenClienteDocumento:
+        """Fila cruda (no el schema `Read`): el router la usa para descargar de S3 con
+        su `ref`/`nombre_archivo` reales."""
+        self._get_or_404(orden_id)
+        return self._get_documento_or_404(self._repo.db, orden_id, documento_id)
+
+    def eliminar_documento(
+        self, orden_id: uuid.UUID, documento_id: uuid.UUID, usuario: CurrentUser
+    ) -> None:
+        """El objeto en S3 no se borra (mismo trade-off ya aceptado para el resto de los
+        adjuntos de Órdenes, ADR-042)."""
+        db = self._repo.db
+        self._get_or_404(orden_id)
+        obj = self._get_documento_or_404(db, orden_id, documento_id)
+        db.delete(obj)
+        db.commit()
 
     # ── Handoff con F2 (Facturación) ──────────────────────────────────────────
     def marcar_facturada(self, orden_id: uuid.UUID) -> None:
@@ -1485,3 +1675,61 @@ def cerrar_orden_cliente(
     `en_verificacion`, si no tiene ninguna OrdenEstacion, o si alguna no está `cerrada`.
     Rellena % de comisión que hayan quedado `null` con el default del catálogo."""
     return svc.cerrar(item_id, payload, usuario)
+
+
+# ── Documentos adicionales del Cierre (petición del usuario, 2026-12-21) ────────────
+@router_clientes.get("/{item_id}/documentos", response_model=list[OrdenClienteDocumentoRead])
+def listar_documentos_orden_cliente(
+    item_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("ordenes:leer")),
+    svc: OrdenClienteService = Depends(get_orden_cliente_service),
+) -> Sequence[OrdenClienteDocumentoRead]:
+    """Documentos adicionales subidos en el Cierre de esta orden."""
+    return svc.documentos(item_id)
+
+
+@router_clientes.post(
+    "/{item_id}/documentos", response_model=OrdenClienteDocumentoRead, status_code=201
+)
+def agregar_documento_orden_cliente(
+    item_id: uuid.UUID,
+    archivo: UploadFile = File(...),
+    usuario: CurrentUser = Depends(requiere_permiso("ordenes:editar")),
+    svc: OrdenClienteService = Depends(get_orden_cliente_service),
+    almacenamiento: AlmacenamientoPort = Depends(get_almacenamiento),
+) -> OrdenClienteDocumentoRead:
+    """Sube un documento adicional (cualquier formato salvo ejecutables/scripts,
+    ≤ `S3_MAX_PDF_BYTES`) y lo agrega a la lista de esta orden — 404 si no existe."""
+    return svc.agregar_documento(item_id, archivo, usuario, almacenamiento)
+
+
+@router_clientes.get("/{item_id}/documentos/{documento_id}/archivo")
+def descargar_documento_orden_cliente(
+    item_id: uuid.UUID,
+    documento_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("ordenes:leer")),
+    svc: OrdenClienteService = Depends(get_orden_cliente_service),
+    almacenamiento: AlmacenamientoPort = Depends(get_almacenamiento),
+) -> Response:
+    documento = svc.obtener_documento(item_id, documento_id)
+    contenido = almacenamiento.obtener(documento.ref)
+    extension = (
+        documento.nombre_archivo.rsplit(".", 1)[-1] if "." in documento.nombre_archivo else ""
+    )
+    return Response(
+        content=contenido,
+        media_type=content_type_de_extension(extension),
+        headers={"Content-Disposition": f'attachment; filename="{documento.nombre_archivo}"'},
+    )
+
+
+@router_clientes.delete("/{item_id}/documentos/{documento_id}", status_code=204)
+def eliminar_documento_orden_cliente(
+    item_id: uuid.UUID,
+    documento_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("ordenes:editar")),
+    svc: OrdenClienteService = Depends(get_orden_cliente_service),
+) -> None:
+    """Quita un documento de la lista (el objeto en S3 no se borra, ver docstring del
+    servicio)."""
+    svc.eliminar_documento(item_id, documento_id, usuario)

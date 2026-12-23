@@ -602,6 +602,12 @@ export interface OrdenPorFacturar {
   /** Sugerencia de `AGREGADOS.UsoCFDI` (el formulario la precarga, editable). Solo existe
    *  si el receptor es el Anunciante directo — la Agencia no tiene esa columna. */
   receptor_uso_cfdi_default: string | null;
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): nota capturada
+   *  en el Cierre de F1 — se muestra en "Concepto y observaciones", no editable. */
+  notas_facturacion: string | null;
+  /** Checkbox del Cierre — si viene en `true`, el formulario precarga "Por conducto de
+   *  <agencia>" en Observaciones adicionales. */
+  facturacion_por_conducto_agencia: boolean;
 }
 
 // ── Requisición embebida (ADR-282) ──────────────────────────────────────────────

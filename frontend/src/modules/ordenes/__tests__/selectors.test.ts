@@ -19,7 +19,6 @@ import {
   tarifaReferencia,
 } from "../state/catalogosCache";
 import {
-  balanceSpotsOC,
   calcularContadores,
   filtrarOrdenesCliente,
   oiImporte,
@@ -31,6 +30,7 @@ import {
   oiVentanaTipica,
   todasReconciliadas,
   totalesOC,
+  totalesPorEstacion,
   verificacionDerivada,
   verificacionesDerivadas,
 } from "../state/selectors";
@@ -54,141 +54,91 @@ contratos.push(
 );
 tarifas.push({ id: "ta1", anunciante_id: "an1", estacion_id: "es1", duracion_spot: "30s", producto: "spot", tarifa_bruta: 9500, descuento_pct: 10, tarifa_neta: 8550 });
 
-describe("totalesOC — 1.1", () => {
-  it("subtotal = total_spots × precio_unitario", () => {
-    const oc = makeOC({ total_spots: 100, precio_unitario: 1000 });
-    expect(totalesOC(oc).subtotal).toBe(100_000);
-  });
-
-  it("iva = subtotal × IVA_RATE (16%)", () => {
-    const oc = makeOC({ total_spots: 100, precio_unitario: 1000 });
-    expect(totalesOC(oc).iva).toBe(16_000);
-  });
-
-  it("total = subtotal + iva", () => {
-    const oc = makeOC({ total_spots: 100, precio_unitario: 1000 });
-    const { subtotal, iva, total } = totalesOC(oc);
-    expect(total).toBe(subtotal + iva);
-    expect(total).toBe(116_000);
-  });
-
-  it("caso con decimales feos (precio 11,933.33 × 37 spots) da el resultado correcto al centavo", () => {
-    const oc = makeOC({ total_spots: 37, precio_unitario: 11_933.33 });
-    const { subtotal, iva, total } = totalesOC(oc);
-    expect(subtotal).toBeCloseTo(441_533.21, 2);
-    expect(iva).toBeCloseTo(70_645.31, 2);
-    expect(total).toBeCloseTo(512_178.52, 2);
-  });
-
-  it("hallazgo: totalesOC no redondea a centavos — el residuo de punto flotante queda en el número crudo", () => {
-    // 0.1 × 3 es el ejemplo clásico de imprecisión de punto flotante en JS (da
-    // 0.30000000000000004, no 0.3). totalesOC no aplica ningún redondeo interno: el
-    // redondeo a 2 decimales solo ocurre al formatear con fmtMonto(), nunca antes.
-    const oc = makeOC({ total_spots: 3, precio_unitario: 0.1 });
-    const { subtotal } = totalesOC(oc);
-    expect(subtotal).not.toBe(0.3);
-    expect(subtotal).toBeCloseTo(0.3, 2);
-  });
-
-  it("total_spots = 0 y precio_unitario = 0 no producen NaN", () => {
-    const oc = makeOC({ total_spots: 0, precio_unitario: 0 });
-    const { subtotal, iva, total } = totalesOC(oc);
-    expect(subtotal).toBe(0);
-    expect(iva).toBe(0);
-    expect(total).toBe(0);
-    expect(Number.isNaN(subtotal)).toBe(false);
-    expect(Number.isNaN(iva)).toBe(false);
-    expect(Number.isNaN(total)).toBe(false);
-  });
-
-  // ── Spots bonificables (ADR-067) ────────────────────────────────────────────
-  it("ejemplo de la especificación: 25 spots a $1,000, 10 bonificables → 15 facturables", () => {
-    const oc = makeOC({ total_spots: 25, precio_unitario: 1000, cantidad_spots_bonificables: 10 });
+// Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `OrdenCliente` ya
+// no captura tarifa/spots — `totalesOC` ya no recalcula nada desde `precio_unitario`,
+// solo LEE el rollup que el backend ya calculó y persistió (`subtotal`/`iva`/`total`/
+// `subtotal_spots_bonificables`). Ver `totalesPorEstacion` para el desglose por OE.
+describe("totalesOC — 1.1 (lee el rollup, ya no recalcula)", () => {
+  it("lee subtotal/iva/total tal cual vienen de la OC (rollup del backend)", () => {
+    const oc = makeOC({ subtotal: 100_000, iva: 16_000, total: 116_000 });
     const totales = totalesOC(oc);
-    expect(totales.spotsFacturables).toBe(15);
-    expect(totales.subtotalBonificables).toBe(10_000);
-    expect(totales.subtotal).toBe(15_000);
-    expect(totales.subtotalBruto).toBe(25_000);
-    expect(totales.iva).toBe(2_400);
-    expect(totales.total).toBe(17_400);
+    expect(totales.subtotal).toBe(100_000);
+    expect(totales.iva).toBe(16_000);
+    expect(totales.total).toBe(116_000);
   });
 
-  it("sin bonificables (default 0), subtotalBruto y subtotal coinciden", () => {
-    const oc = makeOC({ total_spots: 100, precio_unitario: 1000 });
+  it("spotsFacturables = total_spots − cantidad_spots_bonificables", () => {
+    const oc = makeOC({ total_spots: 25, cantidad_spots_bonificables: 10 });
+    expect(totalesOC(oc).spotsFacturables).toBe(15);
+  });
+
+  it("subtotalBonificables lee subtotal_spots_bonificables tal cual", () => {
+    const oc = makeOC({ subtotal_spots_bonificables: 10_000 });
+    expect(totalesOC(oc).subtotalBonificables).toBe(10_000);
+  });
+
+  it("subtotalBruto = subtotal + subtotalBonificables", () => {
+    const oc = makeOC({ subtotal: 15_000, subtotal_spots_bonificables: 10_000 });
+    expect(totalesOC(oc).subtotalBruto).toBe(25_000);
+  });
+
+  it("una OC recién creada (sin OE todavía) no produce NaN — todo en 0", () => {
+    const oc = makeOC({ total_spots: 0, cantidad_spots_bonificables: 0, subtotal: 0, iva: 0, total: 0, subtotal_spots_bonificables: 0 });
     const totales = totalesOC(oc);
-    expect(totales.spotsFacturables).toBe(100);
-    expect(totales.subtotalBonificables).toBe(0);
-    expect(totales.subtotal).toBe(totales.subtotalBruto);
+    expect(totales.subtotal).toBe(0);
+    expect(totales.iva).toBe(0);
+    expect(totales.total).toBe(0);
+    expect(Number.isNaN(totales.subtotal)).toBe(false);
   });
 
   it("blindaje: cantidad_spots_bonificables > total_spots no produce facturable negativo", () => {
-    // No debería ocurrir en datos reales (el backend lo rechaza), pero el selector no debe
-    // producir un valor absurdo si de todos modos llegara un dato así.
-    const oc = makeOC({ total_spots: 10, precio_unitario: 1000, cantidad_spots_bonificables: 999 });
-    const totales = totalesOC(oc);
-    expect(totales.spotsFacturables).toBe(0);
-    expect(totales.subtotal).toBe(0);
+    const oc = makeOC({ total_spots: 10, cantidad_spots_bonificables: 999 });
+    expect(totalesOC(oc).spotsFacturables).toBe(0);
   });
 });
 
-describe("balanceSpotsOC — 1.2", () => {
-  it("OC de 120 spots con una OI de 50 → por asignar 70", () => {
-    const oc = makeOC({ total_spots: 120 });
-    const oe1 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 50 })] });
-    const balance = balanceSpotsOC(oc, [oe1]);
-    expect(balance.asignados).toBe(50);
-    expect(balance.porAsignar).toBe(70);
-    expect(balance.sobreAsignado).toBe(false);
+describe("totalesPorEstacion — tabla por emisora de la OC", () => {
+  it("una OE: una fila con sus propios totales de venta", () => {
+    const oe = makeOE({
+      precio_unitario_cliente: 1000,
+      cantidad_spots_bonificables_cliente: 5,
+      subtotal_venta: 15_000,
+      iva_venta: 2_400,
+      total_venta: 17_400,
+      periodo_transmision: [makeRow({ spots_diarios: 20 })],
+    });
+    const { filas, totales } = totalesPorEstacion([oe]);
+    expect(filas).toHaveLength(1);
+    expect(filas[0].totalSpots).toBe(20);
+    expect(filas[0].spotsBonificables).toBe(5);
+    expect(filas[0].spotsFacturables).toBe(15);
+    expect(filas[0].precioUnitario).toBe(1000);
+    expect(filas[0].totalSinIva).toBe(15_000);
+    expect(filas[0].totalConIva).toBe(17_400);
+    expect(totales.totalSinIva).toBe(15_000);
+    expect(totales.totalConIva).toBe(17_400);
   });
 
-  it("agregar una segunda OI de 70 deja por asignar en 0 exacto", () => {
-    const oc = makeOC({ total_spots: 120 });
-    const oe1 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 50 })] });
-    const oe2 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 70 })] });
-    const balance = balanceSpotsOC(oc, [oe1, oe2]);
-    expect(balance.asignados).toBe(120);
-    expect(balance.porAsignar).toBe(0);
-    expect(balance.pctAsignado).toBe(100);
-    expect(balance.sobreAsignado).toBe(false);
+  it("varias OE: TOTALES suma cada columna (cada estación puede tener su propia tarifa)", () => {
+    const oe1 = makeOE({ subtotal_venta: 10_000, total_venta: 11_600, periodo_transmision: [makeRow({ spots_diarios: 10 })] });
+    const oe2 = makeOE({
+      precio_unitario_cliente: 500,
+      subtotal_venta: 2_500,
+      iva_venta: 400,
+      total_venta: 2_900,
+      periodo_transmision: [makeRow({ spots_diarios: 5 })],
+    });
+    const { totales } = totalesPorEstacion([oe1, oe2]);
+    expect(totales.totalSpots).toBe(15);
+    expect(totales.totalSinIva).toBe(12_500);
+    expect(totales.totalConIva).toBe(14_500);
   });
 
-  it("una OI adicional de 1 spot detecta sobre-asignación", () => {
-    const oc = makeOC({ total_spots: 120 });
-    const oe1 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 50 })] });
-    const oe2 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 70 })] });
-    const oe3 = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 1 })] });
-    const balance = balanceSpotsOC(oc, [oe1, oe2, oe3]);
-    expect(balance.asignados).toBe(121);
-    expect(balance.porAsignar).toBe(-1);
-    expect(balance.sobreAsignado).toBe(true);
-    // El % asignado se limita a 100 aunque haya sobre-asignación (para no romper la barra visual).
-    expect(balance.pctAsignado).toBe(100);
-  });
-
-  it("una OI con 0 spots (periodo vacío) no rompe el cálculo", () => {
-    const oc = makeOC({ total_spots: 120 });
-    const oeVacia = makeOE({ periodo_transmision: [] });
-    const balance = balanceSpotsOC(oc, [oeVacia]);
-    expect(balance.asignados).toBe(0);
-    expect(balance.porAsignar).toBe(120);
-    expect(balance.sobreAsignado).toBe(false);
-  });
-
-  it("sin ninguna OI, todo el total está por asignar", () => {
-    const oc = makeOC({ total_spots: 120 });
-    const balance = balanceSpotsOC(oc, []);
-    expect(balance.asignados).toBe(0);
-    expect(balance.porAsignar).toBe(120);
-    expect(balance.pctAsignado).toBe(0);
-  });
-
-  it("total_spots = 0 en la OC no produce división entre cero (pctAsignado queda en 0, no NaN)", () => {
-    const oc = makeOC({ total_spots: 0 });
-    const oe = makeOE({ periodo_transmision: [makeRow({ spots_diarios: 10 })] });
-    const balance = balanceSpotsOC(oc, [oe]);
-    expect(balance.pctAsignado).toBe(0);
-    expect(Number.isNaN(balance.pctAsignado)).toBe(false);
-    expect(balance.sobreAsignado).toBe(true);
+  it("sin ninguna OE, filas y totales quedan vacíos/en cero", () => {
+    const { filas, totales } = totalesPorEstacion([]);
+    expect(filas).toHaveLength(0);
+    expect(totales.totalSpots).toBe(0);
+    expect(totales.totalSinIva).toBe(0);
   });
 });
 

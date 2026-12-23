@@ -174,7 +174,6 @@ def _renglones_detalle(db: Session, ordenes: list[Any]) -> list[RenglonDetalle]:
     orden_ids = [oc.orden_id for oc in ordenes]
     if not orden_ids:
         return []
-    ordenes_por_id = {oc.orden_id: oc for oc in ordenes}
     oes = db.scalars(
         select(OrdenEstacion)
         .where(OrdenEstacion.orden_id.in_(orden_ids))
@@ -190,7 +189,6 @@ def _renglones_detalle(db: Session, ordenes: list[Any]) -> list[RenglonDetalle]:
     }
     renglones: list[RenglonDetalle] = []
     for oe in oes:
-        oc = ordenes_por_id.get(oe.orden_id)
         estacion = estaciones.get(oe.estacion_id)
         concepto = " ".join(
             p
@@ -217,10 +215,13 @@ def _renglones_detalle(db: Session, ordenes: list[Any]) -> list[RenglonDetalle]:
             else 0
         )
         # ADR-280 (petición del usuario, corrige un bug real): el COSTO/IMPORTE que ve
-        # el CLIENTE en su factura es el precio que OIR le PACTÓ A ÉL
-        # (`OrdenCliente.precio_unitario`) — nunca el costo interno que OIR negoció con
-        # la estación (`OrdenEstacion.precio_spot`); eso filtraría el margen de OIR.
-        precio_cliente = Decimal(oc.precio_unitario) if oc else precio_spot_estacion
+        # el CLIENTE en su factura es el precio que OIR le PACTÓ A ÉL — nunca el costo
+        # interno que OIR negoció con la estación (`OrdenEstacion.precio_spot`); eso
+        # filtraría el margen de OIR. Tarifa de Cliente por Estación (petición del
+        # usuario, 2026-12-21): esa tarifa de venta ya no vive en
+        # `OrdenCliente.precio_unitario` (una sola para toda la orden) — ahora es
+        # `OrdenEstacion.precio_unitario_cliente`, propia de ESTA estación.
+        precio_cliente = Decimal(oe.precio_unitario_cliente)
         importe_cliente = (Decimal(cantidad) * precio_cliente).quantize(CENTAVOS)
         renglones.append(
             RenglonDetalle(
@@ -2744,6 +2745,13 @@ class OrdenPorFacturarRead(BaseModel):
     #: Sugerencia de `AGREGADOS.UsoCFDI` (el formulario la precarga, editable). Solo
     #: existe en `Anunciante`: si el receptor es la Agencia, no hay de dónde sugerirla.
     receptor_uso_cfdi_default: str | None = None
+    #: Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): la nota
+    #: capturada en el Cierre de F1 — se muestra en "Concepto y observaciones",
+    #: no editable (la captura/edita F1, no Facturación).
+    notas_facturacion: str | None = None
+    #: Checkbox del Cierre — si viene en `True`, el formulario precarga
+    #: "Por conducto de <agencia>" en `observaciones_adicionales`.
+    facturacion_por_conducto_agencia: bool = False
 
 
 class OrdenesPorFacturarRepository:
@@ -2815,6 +2823,8 @@ class OrdenesPorFacturarRepository:
                         Anunciante.uso_cfdi_default,
                     ),
                 ).label("receptor_uso_cfdi_default"),
+                OrdenCliente.notas_facturacion,
+                OrdenCliente.facturacion_por_conducto_agencia,
             )
             .join(Anunciante, Anunciante.anunciante_id == OrdenCliente.anunciante_id)
             .join(

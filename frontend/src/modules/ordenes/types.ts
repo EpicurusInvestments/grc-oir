@@ -41,6 +41,11 @@ export interface PeriodoTransmisionRow {
   /** ADR-104: `true` = este día ya se canceló ("Cancelar transmisión") — de solo
    *  lectura en la grid, no se vuelve a editar. */
   cancelada?: boolean;
+  /** Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" —
+   *  solo tiene sentido en `OrdenEstacion.horarios_reales` (lo que de verdad se
+   *  transmitió, capturado en "Capturar Reales"); `null`/`undefined` ahí = no se
+   *  capturó explícitamente, se asume el mismo `orden_estacion_audio_id` programado. */
+  orden_estacion_audio_id_real?: string | null;
 }
 
 export interface OrdenCliente {
@@ -70,18 +75,28 @@ export interface OrdenCliente {
    *  confundir con `producto` de arriba ("Campaña", texto libre sin relación). */
   producto_tarifa: string | null;
   duracion_spot: string | null;
+  /** CALCULADO — Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): ya
+   *  NO se captura aquí, es un rollup de las `OrdenEstacion` hijas (ver
+   *  `recalcular_rollup_oc`, backend). `precio_unitario` se queda congelado en 0 (ya no
+   *  hay una sola tarifa que mostrar — cada OE tiene la suya, ver `totalesPorEstacion`
+   *  en selectors.ts). */
   total_spots: number;
-  /** Spots que se transmiten y se asignan a OrdenEstacion igual que cualquier otro, pero
-   *  no se cobran al cliente (ADR-067): descuentan del subtotal facturable, no de
-   *  `total_spots`. Ver `totalesOC` (selectors.ts) para el desglose completo. */
   cantidad_spots_bonificables: number;
+  /** CALCULADO — rollup de `cantidad_spots_bonificables_cliente × precio_unitario_
+   *  cliente` de cada OE. */
+  subtotal_spots_bonificables: number;
   precio_unitario: number;
+  subtotal: number;
+  iva: number;
+  total: number;
   /** PARÁMETRO SENSIBLE (snapshot): se pre-llena del catálogo, editable, auditado. */
   porcentaje_comision_vendedor_principal_snap: number | null;
   porcentaje_comision_vendedor_secundario_snap: number | null;
   porcentaje_comision_agencia_snap: number | null;
-  observaciones_predefinidas: string;
-  observaciones_libres: string;
+  /** Nota que ve Facturación al preparar el CFDI — se captura en el Cierre (antes era
+   *  "Observaciones libres" de la orden; el combo "Observación predefinida" que existía
+   *  junto a este campo desapareció, ADR Tarifa de Cliente por Estación 2026-12-21). */
+  notas_facturacion: string;
   estatus_orden: EstadoOC;
   estatus_pago_afiliado: EstatusPagoAfiliado;
   estatus_pago_agencia: EstatusPagoAgencia;
@@ -91,6 +106,10 @@ export interface OrdenCliente {
   carta_conciliacion_ref?: string | null;
   /** Qué faltó adjuntar al cierre (se permite cerrar sin ellos, con advertencia). */
   documentos_cierre_faltantes?: ("odc_cerrada" | "carta_conciliacion")[];
+  /** Checkbox del Cierre (petición del usuario, 2026-12-21): si la factura se emite
+   *  "por conducto de" la agencia de esta orden — Facturación lo lee para precargar la
+   *  nota correspondiente en "Observaciones adicionales". */
+  facturacion_por_conducto_agencia: boolean;
   created_by: string;
   created_at: string;
   fecha_cierre?: string | null;
@@ -114,6 +133,14 @@ export interface OrdenEstacionAudio {
 /** Un audio de "Evidencias de lo Transmitido" (ADR-119, "Capturar Reales") — lista
  *  PLANA, sin `orden` ni concepto de default (a diferencia de `OrdenEstacionAudio`). */
 export interface OrdenEstacionEvidencia {
+  id: string;
+  nombre_archivo: string;
+}
+
+/** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): "Documentos
+ *  adicionales" del Cierre de la OC — lista PLANA (mismo criterio que
+ *  `OrdenEstacionEvidencia`), cualquier formato salvo ejecutables/scripts. */
+export interface OrdenClienteDocumento {
   id: string;
   nombre_archivo: string;
 }
@@ -203,14 +230,29 @@ export interface OrdenEstacion {
    *  ADR-169: texto libre y OPCIONAL (antes el enum `DuracionSpot`, obligatorio) — puede
    *  quedar sin capturar si el producto no tiene duración real en el catálogo. */
   duracion_spot: string | null;
-  /** Tarifa pactada con la estación (por spot). */
+  /** Tarifa de COSTO pactada con la estación/afiliado (por spot). NO confundir con
+   *  `precio_unitario_cliente` de abajo (tarifa de VENTA al cliente). */
   precio_spot: number;
-  /** Spots que se asignan y transmiten igual que cualquier otro (cuentan para el balance
-   *  de spots de la OC) pero no se cobran a la estación (ADR-068): reducen `Importe`, no
+  /** Spots que se asignan y transmiten igual que cualquier otro (cuentan para el total
+   *  de la OE) pero no se cobran a la estación (ADR-068): reducen `Importe` de costo, no
    *  los spots asignados. Ver `oiImporte`/`oiSpotsFacturables` (selectors.ts). */
   cantidad_spots_bonificables: number;
   /** % de participación de OIR: (precio_unitario_cliente − precio_spot) / precio_unitario_cliente × 100. */
   porcentaje_participacion_oir: number;
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): tarifa de VENTA
+   *  (lo que se le cobra al cliente) — antes vivía una sola vez en
+   *  `OrdenCliente.precio_unitario`, ahora es propia de cada estación. */
+  precio_unitario_cliente: number;
+  /** Spots bonificables AL CLIENTE de esta estación (antes `OrdenCliente.
+   *  cantidad_spots_bonificables`) — NO es el mismo concepto que `cantidad_spots_
+   *  bonificables` de arriba (ese es al afiliado/estación, ADR-068). */
+  cantidad_spots_bonificables_cliente: number;
+  /** CALCULADOS: subtotal_venta = (spots_asignados − cantidad_spots_bonificables_cliente)
+   *  × precio_unitario_cliente; iva_venta = subtotal_venta × 16%; total_venta =
+   *  subtotal_venta + iva_venta. */
+  subtotal_venta: number;
+  iva_venta: number;
+  total_venta: number;
   /** Fuente de verdad de la programación asignada. */
   periodo_transmision: PeriodoTransmisionRow[];
   /** Solo las filas que se modificaron respecto a `periodo_transmision` (2.1 → 2.2). */
@@ -305,6 +347,14 @@ export type OrdenClienteInput = Omit<
   | "carta_conciliacion_ref"
   | "documentos_cierre_faltantes"
   | "oe_count"
+  // Tarifa de Cliente por Estación (2026-12-21): calculados (rollup), ya no se capturan.
+  | "total_spots"
+  | "cantidad_spots_bonificables"
+  | "subtotal_spots_bonificables"
+  | "precio_unitario"
+  | "subtotal"
+  | "iva"
+  | "total"
 > & {
   /** ADR-180: transitorio (no persiste como campo propio) — requerido SOLO si
    * `fecha_inicio_campania`/`fecha_fin_campania` de verdad cambiaron respecto al valor
@@ -322,6 +372,8 @@ export type OrdenEstacionInput = Pick<
   | "producto_tarifa"
   | "precio_spot"
   | "cantidad_spots_bonificables"
+  | "precio_unitario_cliente"
+  | "cantidad_spots_bonificables_cliente"
   | "periodo_transmision"
   | "observaciones_estacion"
 > & {

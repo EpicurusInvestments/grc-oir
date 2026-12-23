@@ -490,34 +490,10 @@ describe("ADR-210: 'Clonar' precarga una OE nueva con los datos de otra, sin act
   });
 });
 
-describe("Balance de spots en vivo — 1.2", () => {
-  it("agregar días refleja 'faltan N por asignar', luego 100%, luego sobre-asignación", async () => {
-    const { container } = renderForm({ oc: { total_spots: 120 } });
-
-    await agregarDia(container, 50);
-    expect(screen.getByText("faltan 70 spots por asignar")).toBeInTheDocument();
-
-    await agregarDia(container, 70);
-    expect(screen.getByText("✓ 100% asignado")).toBeInTheDocument();
-
-    await agregarDia(container, 1);
-    expect(screen.getByText("⚠ excedente de 1 spots")).toBeInTheDocument();
-  });
-
-  it("las OE ya existentes de la misma OC cuentan como 'ya asignados' desde que se abre el formulario", async () => {
-    const { container } = renderForm({
-      oc: { total_spots: 120 },
-      oesPrevias: [{ periodo_transmision: [{ fecha: "2025-06-01", hora_inicio: "07:00", hora_termino: "08:00", spots_diarios: 50 }] }],
-    });
-
-    // Sin agregar nada en ESTA OI todavía, ya refleja los 50 de la OE previa — ADR-285:
-    // ahora llega vía `useOesDeLaOC` (async), así que hay que esperar a que resuelva.
-    await waitFor(() => expect(screen.getByText("faltan 70 spots por asignar")).toBeInTheDocument());
-
-    await agregarDia(container, 70);
-    expect(screen.getByText("✓ 100% asignado")).toBeInTheDocument();
-  });
-});
+// Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita el
+// describe "Balance de spots en vivo — 1.2" — la sección "Distribución de spots por
+// estación" se retiró del formulario (`OrdenCliente.total_spots` ya no es un
+// presupuesto capturado contra el cual comparar, ver `selectors.ts`).
 
 describe("Validaciones 'antes de guardar' — 1.3", () => {
   it("acumula errores (sin periodo, sin tarifa) y deshabilita 'Guardar'", async () => {
@@ -537,10 +513,12 @@ describe("Validaciones 'antes de guardar' — 1.3", () => {
     // con regex (coincidencia parcial) en vez de texto exacto.
     expect(screen.getByText("Captura al menos un día de transmisión.")).toBeInTheDocument();
     expect(screen.getByText(/Captura una tarifa por spot mayor a 0\./)).toBeInTheDocument();
+    expect(screen.getByText(/Captura una tarifa de venta mayor a 0\./)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeDisabled();
 
     const tarifaInput = fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot");
     fireEvent.change(tarifaInput, { target: { value: "800" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeEnabled();
@@ -556,21 +534,24 @@ describe("Validaciones 'antes de guardar' — 1.3", () => {
     );
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "1500" } }); // > tarifa cliente (1000)
+    // Tarifa de Cliente por Estación (2026-12-21): el tope ya no es `oc.precio_unitario`
+    // (congelado en 0) — es la tarifa de VENTA de esta misma OE.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "1500" } }); // > tarifa venta (1000)
     await agregarDia(container, 50);
 
     expect(
-      screen.getByText(/no puede exceder la tarifa de la orden de servicio/),
+      screen.getByText(/no puede exceder la tarifa de venta de esta estación/),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
     expect(onGuardar).not.toHaveBeenCalled();
 
-    // Corrige la tarifa a <= la de la OC: el error desaparece y ya permite guardar.
+    // Corrige la tarifa a <= la de venta: el error desaparece y ya permite guardar.
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "900" } });
     expect(
-      screen.queryByText(/no puede exceder la tarifa de la orden de servicio/),
+      screen.queryByText(/no puede exceder la tarifa de venta de esta estación/),
     ).toBeNull();
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeEnabled();
   });
@@ -587,6 +568,8 @@ describe("Validaciones 'antes de guardar' — 1.3", () => {
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
     const fechaInput = container.querySelector(".date-fi") as HTMLInputElement;
@@ -607,6 +590,8 @@ describe("Validaciones 'antes de guardar' — 1.3", () => {
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
@@ -617,6 +602,7 @@ describe("Validaciones 'antes de guardar' — 1.3", () => {
     expect(input.estacion_id).toBe("es1");
     expect(input.plaza_id).toBe("pl2"); // heredada de la estación es1
     expect(input.precio_spot).toBe(800);
+    expect(input.precio_unitario_cliente).toBe(1000);
     expect(input.periodo_transmision).toHaveLength(1);
     expect(input.periodo_transmision[0].spots_diarios).toBe(50);
   });
@@ -633,9 +619,11 @@ describe("Spots bonificables de la OI (ADR-068)", () => {
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables"), { target: { value: "20" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables del afiliado"), { target: { value: "20" } });
 
     expect(screen.getAllByText("30").length).toBeGreaterThan(0); // Spots facturables = 50-20
     expect(screen.getByText("$24,000.00")).toBeInTheDocument(); // Importe = 30*800
@@ -651,8 +639,10 @@ describe("Spots bonificables de la OI (ADR-068)", () => {
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables"), { target: { value: "51" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables del afiliado"), { target: { value: "51" } });
 
     expect(screen.getByText(/Los spots bonificables \(51\) no pueden exceder los spots asignados de esta OI \(50\)\./)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeDisabled();
@@ -668,8 +658,10 @@ describe("Spots bonificables de la OI (ADR-068)", () => {
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables"), { target: { value: "10" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables del afiliado"), { target: { value: "10" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
 
@@ -682,7 +674,7 @@ describe("Spots bonificables de la OI (ADR-068)", () => {
       oc: { total_spots: 120, precio_unitario: 1000 },
       oe: { estacion_id: "es1", precio_spot: 700, cantidad_spots_bonificables: 15 },
     });
-    expect(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables").value).toBe("15");
+    expect(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables del afiliado").value).toBe("15");
   });
 });
 
@@ -728,6 +720,7 @@ describe("Tarifa sugerida del catálogo y motivo de cambio — 1.3 (ADR-102/ADR-
     expect(screen.getByText(/Tarifa del catálogo: \$1,000\.00/)).toBeInTheDocument();
     expect(screen.queryByText("Motivo del cambio de tarifa")).toBeNull();
 
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
 
@@ -744,8 +737,9 @@ describe("Tarifa sugerida del catálogo y motivo de cambio — 1.3 (ADR-102/ADR-
     );
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "60s" } });
-    // Se aparta de la tarifa sugerida (1000) a propósito (pero sin exceder la OC, ADR-222).
+    // Se aparta de la tarifa sugerida (1000) a propósito (pero sin exceder la venta, ADR-222).
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "900" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
 
     expect(
@@ -819,6 +813,7 @@ describe("Tarifa sugerida del catálogo y motivo de cambio — 1.3 (ADR-102/ADR-
     });
     expect(screen.queryByText("Motivo del cambio de tarifa")).toBeNull();
 
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
@@ -944,6 +939,7 @@ describe("Tarifa sugerida del catálogo y motivo de cambio — 1.3 (ADR-102/ADR-
     expect(within(selectDuracion).queryByText("sin resultado")).toBeNull();
 
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "300" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
 
     expect(screen.getByRole("button", { name: "Guardar Orden de Transmisión" })).toBeEnabled();
@@ -994,6 +990,7 @@ describe("ADR-173 (petición del usuario): Producto/Duración se precargan desde
     );
     expect(screen.getByText(/Tarifa del catálogo: \$1,000\.00/)).toBeInTheDocument();
 
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
     const [, input] = onGuardar.mock.calls[0];
@@ -1015,6 +1012,7 @@ describe("ADR-173 (petición del usuario): Producto/Duración se precargan desde
     expect(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot").value).toBe("");
 
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "900" } });
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 10);
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
     const [, input] = onGuardar.mock.calls[0];
@@ -1123,6 +1121,8 @@ describe("Material a Transmitir — subida durante la captura (ADR-109)", () => 
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
@@ -1180,6 +1180,8 @@ describe("Material a Transmitir — subida durante la captura (ADR-109)", () => 
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
     fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
     fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+    // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
     await agregarDia(container, 50);
 
     // "+ Agregar día" genera UN solo renglón (sin rango, `hora_inicio === hora_termino`)
@@ -1280,12 +1282,6 @@ describe("Edición de OE existente (corrección de errores de captura, antes de 
     renderForm({ oc: { total_spots: 120 }, oe: { estacion_id: "es1" } });
     await screen.findByText("spot.mp3");
     expect(screen.getByRole("button", { name: "Quitar" })).toBeInTheDocument();
-  });
-
-  it("el balance en vivo no cuenta dos veces la propia OE que se está editando", async () => {
-    // makeOE() por defecto trae un solo día con 10 spots — son "la propia OE", no "otra".
-    renderForm({ oc: { total_spots: 120 }, oe: { estacion_id: "es1" } });
-    expect(screen.getByText("faltan 110 spots por asignar")).toBeInTheDocument();
   });
 
   it("'Guardar cambios' llama a onGuardar con los valores editados", async () => {

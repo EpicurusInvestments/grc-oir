@@ -183,6 +183,43 @@ describe('Botón "Editar" — corrección de errores de captura antes de transmi
   });
 });
 
+describe('Pendientes 1812 (petición del usuario, 2026-12-23): "Editar Reales" sigue disponible tras 2.3 mientras la ORDEN no esté cerrada', () => {
+  it("en 'reales_conciliados' con la OC todavía abierta, aparece 'Editar Reales' junto a 'Ver verificación'", () => {
+    const onCapturarReales = vi.fn();
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    render(
+      <OrdenEstacionDetailPanel
+        oe={oe}
+        oc={makeOC({ estatus_orden: "orden_cliente_con_vobo" })}
+        incidencias={[]}
+        onVerOC={vi.fn()}
+        onEditar={vi.fn()}
+        onCapturarReales={onCapturarReales}
+        onVerVerificacion={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByText("✎ Editar Reales"));
+    expect(onCapturarReales).toHaveBeenCalledOnce();
+    expect(screen.getByText("Ver verificación →")).toBeInTheDocument();
+  });
+
+  it("en 'reales_conciliados' con la OC ya cerrada ('orden_cerrada'), 'Editar Reales' YA NO aparece — solo 'Ver verificación'", () => {
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    renderPanel(oe, makeOC({ estatus_orden: "orden_cerrada" }));
+
+    expect(screen.queryByText("✎ Editar Reales")).toBeNull();
+    expect(screen.getByText("Ver verificación →")).toBeInTheDocument();
+  });
+
+  it("en 'reales_conciliados' con la OC ya cobrada ('cobrada'), 'Editar Reales' tampoco aparece", () => {
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    renderPanel(oe, makeOC({ estatus_orden: "cobrada" }));
+
+    expect(screen.queryByText("✎ Editar Reales")).toBeNull();
+  });
+});
+
 describe("PDFs de la orden interna — botones de descarga por etapa", () => {
   it("en 'asignada_afiliado', ya aparecen servicio y programados (ADR-121), no reales", () => {
     const oe = makeOE({ estatus: "asignada_afiliado" });

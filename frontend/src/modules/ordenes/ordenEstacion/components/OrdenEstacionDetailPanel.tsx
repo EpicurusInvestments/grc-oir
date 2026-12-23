@@ -21,12 +21,22 @@ import { logEnvioCorreoFromApi, ordenEstacionAudioFromApi } from "../../adapters
 import { previsualizarPdfOrdenEstacion, type TipoPdfOrdenEstacion } from "../../adapters/pdfsApi";
 import { EstadoOIBadge } from "../../components/EstadoBadge";
 import { agruparPorFecha } from "../../components/PeriodoTransmisionGrid";
-import { IVA_RATE } from "../../constants";
-import { diaDeSemana, fmtFecha, fmtFolio, fmtMonto, fmtPct, oGuion } from "../../format";
+import { FROZEN_STATES, IVA_RATE } from "../../constants";
+import { diaDeSemana, fmtFecha, fmtFolio, fmtMonto, oGuion } from "../../format";
 import { findAfiliado, findAnunciante, findEstacion, findPlaza, tarifaReferencia } from "../../state/catalogosCache";
 import { oiImporte, oiTotalSpots } from "../../state/selectors";
 import type { Incidencia, LogEnvioCorreo, OrdenCliente, OrdenEstacion, OrdenEstacionAudio } from "../../types";
 import { MaterialATransmitir } from "./MaterialATransmitir";
+
+// Pendientes 1812 (petición del usuario, 2026-12-23): `campo` en `LogCambioParametro`
+// es el nombre interno de la bitácora — esta tabla mezcla divergencias de tarifa
+// (ADR-102) con cambios de fecha/material capturados en Reales (`avanzar_reales`).
+const CAMPO_LABEL: Record<string, string> = {
+  precio_spot: "Tarifa",
+  fecha_transmision_real: "Fecha de transmisión",
+  hora_transmision_real: "Horario de transmisión",
+  material_transmitido_real: "Material transmitido",
+};
 
 interface OrdenEstacionDetailPanelProps {
   oe: OrdenEstacion;
@@ -178,7 +188,7 @@ export function OrdenEstacionDetailPanel({
             <div className="dh-name">{fmtFolio(oe.folio_orden_interna)}</div>
             <div className="dh-sub">
               <EstadoOIBadge estatus={oe.estatus} />
-              {estacion && <span className="badge b-blue">{estacion.nombre_estacion}</span>}
+              {estacion && <span className="badge b-blue">{descripcionEstacion(estacion)}</span>}
             </div>
           </div>
           {/* Corrige errores de captura: el backend real solo lo permite en
@@ -210,9 +220,7 @@ export function OrdenEstacionDetailPanel({
         <div className="r2">
           <div>
             <div className="fl">Estación</div>
-            <div className="fv">
-              {estacion?.nombre_estacion ?? "—"} <span className="muted">({estacion?.frecuencia})</span>
-            </div>
+            <div className="fv">{estacion ? descripcionEstacion(estacion) : "—"}</div>
           </div>
           <div>
             <div className="fl">Plaza</div>
@@ -279,17 +287,22 @@ export function OrdenEstacionDetailPanel({
             <div className="fv">{oe.duracion_spot ?? "—"}</div>
           </div>
         </div>
+        {/* Pendientes 1812 (petición del usuario, 2026-12-23): antes solo mostraba
+            "Tarifa por spot" (en realidad el COSTO, `precio_spot`) sin dejar ver la
+            tarifa VENTA (`precio_unitario_cliente`) en ningún lado de este panel — ya
+            existían ambas en el formulario de edición ("Cálculos Venta"/"Cálculos
+            Costo"), pero no en este detalle de solo lectura. */}
         <div className="r2">
           <div>
-            <div className="fl">Tarifa por spot</div>
-            <div className="fv mono">{fmtMonto(oe.precio_spot)}</div>
+            <div className="fl">Tarifa venta</div>
+            <div className="fv mono">{fmtMonto(oe.precio_unitario_cliente)}</div>
           </div>
           <div>
-            <div className="fl">% participación OIR</div>
-            <div className="fv mono">{fmtPct(oe.porcentaje_participacion_oir)}</div>
+            <div className="fl">Tarifa costo</div>
+            <div className="fv mono">{fmtMonto(oe.precio_spot)}</div>
           </div>
         </div>
-        <div className="fl">Importe (spots × tarifa)</div>
+        <div className="fl">Importe (spots × tarifa costo)</div>
         <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
           {fmtMonto(importe)}
         </div>
@@ -323,11 +336,16 @@ export function OrdenEstacionDetailPanel({
 
         {historialTarifa.length > 0 && (
           <>
-            <div className="sec">Historial de cambios de tarifa</div>
+            {/* Pendientes 1812 (petición del usuario, 2026-12-23): esta lista ya no es
+                solo de tarifa — "Capturar Reales" también audita aquí el cambio de
+                fecha/material de un día (mismo mecanismo, ver `avanzar_reales`).
+                `CAMPO_LABEL` distingue cada tipo frente al resto. */}
+            <div className="sec">Historial de cambios</div>
             {historialTarifa.map((h) => (
               <div className="rel-item" key={h.log_cambio_parametro_id}>
                 <div>
                   <div className="rel-name">
+                    <span className="muted" style={{ fontWeight: 400 }}>{CAMPO_LABEL[h.campo] ?? h.campo}:</span>{" "}
                     {oGuion(h.valor_anterior)} → <span className="mono">{oGuion(h.valor_nuevo)}</span>
                   </div>
                   <div className="rel-sub">
@@ -420,11 +438,30 @@ export function OrdenEstacionDetailPanel({
         </div>
         {/* ADR-121: "Capturar Programados" (2.2) ya no es un paso manual — se salta
             directo a "Capturar Reales" desde "asignada_afiliado" (los datos que 2.2
-            capturaba ya se capturan desde el alta). `programados_conciliados` se
-            conserva por si alguna OE ya avanzó por la vía anterior (legado). */}
-        {(oe.estatus === "asignada_afiliado" || oe.estatus === "programados_conciliados") && (
+            capturaba ya se capturan desde el alta). Pendientes 1812 (petición del
+            usuario, 2026-12-23): mientras la OT no esté cerrada, el mismo botón se
+            reetiqueta "Editar Reales" en `programados_conciliados` — ya no es la
+            primera captura, es volver a entrar a ajustar antes de "Avanzar a 2.3"
+            (que sigue cerrando la OT exactamente igual que hoy). */}
+        {oe.estatus === "asignada_afiliado" && (
           <button type="button" className="btn btn-sm btn-teal" onClick={onCapturarReales}>
             → Capturar reales (2.3)
+          </button>
+        )}
+        {oe.estatus === "programados_conciliados" && (
+          <button type="button" className="btn btn-sm btn-teal" onClick={onCapturarReales}>
+            ✎ Editar Reales
+          </button>
+        )}
+        {/* Pendientes 1812 (petición del usuario, 2026-12-23): la OT ya avanzó a 2.3
+            (`reales_conciliados`, "cerrada" en backend) pero eso ya NO es terminal — se
+            puede seguir editando la captura de Reales mientras la ORDEN (OC) no se haya
+            cerrado (`FROZEN_STATES`, mismo corte que usa el resto de la pantalla). Solo
+            cuando la OC cierra se quita "Editar Reales" y queda nada más la vista de
+            solo lectura. */}
+        {oe.estatus === "reales_conciliados" && !(oc && FROZEN_STATES.includes(oc.estatus_orden)) && (
+          <button type="button" className="btn btn-sm btn-teal" onClick={onCapturarReales}>
+            ✎ Editar Reales
           </button>
         )}
         {oe.estatus === "reales_conciliados" && (
@@ -560,6 +597,21 @@ function fmtFechaHora(iso: string): string {
   const fecha = `${dia}-${MESES_ABREV[d.getMonth()]}`;
   const hora = d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" });
   return `${fecha}, ${hora}`;
+}
+
+// Pendientes 1812 (petición del usuario, 2026-12-23): "en la estación poner Siglas +
+// Tipo" — mismo formato que ya usa el PDF #1 (`titulo_estacion` en
+// `orden_estacion_pdf.py`, p.ej. "XHHO FM"), no nombre + frecuencia; si falta el
+// siglas (dato opcional del catálogo) se cae al criterio anterior.
+function descripcionEstacion(estacion: {
+  nombre_estacion: string;
+  siglas?: string | null;
+  frecuencia?: string | null;
+  tipo_senal: string;
+}): string {
+  return estacion.siglas
+    ? `${estacion.siglas} ${estacion.tipo_senal.toUpperCase()}`
+    : `${estacion.nombre_estacion} (${estacion.frecuencia ?? "—"})`;
 }
 
 function Linea({ label, valor, fuerte }: { label: string; valor: number; fuerte?: boolean }) {

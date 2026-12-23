@@ -243,6 +243,7 @@ def _oe_payload(cat: dict[str, uuid.UUID], orden_id: uuid.UUID) -> OrdenEstacion
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         dias=[
             OrdenEstacionDiaCreate(
                 fecha_transmision=_DIA_1,
@@ -892,25 +893,10 @@ def test_avanzar_reales_dia_nuevo_fuera_de_campania_400(
         )
 
 
-def test_avanzar_reales_dia_nuevo_excede_balance_spots_400(
-    db: Session, oe_svc: OrdenEstacionService, oe
-) -> None:
-    # La OC de `oe` tiene total_spots=100; los 3 días de `oe` ya suman 10+5+8=23
-    # asignados — pedir 80 más excede el balance.
-    otra_fecha = _DIA_1 + timedelta(days=10)  # dentro de la campaña
-    with pytest.raises(DomainError):
-        oe_svc.avanzar_reales(
-            oe.orden_estacion_id,
-            OrdenEstacionRealesIn(
-                dias=[],
-                dias_nuevos=[
-                    OrdenEstacionDiaNuevoIn(
-                        fecha_transmision=otra_fecha, hora_inicio=time(9, 0), spots=80
-                    )
-                ],
-            ),
-            VENTAS,
-        )
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita
+# `test_avanzar_reales_dia_nuevo_excede_balance_spots_400` — comparaba contra
+# `OrdenCliente.total_spots` como presupuesto CAPTURADO de la orden completa, que ya no
+# existe (ver `avanzar_reales`, candado retirado junto con el de `create()`/`update()`).
 
 
 def test_avanzar_reales_dia_nuevo_no_excede_balance_si_otros_dias_bajan_por_faltante(

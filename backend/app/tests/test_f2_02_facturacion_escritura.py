@@ -198,6 +198,10 @@ def _orden_estacion(
     importe_emisora: Decimal = Decimal("7000.00"),
     iva_emisora: Decimal = Decimal("1120.00"),
     total_emisora: Decimal = Decimal("8120.00"),
+    precio_unitario_cliente: Decimal = Decimal("1000.00"),
+    subtotal_venta: Decimal = Decimal("10000.00"),
+    iva_venta: Decimal = Decimal("1600.00"),
+    total_venta: Decimal = Decimal("11600.00"),
 ) -> uuid.UUID:
     oe_id = uuid.uuid4()
     db.add(
@@ -212,6 +216,10 @@ def _orden_estacion(
             duracion_spot="30s",
             precio_spot=precio_spot,
             importe_estacion=importe_estacion,
+            precio_unitario_cliente=precio_unitario_cliente,
+            subtotal_venta=subtotal_venta,
+            iva_venta=iva_venta,
+            total_venta=total_venta,
             porcentaje_participacion_oir=Decimal("30.00"),
             importe_oir=importe_oir,
             iva_oir=iva_oir,

@@ -64,6 +64,8 @@ const orden: OrdenPorFacturar = {
   receptor_rfc: "CCO8605231N4",
   receptor_direccion: "CDMX, Insurgentes Sur 800",
   receptor_uso_cfdi_default: null,
+  notas_facturacion: null,
+  facturacion_por_conducto_agencia: false,
 };
 
 /** Segunda orden del MISMO anunciante: es lo que hace posible la factura múltiple.

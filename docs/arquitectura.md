@@ -13524,3 +13524,402 @@ distinto si la NC aplica a un pedido diferente al de la factura). **Verificado:*
 nueva aserción del valor precargado en el input y del valor en el payload al guardar),
 153/153 en `src/modules/facturacion`, `tsc --noEmit` limpio. Sin cambios de backend (el
 campo ya viaja igual en el payload; solo faltaba precargarlo en el formulario).
+
+### ADR-309 — "Tarifa de Cliente por Estación" (rama `Feature/TarifaClientePorEstacion`)
+
+Desviación deliberada de la spec BD v2 original ("una tarifa por orden"), petición
+explícita del usuario (2026-12-21): cada emisora negocia un precio distinto con el
+mismo anunciante, así que la tarifa al cliente deja de capturarse una sola vez a nivel
+`OrdenCliente` y se mueve a `OrdenEstacion` (una por cada estación derivada).
+
+- **`OrdenCliente`** deja de ACEPTAR `precio_unitario`/`total_spots`/
+  `cantidad_spots_bonificables`/`subtotal_spots_bonificables`/`subtotal`/`iva`/`total`
+  como entrada (`OrdenClienteCreate`/`Update` ya no los tienen) — las columnas se
+  quedan, pero pasan a ser un **ROLLUP** calculado por `recalcular_rollup_oc()`
+  (agregados SQL, no un loop en Python) cada vez que se crea/edita/cancela cualquier
+  `OrdenEstacion` hija. `precio_unitario` queda congelado en 0 (ya no hay un solo
+  precio que tenga sentido mostrar ahí). Se retira, junto con esto, la validación
+  cruzada "spots asignados no pueden exceder `oc.total_spots`" (ya no hay un
+  presupuesto capturado contra qué comparar — el total ES la suma de lo asignado).
+- **`OrdenEstacion`** gana `precio_unitario_cliente` (tarifa VENTA) +
+  `cantidad_spots_bonificables_cliente` + calculados `subtotal_venta`/`iva_venta`/
+  `total_venta` (misma fórmula que antes tenía `OrdenCliente`). `precio_spot`/
+  `cantidad_spots_bonificables` (ya existentes) siguen siendo el COSTO/bonificable al
+  afiliado, sin tocar. `_validar_tarifa_no_excede_oc` se reescribe para comparar
+  costo contra venta **de la misma OE** (antes comparaba contra `oc.precio_unitario`);
+  `% participación OIR`/`importe_oir` igual.
+- **`observaciones_predefinidas`** (combo sin catálogo real detrás) desaparece.
+  `observaciones_libres` se renombra a **`notas_facturacion`**: cambia de propósito
+  (deja de ser nota interna de la orden, pasa a ser la nota que ve Facturación al
+  preparar el CFDI) y de pantalla (se captura en el Cierre, no en la captura/edición
+  normal).
+- **Bug real encontrado y corregido durante la implementación:** la sesión de
+  SQLAlchemy corre con `autoflush=False` (`app/core/db.py`) — `recalcular_rollup_oc()`
+  usa consultas SQL crudas que no veían filas `OrdenEstacion`/`OrdenEstacionDia` recién
+  agregadas en la MISMA transacción sin un flush explícito, produciendo rollups
+  erróneos (stale/cero). Fix: `db.flush()` como primera línea de la función.
+- **Bug de UX corregido:** al clonar una OrdenEstacion y cambiar de estación en el
+  formulario, `onEstacionChange` limpiaba Producto/Duración/Tarifa aunque vinieran de
+  un clon — condición cambiada a `if (estacionId && !clonarDesde)`, reutilizando el
+  mecanismo YA EXISTENTE de tarifa sugerida (`tarifaSugerida`, por estación+producto+
+  duración) en vez de inventar estado nuevo.
+- **Frontend:** `OrdenClienteForm`/`OrdenClienteDetailPanel` pierden los campos/
+  cálculos de tarifa única y la sección "Observaciones internas"; el detalle de la OC
+  gana una tabla "Desglose económico por emisora" (`totalesPorEstacion()`,
+  `selectors.ts`), reemplazando el concepto "Distribución de spots por estación"
+  (`balanceSpotsOC`, retirado — ya no hay un total capturado contra qué comparar).
+  `OrdenEstacionForm` separa "Venta (cliente)" de "Costo (emisora)" en dos secciones, y
+  agrega un panel de "Utilidad" (`montoUtilidad = subtotal_venta − importe_estacion`,
+  `pctUtilidad = montoUtilidad / subtotal_venta`, ambos pre-IVA) — cálculo nuevo,
+  solo en el frontend, no persistido.
+- **`FacturaClienteService`**: los puntos que leían `oc.precio_unitario` para armar el
+  renglón por estación pasan a leer `oe.precio_unitario_cliente` de la estación
+  correspondiente; las lecturas de totales de la orden completa siguen funcionando
+  porque ahora son rollup.
+
+**Pendientes 1812 (petición del usuario, 2026-12-21/22) — ampliaciones sobre la misma
+rama, documento "Pendientes 1812.pdf":**
+
+- **Cierre de la orden:** nuevo campo booleano `OrdenCliente.
+  facturacion_por_conducto_agencia` (checkbox "Por conducto de la Agencia", capturado
+  junto con `notas_facturacion` en `POST /clientes/{id}/cerrar`). Nueva tabla
+  `orden_cliente_documento` ("Documentos adicionales" — N archivos, cualquier formato
+  salvo ejecutables/scripts, lista PLANA sin concepto de "default" ni orden, mismo
+  patrón que `OrdenEstacionEvidencia`; endpoints dedicados `GET`/`POST`/`DELETE
+  /clientes/{id}/documentos` + descarga).
+- **Pantalla de Facturación:** "Concepto y observaciones" despliega `notas_facturacion`
+  de solo lectura (no editable ahí — la captura/edita F1). Si
+  `facturacion_por_conducto_agencia` viene en `True`, el formulario de alta precarga
+  "Por conducto de `<agencia>`" en Observaciones Adicionales (editable después, igual
+  que el resto de las sugerencias del formulario) — `OrdenPorFacturarRead`/
+  `OrdenesPorFacturarRepository.listar()` exponen ambos campos nuevos.
+- **Captura de Reales:** `<input type="time">` del horario gana `step="1"` (permite
+  capturar segundos — la BD ya los soportaba vía `hora_sql()`, solo faltaba el input).
+  Nueva columna `Verificacion.orden_estacion_audio_id_real` (nullable, FK a
+  `orden_estacion_audio`) — "Versión del material": qué audio de "Material a
+  Transmitir" de verdad se transmitió ese día, capturado al avanzar a 2.3
+  (`OrdenEstacionDiaRealIn.orden_estacion_audio_id_real`, validado contra la misma OE
+  igual que `asignar_audio_dia`). "Diferencia en material" es puramente un cálculo del
+  frontend (`RealesForm.tsx`, compara contra `orden_estacion_audio_id` programado del
+  día) — no se persiste ninguna bandera, es derivado.
+- **Confirmado ya resuelto, fuera de alcance de esta ampliación:** "cuando cargues el
+  Layout borre todo lo que generó el sistema en automático" — ya implementado desde
+  antes en esta misma rama (ADR-147/149/151/157/174b, `_parsear_layout_reales_csv` +
+  `onLayoutAplicado`): el backend concilia el layout contra TODO lo programado y manda
+  overrides con `spots=0` para los días que el archivo no menciona, así que la tabla ya
+  refleja únicamente lo que trae el layout.
+
+**Verificado:** migraciones con viaje redondo upgrade/downgrade/upgrade en SQLite
+(`4c7dfc420fea`, `8dedc455aaeb`, `974143aea076`). Suite completa de backend en verde,
+`ruff` sin errores. Frontend: `tsc --noEmit` limpio, `eslint` sin errores nuevos (7
+warnings pre-existentes sin relación), suites de `src/modules/ordenes` y
+`src/modules/facturacion` en verde (con una flakiness de aislamiento entre archivos
+pre-existente, NO causada por esta rama, ya señalada al usuario).
+
+**Pendiente, no entregado en esta rama:** documentación viva de los módulos
+`docs/modulos/ordenes.md`/`facturacion.md` no existe todavía (solo `jobs.md` existe hoy
+en `docs/modulos/`) — crearla es trabajo aparte, de mayor alcance que esta feature, y
+no se improvisó aquí.
+
+### ADR-304 — Pendientes 1812: QA de "Capturar Reales" (segundos, "Editar Reales", auditoría de cambios) y se quita "% participación OIR" de pantalla
+
+Correcciones reportadas por el usuario tras probar la QA de ADR-309, con capturas:
+
+- **Segundos siempre editables:** un horario capturado sin segundos (p.ej. "Generar
+  días desde calendario", que usa `<input type="time">` sin `step`) llegaba a
+  "Capturar Reales" como `"HH:MM"` — el input nativo con `step="1"` solo expone los
+  segundos como editables si el valor YA trae `"HH:MM:SS"`. Fix: `conSegundos()` en
+  `RealesForm.tsx` completa con `:00` antes de pintar el valor, en los 3 inputs de
+  horario (fila existente, fila en modo layout, día nuevo del layout).
+- **Columna recortada:** "Horario de transmisión" no cabía en su 13% de ancho y se
+  veía cortado — se abrevia a "Horario" (la fecha ya tiene su propia columna, no hace
+  falta repetir "de transmisión").
+- **"Editar Reales":** mientras la OT no esté cerrada (`programados_conciliados` en el
+  vocabulario v5, es decir `en_transmision`/`en_revision` en la spec), el mismo botón
+  que antes decía siempre "→ Capturar reales (2.3)" ahora se reetiqueta "✎ Editar
+  Reales" — mismo handler (`onCapturarReales`), mismo formulario, el cierre sigue
+  pasando exactamente igual al dar "Avanzar a 2.3". **Decisión de alcance (confirmada
+  con el usuario):** NO se construyó edición de Reales DESPUÉS de cerrada la OT —
+  `avanzar_reales` sigue siendo atómico (crea `Verificacion`/`Incidencia` y cierra en
+  la misma transacción); corregir una Verificacion ya creada sigue siendo el hueco
+  conocido y sin resolver documentado en `verificacion.py` (decisión de producto
+  pendiente, fuera de esta ampliación).
+- **Fecha editable + auditoría de cambios:** antes de cerrar la OT, ahora también se
+  puede mover de fecha un día YA programado (antes solo hora/material eran editables;
+  la fecha de un día existente era de solo lectura). Mecanismo:
+  - `OrdenEstacionDiaRealIn` gana `fecha_transmision_real: date | None` (`None` = sin
+    cambio). `avanzar_reales` valida que la nueva fecha siga dentro de la campaña de
+    la OC (mismo candado que cualquier fecha de la orden) y, si cambia de verdad,
+    actualiza `OrdenEstacionDia.fecha_transmision` en el mismo día (no hay columna
+    "fecha_real" separada — se sobrescribe la programada, igual que ya se hacía
+    implícitamente con `spots_programados`/`spots_verificados`).
+  - **Se audita en `LogCambioParametro`** — se reutiliza EL MISMO mecanismo genérico
+    que ya traía `precio_spot` vs. tarifa de catálogo (`entidad=self.entidad`,
+    `entidad_id=orden_estacion_id`), con `campo="fecha_transmision_real"` (anterior/
+    nuevo = fechas ISO) y `campo="material_transmitido_real"` (anterior/nuevo =
+    `nombre_archivo` del audio, no el UUID — legible en el historial). Sin `motivo`
+    obligatorio: a diferencia de `precio_spot`, esto no es un parámetro sensible con
+    permiso por campo, es una corrección operativa que solo necesita quedar
+    trazada.
+  - **Cero endpoints nuevos:** como ambos usan el mismo `(entidad, entidad_id)` que ya
+    usaba `precio_spot`, el historial se sirve con el endpoint/llamada YA EXISTENTE
+    (`GET .../historial-tarifa`, `historialTarifaOrdenEstacionApi`). El panel de
+    detalle de la OE renombra la sección "Historial de cambios de tarifa" →
+    "Historial de cambios" y antepone una etiqueta por `campo`
+    (`CAMPO_LABEL`: "Tarifa"/"Fecha de transmisión"/"Material transmitido") para
+    distinguir los 3 tipos mezclados en la misma lista.
+- **Se quita de pantalla "% participación OIR"** (`OrdenEstacionForm.tsx`, panel
+  "Cálculos Costo"; `OrdenEstacionDetailPanel.tsx`, bloque "Desglose económico") — el
+  campo `OrdenEstacion.porcentaje_participacion_oir` y su uso para calcular
+  `importe_oir`/los recuadros "OIR (margen)"/"Afiliado" NO se tocan, solo se deja de
+  mostrar el %/fórmula en pantalla (petición explícita del usuario, con captura).
+
+**Verificado:** suite completa de backend en verde (incluye 3 pruebas nuevas en
+`test_f1_07_material_a_transmitir.py`: persiste+audita cambio de fecha, rechaza fecha
+fuera de campaña, audita cambio de material con nombres legibles). Frontend: `tsc
+--noEmit` limpio en los archivos tocados (2 errores preexistentes en
+`OrdenClienteForm.tsx`/`fixtures.ts`, no relacionados, ya señalados aparte);
+`OrdenEstacionDetailPanel.test.tsx`/`OrdenEstacionForm.test.tsx`/`RealesForm.test.tsx`
+(89 pruebas) en verde.
+
+### ADR-305 — Pendientes 1812: segunda tanda de QA (panel de OC, comisiones con IVA, Tarifa venta/costo y Siglas+Tipo en OT, PDF #1/#3)
+
+**Contexto:** nueva ronda de bugs de QA sobre la misma feature (rama
+`Feature/TarifaClientePorEstacion`), reportados con 5 capturas. Algunos bullets del
+mensaje del usuario venían copiados tal cual del documento maestro "Pendientes 1812" (p.
+ej. "quitar % participación OIR" ya se había resuelto en ADR-304; las capturas que lo
+acompañaban eran de ANTES de ese fix, no un bug nuevo) — se verificó contra el código
+actual antes de tocar nada, en vez de asumir que todo lo pegado era nuevo.
+
+- **Panel de Orden de Servicio más ancho:** la tabla "Desglose económico por emisora"
+  (7 columnas, agregada en ADR-309) y la de "% Comisiones (snapshot)" obligaban a hacer
+  scroll horizontal en los ~420px por default del panel de detalle.
+  `OrdenClienteListPage.tsx` ahora pasa `detailWidth="560px"` a `ListDetailLayout`
+  (mecanismo YA EXISTENTE, mismo valor que ya usan las pantallas de Facturación —
+  `FacturasAfiliadoPage.tsx`/`FacturasAgenciaPage.tsx`/`FacturasVendedorPage.tsx` — para
+  este mismo problema). Ningún cambio en las tablas mismas.
+- **Comisiones de vendedor con IVA:** `CommissionSnapshotBlock.tsx` mostraba una sola
+  columna "Monto" — en realidad el monto SIN IVA de la comisión (`OrdenCliente.total
+  (C/IVA) × % snap / 100`, igual que `_calcular_comision` del backend en
+  `factura_vendedor.py`/`factura_agencia.py`: la comisión todavía no lleva su propio
+  IVA ahí, se le agrega al facturarla al vendedor/agencia). Se renombra a "Monto S/IVA"
+  y se agrega "Monto con IVA" (`monto × 1.16`), también en la fila de total — sin tocar
+  el cálculo existente, solo exponiendo el con-IVA que antes no se mostraba.
+- **"Tarifa venta"/"Tarifa costo" en el panel derecho de la OT:** `OrdenEstacionForm.tsx`
+  (edición) ya distinguía "Cálculos Venta"/"Cálculos Costo" desde ADR-309, pero
+  `OrdenEstacionDetailPanel.tsx` (solo lectura) seguía mostrando una sola "Tarifa por
+  spot" ambigua (en realidad el COSTO, `precio_spot`) sin dejar ver la tarifa VENTA
+  (`precio_unitario_cliente`) en ningún lado del detalle. Se agrega un renglón de 2
+  columnas (Tarifa venta / Tarifa costo) antes del importe; el importe y el desglose
+  OIR/Afiliado de abajo NO cambian (siguen derivándose del costo, cálculo preexistente
+  sin tocar).
+- **Estación como "Siglas + Tipo":** mismo criterio que ya usa el PDF #1 desde ADR-309
+  (`titulo_estacion` en `orden_estacion_pdf.py`, p.ej. "XHHO FM"), ahora también en
+  `OrdenEstacionDetailPanel.tsx` (badge del encabezado + campo "Estación" de "Estación /
+  plaza / afiliado") vía el nuevo helper `descripcionEstacion()` — con el mismo
+  fallback a `nombre_estacion (frecuencia)` si la estación no tiene siglas capturadas.
+- **PDF #1 (Orden de servicio):** "Número de orden" (folio de la OT) se reordena justo
+  debajo de "Solicitud Orden" (folio del cliente) en la columna izquierda de
+  `tabla_campos` — antes quedaba hasta el final. Solo se reordena esa columna; la
+  derecha (Duración/Total de Spots/Precio Unitario/Total de Días/Importe/I.V.A./Total)
+  no cambia de fila.
+- **PDF #3 (Horarios reales):** dos fixes:
+  - `_hora_24h()` (único uso: la columna HORA de este PDF) formateaba `"%H:%M"` —
+    perdía los segundos aunque la OE sí los tuviera capturados (ADR-304 ya los hace
+    editables en "Capturar Reales", `step="1"`). Ahora `"%H:%M:%S"`.
+  - Se agrega la columna "VERSION" (sin acento, mismo criterio que
+    "DESCRIPCION"/"EMISORA" en esta tabla) con el material transmitido de cada spot —
+    reutiliza `_nombre_material()`, el mismo helper que ya resolvía esto para PDF #2
+    (Programados); no se inventa un fallback nuevo (si el spot no tiene audio propio
+    asignado, muestra "—", igual que Programados).
+- **Tarifa sugerida desde catálogo:** el usuario pidió "hacer una prueba de que traiga
+  una tarifa del catálogo" — esta sugerencia (`_tarifa_sugerida`, solo para el lado
+  COSTO/`precio_spot`; el catálogo `TarifaPlaza` es la tarifa que se le paga al
+  afiliado, no existe un catálogo equivalente para la tarifa VENTA al cliente) ya tenía
+  cobertura completa en `test_f1_05_ordenes_escritura.py`
+  (`test_crear_oe_precio_igual_a_tarifa_sugerida_...`,
+  `test_crear_oe_precio_distinto_a_tarifa_sugerida_...`, etc.) desde antes de esta rama
+  — se confirmó que sigue en verde tras el refactor Venta/Costo, sin escribir pruebas
+  nuevas (no había brecha que cerrar). Si el usuario se refería a una sugerencia de
+  catálogo también para la tarifa VENTA, es una decisión de producto nueva (no existe
+  ese catálogo hoy) — pendiente de confirmar.
+
+**Verificado:** backend — suite completa en verde (incluye 2 pruebas nuevas en
+`test_f1_06_ordenes_pdf.py`: segundos reflejados en HORA, columna VERSION con el
+material asignado al día) + `ruff` limpio; se actualizó
+`test_pdf_reales_ya_no_tiene_columna_spots_por_renglon` para la nueva columna. Frontend
+— `tsc --noEmit`/`eslint` limpios en los archivos tocados (mismos 2 errores
+preexistentes de siempre, sin relación); 81 pruebas en verde
+(`OrdenEstacionDetailPanel.test.tsx`/`OrdenClienteForm.test.tsx`/
+`OrdenClienteDetailPanel.test.tsx`/`OrdenClienteListPage.test.tsx`).
+
+### ADR-306 — Pendientes 1812: los segundos de "Capturar Reales" no se veían hasta entrar a editar
+
+**Contexto:** el usuario probó el fix de ADR-304 ("que se vean los segundos... desde que
+se despliega la pantalla") y reportó que "no quedó" — con captura de "Capturar reales"
+mostrando la columna HORARIO en "08:01", "09:01", etc., sin segundos, para filas que
+todavía no se habían editado.
+
+**Causa:** ADR-304 solo agregó el helper `conSegundos()` (completa "HH:MM" → "HH:MM:00")
+al `value` del `<input type="time" step="1">` del modo EDICIÓN de cada fila
+(`RealesForm.tsx`). La celda de SOLO LECTURA que se ve antes de presionar "Editar" — la
+que aparece en la captura del usuario — seguía imprimiendo `fila.hora_inicio`/
+`ov.hora_inicio`/`d.hora` tal cual, sin pasar por `conSegundos()`. Había 3 puntos con el
+mismo problema: la tabla de días programados (sin layout cargado), la de overrides de
+layout aplicado, y la de días nuevos propuestos por un layout.
+
+**Fix:** se aplica `conSegundos()` también a las 3 celdas de solo lectura. No se tocó
+`soloHoraMinuto()` (`adapters/fromApi.ts`), que trunca a propósito todo `hora_inicio`/
+`hora_termino` que llega del backend a "HH:MM" — es una simplificación preexistente del
+modelo v5 del frontend (no un objetivo de este fix); lo que pidió el usuario fue
+exactamente que los segundos aparezcan con un valor por default ("00") y editable, no
+preservar segundos ya capturados entre recargas de pantalla — eso el PDF #3 (ADR-305) ya
+lo refleja correctamente porque lee directo del backend, sin pasar por este adaptador.
+
+**Verificado:** cambio solo de frontend. Se actualizaron las 2 aserciones de
+`RealesForm.test.tsx` que esperaban el texto sin segundos ("09:00" → "09:00:00") y se
+agregó una prueba nueva que cubre específicamente la celda de solo lectura de un día sin
+override — 24 pruebas en verde en `RealesForm.test.tsx`; `eslint`/`tsc --noEmit` limpios
+en el componente y la prueba.
+
+### ADR-307 — Pendientes 1812: "Editar Reales" deja de ser terminal — se permite reabrir mientras la ORDEN no esté cerrada
+
+**Contexto:** el usuario reportó, con captura de "Órdenes de Transmisión" mostrando el
+sub-estado "2.3 Reales conciliados", que capturar Reales y avanzar a 2.3 dejaba la OT sin
+forma de volver a editar esa captura. Pidió explícitamente: mientras la Orden (OC) no se
+cierre, "Capturar Reales" debe seguir siendo editable; solo al cerrar la OC debe
+bloquearse. Antes de programar se presentó un plan corto (confirmado por el usuario) —
+esto es un cambio de máquina de estados, no solo de UI: el propio docstring de
+`verificacion.py` (Tanda 4, auditoría de migración a RDS) ya dejaba anotado este hueco
+como decisión de negocio pendiente ("¿se permite editar una Verificacion ya usada para
+cerrar una OE?").
+
+- **Backend (`OrdenEstacionService.avanzar_reales`):** la precondición de estatus ahora
+  acepta también `cerrada` (antes solo `asignada`/`en_transmision`), SIEMPRE que la
+  `OrdenCliente` padre no esté en `FROZEN_STATES_OC` (`orden_cerrada`/`facturada`/
+  `cobrada` — el mismo corte que ya usa el resto del módulo); si ya cerró, 409 claro.
+- **El bucle por día pasa de INSERT ciego a UPSERT:** antes creaba una `Verificacion`
+  nueva por cada llamada — una segunda llamada sobre el mismo día violaría
+  `uq_verificacion_orden_estacion_dia`. Ahora, si ya existe una `Verificacion` para ese
+  `orden_estacion_dia_id`, se ACTUALIZA en el lugar (`spots_verificados`,
+  `fecha_verificacion`, `notas_verificacion`, `orden_estacion_audio_id_real`) — el
+  `updated_at` nulable que ya traía el modelo desde Tanda 4 (agregado "por el costo
+  asimétrico", sin usarlo entonces) por fin se dispara. Mismo criterio para su
+  `Incidencia`: si la diferencia sigue siendo distinta de cero se actualiza en el lugar
+  (spots/diferencia/monto) SIN tocar `resolucion` (si CxC/CxP ya la resolvió, esa
+  resolución se conserva aunque cambien los números); si la diferencia desaparece al
+  corregir, la `Incidencia` que había quedado se borra.
+- **Auditoría de "Diferencia en material" más precisa al reabrir:** el "anterior" que se
+  audita ahora compara contra la ÚLTIMA versión real ya capturada (si existe), no contra
+  la programada — evita que re-guardar sin cambiar nada de material genere una entrada de
+  bitácora falsa en una segunda pasada.
+- **Frontend (`OrdenEstacionDetailPanel.tsx`):** en `reales_conciliados`, "✎ Editar
+  Reales" aparece junto a "Ver verificación →" mientras `oc.estatus_orden` no esté en
+  `FROZEN_STATES`; desaparece (queda solo "Ver verificación →", como antes) una vez que
+  la OC se cierra. Reutiliza el mismo `RealesForm`/`avanzarAReales` que la primera
+  captura — no hubo que tocar nada más de esa ruta.
+- **Reducer de estado global (`OrdenesContext.tsx`):** `AGREGAR_INCIDENCIAS` solo
+  filtraba duplicados por `id` y se quedaba con la versión vieja — invisible mientras
+  reabrir no era posible, pero ahora sí importa: al reabrir, una Incidencia actualizada
+  llega con el MISMO `id` y antes se descartaba. Pasa a ser un upsert por `id` (la
+  entrante gana), para que la pantalla "Incidencias" no se quede mostrando números
+  viejos dentro de la misma sesión.
+
+**Verificado:** backend — 4 pruebas nuevas en `test_f1_05_ordenes_escritura.py`
+(reabrir y reavanzar sin duplicar Verificacion/Incidencia; conserva la `resolucion` ya
+dada; quita la Incidencia si la diferencia desaparece; 409 si la OC ya está cerrada) +
+suite completa en verde + `ruff` limpio. Frontend — 3 pruebas nuevas en
+`OrdenEstacionDetailPanel.test.tsx` (aparece con OC abierta, desaparece con
+`orden_cerrada`/`cobrada`) + las 19 de ese archivo en verde + `eslint`/`tsc --noEmit`
+limpios (mismas 2 fallas preexistentes de siempre en archivos no tocados).
+
+**Corrección sobre ADR-307 — mover la fecha de un día de Reales a una ya ocupada
+truena 500:** al probar "Editar Reales" (recién habilitado arriba), el usuario reportó
+un 500 genérico ("Ocurrió un error interno...") al editar la fecha de un día. Causa
+real: `avanzar_reales` ya permite mover `fecha_transmision_real` (petición previa del
+mismo 1812) pero nunca validó que la fecha nueva no colisionara con OTRO día de la
+misma OE en el mismo horario — `uq_orden_estacion_dia_oe_fecha_hora` rechazaba el
+`UPDATE` como `IntegrityError` sin pasar antes por el manejador de `DomainError` (que sí
+da un mensaje legible, como ya hace el candado gemelo de `dias_nuevos` unas líneas más
+abajo en el mismo método). Se agrega la misma validación "ya existe un día con esa
+fecha+hora" ANTES de mutar `dia.fecha_transmision`, con 400 y mensaje claro. El
+historial de cambios ("Material transmitido…") que el usuario vio incompleto no era un
+hueco de auditoría aparte: la bitácora de `fecha_transmision_real` ya existía desde
+antes, simplemente nunca llegaba a registrarse porque la transacción completa se
+revertía al tronar el `UPDATE`.
+
+**Verificado:** 2 pruebas nuevas en `test_f1_05_ordenes_escritura.py` (choque de
+fecha+hora da 400 y no deja nada a medias — ninguna `Verificacion` generada, la OE
+sigue en `asignada`; sin choque, se mueve la fecha, se audita y la bitácora queda con
+`campo="fecha_transmision_real"`) + suite completa en verde + `ruff` limpio.
+
+**Aclaración (mismo día, el usuario no veía el día que supuestamente chocaba):** el
+mensaje original ("cambia también el horario o elige otra fecha") era engañoso. La
+columna "Horario" de un día YA EXISTENTE en "Capturar Reales" (sin layout cargado) es
+solo la hora REAL capturada para el badge visual "fuera de horario" (ADR-247) — NUNCA se
+manda al backend (`realesToApi` solo manda `fecha_transmision_real`, no hora) ni cambia
+`OrdenEstacionDia.hora_inicio`. El choque se evalúa, correctamente, contra el horario
+PROGRAMADO del día (el que de verdad persiste), no contra lo que el usuario alcanza a
+escribir en esa casilla — de ahí que "no lo viera": estaba comparando con un día
+"invisible" en su cabeza (el horario mostrado ya editado) en vez del programado real.
+Se corrige el mensaje para nombrar el horario programado exacto y dejar claro que
+"Capturar Reales" no lo mueve, solo la fecha — sin prometer una solución que no existe.
+El usuario confirmó que, por ahora, el campo "Horario" se queda tal cual (solo visual) —
+no se agrega soporte para moverlo de verdad.
+
+**Complemento (mismo día): "cambio de fecha" en la columna Resultado.** Al mover solo la
+fecha (sin tocar spots/horario/material), la columna "Resultado" quedaba en blanco —
+`modificado` ya detectaba el cambio (vía `distinto()`), pero ninguna de las 3 marcas
+existentes (+N bonif./N desc./fuera de horario) aplicaba. Se agrega `difFecha` (mismo
+criterio que `difMaterial`, comparando `fila.fecha` contra `programado.fecha`) y su badge
+"cambio de fecha", en los 2 bloques de la tabla (sin layout / con layout cargado).
+
+**Verificado:** prueba nueva en `RealesForm.test.tsx` — edita la fecha de un día vía el
+botón "Editar" + `DateInput` (acepta ISO directo "aaaa-mm-dd" sin máscara, pensado para
+pruebas automatizadas) y confirma que aparece "cambio de fecha" en vez de "sin cambio" —
+25 pruebas en verde en ese archivo; `eslint`/`tsc --noEmit` limpios.
+
+### ADR-308 — Pendientes 1812: el horario de un día ya existente en "Capturar Reales" ahora sí se guarda
+
+**Contexto:** al revisar el PDF #3 impreso, el usuario notó que (1) la columna VERSION
+no reflejaba un cambio de material que sí había capturado, y (2) la columna HORA
+mostraba todos los segundos en "00" aunque había editado el horario con segundos. Se
+investigaron ambos por separado:
+
+1. **VERSION no reflejaba el material real (bug real, ya corregido arriba en este
+   mismo ADR-307 antes de este bloque):** PDF #3 reusaba `_nombre_material` —pensado
+   para PDF #2, que solo conoce el material PROGRAMADO (`OrdenEstacionDia.
+   orden_estacion_audio_id`)— en vez de `Verificacion.orden_estacion_audio_id_real`.
+   Se agrega `_nombre_material_real(dia, verificacion, audios)`, que prioriza la
+   versión real capturada y cae al programado si no se capturó una distinta — mismo
+   criterio que ya usa el frontend (`nombreAudio` en `RealesForm.tsx`).
+2. **HORA siempre en "00" de segundos — NO era un bug del PDF:** se confirmó (ver el
+   bloque anterior de este mismo ADR) que el campo "Horario" de un día YA EXISTENTE en
+   "Capturar Reales" nunca se mandaba al backend — solo alimentaba el badge visual
+   "fuera de horario". Ahí se le preguntó al usuario si quería que se guardara de
+   verdad y dijo que sí, con el mismo mecanismo que ya tiene mover la fecha.
+
+**Cambio de alcance (aprobado por el usuario):** se agrega `hora_transmision_real: time
+| None` a `OrdenEstacionDiaRealIn` — mismo patrón que `fecha_transmision_real`:
+`None` = sin cambio, se audita en `LogCambioParametro` (`campo="hora_transmision_real"`,
+nueva etiqueta "Horario de transmisión" en `CAMPO_LABEL` del frontend), y valida que la
+combinación final fecha+horario no choque con otro día de la misma OE
+(`uq_orden_estacion_dia_oe_fecha_hora`). El bloque que antes solo validaba
+`fecha_transmision_real` se reescribe para validar fecha Y horario JUNTOS, con la
+combinación FINAL (si uno de los dos no cambió, se usa el valor que ya tenía el día) —
+mover ambos en la misma captura es válido aunque cada uno por separado "chocara" con el
+otro (p.ej. mover un día al día del otro spot Y cambiarle el horario a uno libre ahí).
+Al cambiar el horario, se actualizan `hora_inicio` Y `hora_fin` al mismo valor (ADR-196:
+en Reales cada renglón es un solo punto en el tiempo, no un rango — mismo criterio que
+ya asume el override local del frontend). Frontend: `realesToApi` ahora manda
+`hora_transmision_real: row.hora_inicio` (antes se descartaba silenciosamente).
+
+**Verificado:** 4 pruebas nuevas en `test_f1_05_ordenes_escritura.py` (choque de
+horario da 400 sin dejar nada a medias; se persiste y audita sin choque; mover fecha Y
+horario juntos a una combinación libre que individualmente "chocaría"); 1 prueba nueva
+en `test_f1_06_ordenes_pdf.py` (segundos capturados vía edición de Reales, no solo
+desde la creación de la OE, sí se reflejan en el PDF) + 1 prueba del bug de VERSION
+(material real distinto del programado sí aparece, el programado no) + suite completa
+en verde + `ruff` limpio. Frontend — `eslint`/`tsc --noEmit` limpios en los archivos
+tocados (mismos 2 errores preexistentes de siempre); 44 pruebas en verde
+(`RealesForm.test.tsx`/`OrdenEstacionDetailPanel.test.tsx`).

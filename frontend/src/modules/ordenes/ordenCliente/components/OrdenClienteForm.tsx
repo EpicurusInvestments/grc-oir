@@ -50,11 +50,10 @@ import { useDuracionesSpot } from "@/modules/catalogos/duracionSpot/hooks";
 import { SIN_RESULTADO } from "@/modules/catalogos/duracionSpot/types";
 import { formatDomicilio } from "@/shared/lib/formatDomicilio";
 import type { HistorialCambio } from "@/shared/types";
-import { DateInput, FieldTag, MoneyInput, SavingOverlay, SearchableSelect, SensitiveField } from "@/shared/ui";
+import { DateInput, FieldTag, SavingOverlay, SearchableSelect, SensitiveField } from "@/shared/ui";
 
 import { AdjuntoOrdenInput } from "../../components/AdjuntoOrdenInput";
-import { FROZEN_STATES, IVA_RATE, OBS_PREDEFINIDAS } from "../../constants";
-import { fmtMonto } from "../../format";
+import { FROZEN_STATES } from "../../constants";
 import {
   agencias,
   anunciantes,
@@ -68,7 +67,7 @@ import {
   vendedores,
 } from "../../state/catalogosCache";
 import { esComisionOverride } from "../../state/selectors";
-import type { EstadoOC, OrdenClienteInput } from "../../types";
+import type { EstadoOC, OrdenCliente, OrdenClienteInput } from "../../types";
 
 const esSinResultado = (v: string) => v.trim().toLowerCase() === SIN_RESULTADO;
 
@@ -128,31 +127,11 @@ function buildSchema(fechaInicioOriginal: string, fechaVentaOriginal: string) {
     // (p.ej. Mención puede quedarse sin ninguna, "sin resultado" nunca es seleccionable).
     producto_tarifa: z.string().trim().min(1, "Selecciona un producto.").max(60),
     duracion_spot: z.string().optional(),
-    total_spots: z
-      .string()
-      .trim()
-      .min(1, "El total de spots es obligatorio.")
-      .refine((v) => Number.isInteger(Number(v)) && Number(v) >= 1, "Debe ser un entero ≥ 1."),
-    // ADR-067: spots que se transmiten pero no se cobran al cliente. Opcional (default 0);
-    // se valida contra total_spots más abajo, en el .refine de nivel de objeto, porque aquí
-    // todavía no se conoce el otro valor.
-    cantidad_spots_bonificables: z
-      .string()
-      .trim()
-      .optional()
-      .refine((v) => v == null || v === "" || (Number.isInteger(Number(v)) && Number(v) >= 0), "Debe ser un entero ≥ 0."),
-    precio_unitario: z
-      .string()
-      .trim()
-      .min(1, "El precio unitario es obligatorio.")
-      .refine((v) => Number.isFinite(Number(v)) && Number(v) > 0, "Debe ser un número > 0."),
     vendedor_principal_id: z.string().min(1, "Selecciona el vendedor principal."),
     vendedor_secundario_id: z.string().optional(),
     porcentaje_comision_vendedor_principal_snap: numeroOpcionalPct(),
     porcentaje_comision_vendedor_secundario_snap: numeroOpcionalPct(),
     porcentaje_comision_agencia_snap: numeroOpcionalPct(),
-    observaciones_predefinidas: z.string().optional(),
-    observaciones_libres: z.string().trim().max(1000).optional(),
     odc_pdf_ref: z.string().optional(),
     motivo_cambio_comision: z.string().trim().max(500).optional(),
     motivo_cambio_fecha: z.string().trim().max(500).optional(),
@@ -178,10 +157,6 @@ function buildSchema(fechaInicioOriginal: string, fechaVentaOriginal: string) {
     .refine((d) => d.fecha_fin_campania >= d.fecha_inicio_campania, {
       path: ["fecha_fin_campania"],
       message: "La fecha de fin debe ser mayor o igual que la de inicio.",
-    })
-    .refine((d) => Number(d.cantidad_spots_bonificables || 0) <= Number(d.total_spots || 0), {
-      path: ["cantidad_spots_bonificables"],
-      message: "No puede exceder el total de spots.",
     })
     // Bug corregido (petición del usuario, con captura): no se puede facturar a la
     // agencia sin haber seleccionado una. El radio ya no se puede elegir sin agencia
@@ -214,12 +189,10 @@ interface OrdenClienteFormProps {
   title: string;
   isEdit?: boolean;
   estatusActual?: EstadoOC;
-  defaultValues?: Partial<OrdenClienteInput>;
-  /** Nº de OrdenEstacion YA creadas para esta OC (solo aplica en edición). Aviso, no
-   *  candado: cambiar la tarifa aquí no toca las OE existentes (cada una guarda su
-   *  propio `precio_spot`), pero conviene que quien edita sepa que ya hay órdenes
-   *  internas con la tarifa vieja antes de tocarla. */
-  oeCount?: number;
+  // Se agregan (`subtotal`/`iva`/`total`/etc.) campos de `OrdenCliente` que ya no están
+  // en `OrdenClienteInput` (Tarifa de Cliente por Estación, 2026-12-21) — el rollup
+  // calculado solo se LEE aquí (estimación de comisiones), nunca se captura.
+  defaultValues?: Partial<OrdenCliente>;
   /** Bug corregido (petición del usuario, con captura — ADR-250): historial de
    *  `LogCambioParametro` de ESTA OC (ya filtrado por `entidad_id`, viene de
    *  `state.historialComisiones`) — se usa solo para precargar el combo "Motivo del
@@ -239,7 +212,6 @@ export function OrdenClienteForm({
   isEdit = false,
   estatusActual,
   defaultValues,
-  oeCount = 0,
   historialComisiones = [],
   submitting,
   submitError,
@@ -294,16 +266,11 @@ export function OrdenClienteForm({
       fecha_fin_campania: defaultValues?.fecha_fin_campania ?? "",
       producto_tarifa: defaultValues?.producto_tarifa ?? "",
       duracion_spot: defaultValues?.duracion_spot ?? "",
-      total_spots: vacio(defaultValues?.total_spots),
-      cantidad_spots_bonificables: vacio(defaultValues?.cantidad_spots_bonificables ?? 0),
-      precio_unitario: vacio(defaultValues?.precio_unitario),
       vendedor_principal_id: defaultValues?.vendedor_principal_id ?? "",
       vendedor_secundario_id: defaultValues?.vendedor_secundario_id ?? "",
       porcentaje_comision_vendedor_principal_snap: vacio(defaultValues?.porcentaje_comision_vendedor_principal_snap),
       porcentaje_comision_vendedor_secundario_snap: vacio(defaultValues?.porcentaje_comision_vendedor_secundario_snap),
       porcentaje_comision_agencia_snap: vacio(defaultValues?.porcentaje_comision_agencia_snap),
-      observaciones_predefinidas: defaultValues?.observaciones_predefinidas ?? "",
-      observaciones_libres: defaultValues?.observaciones_libres ?? "",
       odc_pdf_ref: defaultValues?.odc_pdf_ref ?? "",
       motivo_cambio_comision: ultimoMotivoComision,
       motivo_cambio_fecha: "",
@@ -475,17 +442,6 @@ export function OrdenClienteForm({
   // TarifaForm.tsx/OrdenEstacionForm.tsx — los 4 comparten el mismo mecanismo).
   const crearMotivoFecha = useCrearMotivoCambio();
 
-  const totalSpots = Number(watch("total_spots")) || 0;
-  const spotsBonificables = Math.min(Number(watch("cantidad_spots_bonificables")) || 0, totalSpots);
-  const precioUnitario = Number(watch("precio_unitario")) || 0;
-  // ADR-067: el subtotal/IVA/total se calculan sobre lo FACTURABLE (total_spots menos los
-  // bonificables), no sobre el total de spots — mismo criterio que `totalesOC` (selectors.ts).
-  const spotsFacturables = totalSpots - spotsBonificables;
-  const subtotalBonificables = spotsBonificables * precioUnitario;
-  const subtotal = spotsFacturables * precioUnitario;
-  const subtotalBruto = subtotal + subtotalBonificables;
-  const iva = subtotal * IVA_RATE;
-  const total = subtotal + iva;
   const dias =
     fechaInicio && fechaFin
       ? Math.floor((new Date(fechaFin).getTime() - new Date(fechaInicio).getTime()) / 86_400_000) + 1
@@ -536,12 +492,6 @@ export function OrdenClienteForm({
   }, [motivosComisionQuery.data]);
   const crearMotivoComision = useCrearMotivoCambio();
 
-  const estimaciones = [
-    vpId && pctVp ? { label: "Vendedor principal", pct: Number(pctVp), monto: (total * Number(pctVp)) / 100 } : null,
-    vsId && pctVs ? { label: "Vendedor secundario", pct: Number(pctVs), monto: (total * Number(pctVs)) / 100 } : null,
-    agId && pctAg ? { label: "Agencia", pct: Number(pctAg), monto: (total * Number(pctAg)) / 100 } : null,
-  ].filter(Boolean) as { label: string; pct: number; monto: number }[];
-
   // ── override badges (vs. default del catálogo del vendedor/agencia elegido) ──
   const badgeOverride = (pct: string | undefined, defaultCatalogo?: number) => {
     if (defaultCatalogo == null || !pct) return null;
@@ -574,9 +524,6 @@ export function OrdenClienteForm({
       fecha_fin_campania: data.fecha_fin_campania,
       producto_tarifa: data.producto_tarifa?.trim() || null,
       duracion_spot: data.duracion_spot || null,
-      total_spots: Number(data.total_spots),
-      cantidad_spots_bonificables: Number(data.cantidad_spots_bonificables) || 0,
-      precio_unitario: Number(data.precio_unitario),
       vendedor_principal_id: data.vendedor_principal_id,
       vendedor_secundario_id: data.vendedor_secundario_id || null,
       porcentaje_comision_vendedor_principal_snap: canEditComisiones
@@ -594,8 +541,9 @@ export function OrdenClienteForm({
           ? Number(data.porcentaje_comision_agencia_snap)
           : null
         : (defaultValues?.porcentaje_comision_agencia_snap ?? null),
-      observaciones_predefinidas: data.observaciones_predefinidas ?? "",
-      observaciones_libres: data.observaciones_libres?.trim() ?? "",
+      // Tarifa de Cliente por Estación (2026-12-21): `notas_facturacion` ya no se captura
+      // en este formulario — se conserva tal cual (se edita en el Cierre).
+      notas_facturacion: defaultValues?.notas_facturacion ?? "",
       odc_pdf_ref: data.odc_pdf_ref || null,
       // ADR-180: transitorio — solo se manda si de verdad cambió alguna de las dos fechas.
       ...(isEdit && algunaFechaCambio && data.motivo_cambio_fecha?.trim()
@@ -646,8 +594,12 @@ export function OrdenClienteForm({
         <div className="cat-title">{title}</div>
       </div>
 
-      <div style={{ flex: 1, overflow: "auto", padding: 22, display: "grid", gridTemplateColumns: "1fr 340px", gap: 24, alignContent: "start" }}>
-        {/* ── Columna de captura ── */}
+      <div style={{ flex: 1, overflow: "auto", padding: 22 }}>
+        {/* Tarifa de Cliente por Estación (petición del usuario, 2026-12-22): se quita
+            la columna derecha "Cálculos en vivo" — "Días de campaña" ya se muestra en
+            línea junto a las fechas de campaña (abajo) y "Comisiones estimadas" siempre
+            daba $0.00 al alta (el total es un rollup de las OrdenEstacion, 0 hasta que
+            se les asigna alguna) — la columna quedaba vacía/redundante en pantalla. */}
         <div>
           <div className="zone-header">
             <div className="zone-bar a" />
@@ -915,96 +867,6 @@ export function OrdenClienteForm({
                 </select>
               </div>
             </div>
-            <div className="r3">
-              <div>
-                <div className="fl fl-required">Total de spots</div>
-                <input
-                  className="fi"
-                  style={{ fontFamily: "var(--mono)" }}
-                  inputMode="numeric"
-                  disabled={congelado || !productoTarifaActual}
-                  {...register("total_spots")}
-                />
-                <div className="fe">{errors.total_spots?.message}</div>
-              </div>
-              <div>
-                <div className="fl">Spots bonificables</div>
-                <input
-                  className="fi"
-                  style={{ fontFamily: "var(--mono)" }}
-                  inputMode="numeric"
-                  disabled={congelado || !productoTarifaActual}
-                  {...register("cantidad_spots_bonificables")}
-                />
-                <div className="fe">{errors.cantidad_spots_bonificables?.message}</div>
-              </div>
-              <div>
-                <div className="fl fl-required">Precio unitario (MXN, por spot)</div>
-                <Controller
-                  control={control}
-                  name="precio_unitario"
-                  render={({ field }) => (
-                    <MoneyInput
-                      value={field.value}
-                      onChange={field.onChange}
-                      onBlur={field.onBlur}
-                      disabled={congelado || !productoTarifaActual}
-                    />
-                  )}
-                />
-                <div className="fe">{errors.precio_unitario?.message}</div>
-              </div>
-            </div>
-
-            {isEdit && !congelado && oeCount > 0 && (
-              <div
-                style={{
-                  background: "var(--amber-bg)",
-                  color: "var(--amber-text)",
-                  borderRadius: "var(--r)",
-                  padding: "8px 11px",
-                  fontSize: 12,
-                  marginBottom: 10,
-                }}
-              >
-                ⚠ Esta orden ya tiene {oeCount}{" "}
-                {oeCount === 1 ? "Orden de Transmisión creada" : "Órdenes de Transmisión creadas"} con la
-                tarifa anterior; las nuevas usarán la tarifa actualizada.
-              </div>
-            )}
-
-            <div style={{ background: "var(--surface2)", borderRadius: "var(--r)", padding: "12px 14px", marginTop: 4 }} className="r5">
-              <div>
-                <div className="fl">Subtotal</div>
-                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
-                  {fmtMonto(subtotalBruto)}
-                </div>
-              </div>
-              <div>
-                <div className="fl">Spots bonificables</div>
-                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600, color: "var(--red-text)" }}>
-                  {fmtMonto(subtotalBonificables)}
-                </div>
-              </div>
-              <div>
-                <div className="fl">Spots facturables</div>
-                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
-                  {fmtMonto(subtotal)}
-                </div>
-              </div>
-              <div>
-                <div className="fl">IVA ({(IVA_RATE * 100).toFixed(0)}%)</div>
-                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
-                  {fmtMonto(iva)}
-                </div>
-              </div>
-              <div>
-                <div className="fl">Total c/IVA</div>
-                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600, color: "var(--purple-text)" }}>
-                  {fmtMonto(total)}
-                </div>
-              </div>
-            </div>
           </div>
 
           <div className="form-card">
@@ -1258,57 +1120,6 @@ export function OrdenClienteForm({
             )}
           </div>
 
-          <div className="form-card">
-            <div className="form-card-title">Observaciones internas</div>
-            <div className="fl">
-              Observación predefinida <FieldTag origin="catalogo" />
-            </div>
-            <select className="fsel" disabled={congelado} {...register("observaciones_predefinidas")}>
-              <option value="">Ninguna</option>
-              {OBS_PREDEFINIDAS.map((o) => (
-                <option key={o} value={o}>
-                  {o}
-                </option>
-              ))}
-            </select>
-            <div className="fl">Observaciones libres</div>
-            <textarea className="ftxt" rows={2} disabled={congelado} {...register("observaciones_libres")} />
-          </div>
-        </div>
-
-        {/* ── Columna de resumen ── */}
-        <div>
-          <div className="info-panel">
-            <div className="info-panel-title">Cálculos en vivo</div>
-            <div className="fl">Días de campaña</div>
-            <div className="fv mono">{dias != null && dias > 0 ? `${dias} días` : "—"}</div>
-            <div className="fl">Subtotal</div>
-            <div className="fv mono">{fmtMonto(subtotalBruto)}</div>
-            <div className="fl">Spots bonificables</div>
-            <div className="fv mono">{fmtMonto(subtotalBonificables)}</div>
-            <div className="fl">Spots facturables</div>
-            <div className="fv mono">{fmtMonto(subtotal)}</div>
-            <div className="fl">
-              IVA ({(IVA_RATE * 100).toFixed(0)}%)
-            </div>
-            <div className="fv mono">{fmtMonto(iva)}</div>
-            <div className="fl">Total</div>
-            <div className="fv mono" style={{ fontSize: 18, fontWeight: 600, color: "var(--purple-text)" }}>
-              {fmtMonto(total)}
-            </div>
-            {estimaciones.length > 0 && (
-              <>
-                <div className="fl" style={{ marginTop: 8 }}>
-                  Comisiones estimadas <span style={{ fontWeight: 400 }}>(base: total c/IVA)</span>
-                </div>
-                {estimaciones.map((e) => (
-                  <div key={e.label} className="fv" style={{ fontSize: 12, marginBottom: 4 }}>
-                    {e.label} ({e.pct}%): <span className="mono">{fmtMonto(e.monto)}</span>
-                  </div>
-                ))}
-              </>
-            )}
-          </div>
         </div>
       </div>
 

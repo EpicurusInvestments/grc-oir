@@ -39,14 +39,12 @@ export function ordenClienteCreateToApi(input: OrdenClienteInput, motivoComision
     // ADR-167: ambos opcionales — "" (combo sin elegir) se manda como null.
     producto_tarifa: input.producto_tarifa || null,
     duracion_spot: input.duracion_spot || null,
-    precio_unitario: input.precio_unitario,
-    total_spots: input.total_spots,
-    cantidad_spots_bonificables: input.cantidad_spots_bonificables,
+    // Tarifa de Cliente por Estación (2026-12-21): precio_unitario/total_spots/
+    // cantidad_spots_bonificables/notas_facturacion YA NO se mandan aquí — el backend
+    // ya no los acepta en el alta (son rollup/se capturan por estación o en el cierre).
     porcentaje_comision_vendedor_principal_snap: input.porcentaje_comision_vendedor_principal_snap,
     porcentaje_comision_vendedor_secundario_snap: input.porcentaje_comision_vendedor_secundario_snap,
     porcentaje_comision_agencia_snap: input.porcentaje_comision_agencia_snap,
-    observaciones_predefinidas: input.observaciones_predefinidas || null,
-    observaciones_libres: input.observaciones_libres || null,
     motivo_cambio_comision: motivoComision || null,
   };
 }
@@ -75,11 +73,7 @@ const CAMPOS_ACTUALIZABLES = [
   "fecha_fin_campania",
   "producto_tarifa",
   "duracion_spot",
-  "precio_unitario",
-  "total_spots",
-  "cantidad_spots_bonificables",
-  "observaciones_predefinidas",
-  "observaciones_libres",
+  "notas_facturacion",
 ] as const satisfies readonly (keyof OrdenCliente)[];
 
 export function ordenClienteUpdateToApi(
@@ -101,6 +95,8 @@ export function cerrarToApi(input: CerrarOCInput) {
   return {
     odc_cerrada_ref: input.odcCerradaRef,
     carta_conciliacion_ref: input.cartaConciliacionRef,
+    notas_facturacion: input.notasFacturacion.trim(),
+    facturacion_por_conducto_agencia: input.facturacionPorConductoAgencia,
   };
 }
 
@@ -113,6 +109,8 @@ export function ordenEstacionCreateToApi(ocId: string, input: OrdenEstacionInput
     duracion_spot: input.duracion_spot,
     precio_spot: input.precio_spot,
     cantidad_spots_bonificables: input.cantidad_spots_bonificables,
+    precio_unitario_cliente: input.precio_unitario_cliente,
+    cantidad_spots_bonificables_cliente: input.cantidad_spots_bonificables_cliente,
     observaciones_estacion: input.observaciones_estacion || null,
     dias: input.periodo_transmision.map((row) => ({
       fecha_transmision: row.fecha,
@@ -142,6 +140,8 @@ export function ordenEstacionUpdateToApi(input: OrdenEstacionInput) {
     duracion_spot: input.duracion_spot,
     precio_spot: input.precio_spot,
     cantidad_spots_bonificables: input.cantidad_spots_bonificables,
+    precio_unitario_cliente: input.precio_unitario_cliente,
+    cantidad_spots_bonificables_cliente: input.cantidad_spots_bonificables_cliente,
     observaciones_estacion: input.observaciones_estacion || null,
     // ADR-133: propaga la sustitución de material de cada fila (incluidas las
     // agregadas en esta misma edición, sin `orden_estacion_dia_id` real todavía) — antes
@@ -165,6 +165,14 @@ export function realesToApi(input: AvanzarARealesInput) {
     dias: input.horariosReales.map((row) => ({
       orden_estacion_dia_id: row.orden_estacion_dia_id,
       spots_verificados: row.spots_diarios,
+      orden_estacion_audio_id_real: row.orden_estacion_audio_id_real ?? null,
+      // Pendientes 1812 (petición del usuario, 2026-12-23): mover de fecha un día ya
+      // programado — el backend no hace nada si coincide con la fecha ya guardada.
+      fecha_transmision_real: row.fecha ?? null,
+      // Pendientes 1812 (petición del usuario, corrige un bug real): el horario editado
+      // de un día ya existente antes se quedaba solo en pantalla (nunca llegaba aquí) —
+      // el backend tampoco hace nada si coincide con el horario ya guardado.
+      hora_transmision_real: row.hora_inicio ?? null,
     })),
     // ADR-149: días propuestos por el layout que no existían — el backend los crea
     // (spots_solicitados = spots_asignados = spots_verificados = spots) solo aquí, al

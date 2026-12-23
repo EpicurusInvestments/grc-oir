@@ -337,6 +337,8 @@ async function capturarOEMinima(container: HTMLElement) {
   fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto"), { target: { value: "spot" } });
   fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Duración"), { target: { value: "30s" } });
   fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa por spot"), { target: { value: "800" } });
+  // Tarifa de Cliente por Estación (2026-12-21): tarifa de venta, ahora obligatoria por estación.
+  fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Tarifa venta"), { target: { value: "1000" } });
 
   // ADR-266: ya no hay `accept` (ya no es lista blanca de audio) — el único
   // `input[type="file"]` del formulario de alta es el de "Material a Transmitir".

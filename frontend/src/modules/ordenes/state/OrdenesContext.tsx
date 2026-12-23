@@ -85,6 +85,12 @@ export interface CerrarOCInput {
   cartaConciliacionRef: string | null;
   documentosFaltantes: ("odc_cerrada" | "carta_conciliacion")[];
   comisiones: { vp: number | null; vs: number | null; ag: number | null };
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): la nota que ve
+   *  Facturación al preparar el CFDI — se captura aquí, en el cierre. */
+  notasFacturacion: string;
+  /** Checkbox "Por conducto de la Agencia" (Pendientes 1812, petición del usuario,
+   *  2026-12-21) — Facturación lo lee para precargar la nota correspondiente. */
+  facturacionPorConductoAgencia: boolean;
 }
 
 type Action =
@@ -120,9 +126,15 @@ function reducer(state: OrdenesState, action: Action): OrdenesState {
     }
 
     case "AGREGAR_INCIDENCIAS": {
-      const idsExistentes = new Set(state.incidencias.map((i) => i.id));
-      const nuevas = action.incidencias.filter((i) => !idsExistentes.has(i.id));
-      return nuevas.length > 0 ? { ...state, incidencias: [...nuevas, ...state.incidencias] } : state;
+      // Pendientes 1812 (petición del usuario, 2026-12-23): reabrir "Capturar Reales"
+      // sobre una OE ya cerrada puede ACTUALIZAR (no solo agregar) una Incidencia que
+      // ya existía, con el mismo `id` — antes este reducer solo filtraba duplicados y
+      // se quedaba con la versión vieja, así que la pantalla "Incidencias" (que lee
+      // directo de `state.incidencias`) seguía mostrando los números de antes de
+      // reabrir hasta un refresh completo. Ahora la entrante gana si el `id` ya existía.
+      const porId = new Map(state.incidencias.map((i) => [i.id, i] as const));
+      for (const i of action.incidencias) porId.set(i.id, i);
+      return { ...state, incidencias: [...porId.values()] };
     }
 
     case "REEMPLAZAR_HISTORIAL_OC": {

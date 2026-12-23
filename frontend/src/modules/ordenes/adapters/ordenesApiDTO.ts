@@ -32,19 +32,19 @@ export interface OrdenClienteApiDTO {
    *  `duracion_spot`, que siguen con su propio enum fijo por ahora). */
   producto_tarifa: string | null;
   duracion_spot: string | null;
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21):
+   *  `precio_unitario`/`total_spots`/`cantidad_spots_bonificables`/`subtotal_spots_
+   *  bonificables`/`subtotal`/`iva`/`total` ya NO se capturan — son un ROLLUP de las
+   *  `OrdenEstacion` hijas (`recalcular_rollup_oc`, backend). El front los lee tal cual
+   *  (ya no los recalcula desde `precio_unitario`, que queda congelado en 0). */
   precio_unitario: string;
   total_spots: number;
-  /** ADR-067. `subtotal_spots_bonificables` viaja aquí por paridad con el schema del
-   *  backend, pero el front no la consume: recalcula el desglose completo en
-   *  `totalesOC` (selectors.ts) a partir de `cantidad_spots_bonificables`, igual que ya
-   *  hace con `subtotal`/`iva`/`total`. */
   cantidad_spots_bonificables: number;
   subtotal_spots_bonificables: string;
   subtotal: string;
   iva: string;
   total: string;
-  observaciones_predefinidas: string | null;
-  observaciones_libres: string | null;
+  notas_facturacion: string | null;
   estatus_orden: string;
   estatus_pago_afiliado: string;
   estatus_pago_agencia: string;
@@ -60,6 +60,7 @@ export interface OrdenClienteApiDTO {
   cierre_sin_odc_cerrada: boolean;
   cierre_sin_carta_conciliacion: boolean;
   fecha_cierre: string | null;
+  facturacion_por_conducto_agencia: boolean;
   /** ADR-285: cuántas OrdenEstacion tiene — resuelto en lote por el backend, nunca
    *  trayendo las OE completas solo para contarlas. */
   oe_count: number;
@@ -94,6 +95,14 @@ export interface OrdenEstacionApiDTO {
   importe_emisora: string;
   iva_emisora: string;
   total_emisora: string;
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): tarifa de VENTA
+   *  por estación — el front SÍ consume `subtotal_venta`/`iva_venta`/`total_venta` tal
+   *  cual (ya son el rollup/cálculo autoritativo del backend, no se recalculan). */
+  precio_unitario_cliente: string;
+  cantidad_spots_bonificables_cliente: number;
+  subtotal_venta: string;
+  iva_venta: string;
+  total_venta: string;
   estatus: string;
   observaciones_estacion: string | null;
   created_by: string;
@@ -147,6 +156,16 @@ export interface MaterialStagingApiDTO {
 export interface OrdenEstacionEvidenciaApiDTO {
   orden_estacion_evidencia_id: string;
   orden_estacion_id: string;
+  nombre_archivo: string;
+  created_at: string;
+}
+
+/** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): "Documentos
+ * adicionales" del Cierre — lista PLANA (mismo criterio que `OrdenEstacionEvidenciaApiDTO`),
+ * cualquier formato salvo ejecutables/scripts. */
+export interface OrdenClienteDocumentoApiDTO {
+  orden_cliente_documento_id: string;
+  orden_id: string;
   nombre_archivo: string;
   created_at: string;
 }
@@ -222,6 +241,9 @@ export interface VerificacionApiDTO {
   archivo_path: string | null;
   notas_verificacion: string | null;
   reconciliada: boolean;
+  /** Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" que de
+   *  verdad se transmitió ese día — `null` = no se capturó, se asume el programado. */
+  orden_estacion_audio_id_real: string | null;
   created_by: string;
   created_at: string;
 }

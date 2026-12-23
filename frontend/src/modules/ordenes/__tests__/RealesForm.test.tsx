@@ -18,6 +18,7 @@ vi.mock("../adapters/escrituraApi", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../adapters/escrituraApi")>();
   return {
     ...actual,
+    listarAudiosOrdenEstacionApi: vi.fn().mockResolvedValue([]),
     listarEvidenciasOrdenEstacionApi: vi.fn().mockResolvedValue([]),
     subirEvidenciaOrdenEstacionApi: vi
       .fn()
@@ -99,6 +100,29 @@ describe("ADR-119: RealesForm ya no tiene testigos, sí Evidencias de lo Transmi
     const [, extra] = onAvanzar.mock.calls[0];
     expect(extra).not.toHaveProperty("testigosUrl");
     expect(extra).not.toHaveProperty("testigosUbicacionAlterna");
+  });
+});
+
+describe("Pendientes 1812 (2026-12-23): los segundos se ven en la columna Horario desde que se despliega la pantalla, no solo al editar", () => {
+  it("completa con ':00' el horario de solo lectura de un día sin override", async () => {
+    const oe = makeOE({ periodo_transmision: [makeRow({ hora_inicio: "07:00" })] });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByText("07:00:00")).toBeInTheDocument());
+  });
+});
+
+describe("Pendientes 1812 (2026-12-23): 'cambio de fecha' en Resultado cuando se mueve la fecha de un día", () => {
+  it("mover la fecha de un día (sin tocar spots/horario/material) se marca 'cambio de fecha', ya no 'sin cambio'", () => {
+    const oe = makeOE({ periodo_transmision: [makeRow({ fecha: "2025-06-01" })] });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    fireEvent.click(screen.getByText("Editar"));
+    fireEvent.change(screen.getByPlaceholderText("dd/mm/aa"), { target: { value: "2025-06-02" } });
+    fireEvent.click(screen.getByText("✓ OK"));
+
+    expect(screen.getByText("cambio de fecha")).toBeInTheDocument();
+    expect(screen.queryByText("sin cambio")).toBeNull();
   });
 });
 
@@ -257,7 +281,8 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     });
 
     // La fila muestra la hora REAL (09:00, lo que de verdad pasó), no la programada.
-    await waitFor(() => expect(screen.getByText("09:00")).toBeInTheDocument());
+    // Pendientes 1812: la columna siempre completa los segundos a ":00" al desplegarse.
+    await waitFor(() => expect(screen.getByText("09:00:00")).toBeInTheDocument());
     expect(screen.getByText("fuera de horario")).toBeInTheDocument();
     // Los spots no cambiaron (10 == 10) — sin bonificación ni descuento.
     expect(screen.queryByText(/bonif\.|desc\./)).toBeNull();
@@ -498,7 +523,8 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     // ADR-151: el día nuevo aparece dentro de la tabla PRINCIPAL (no en una tabla
     // aparte), marcado con la etiqueta "Nuevo".
     await waitFor(() => expect(screen.getByText("01-jul-25")).toBeInTheDocument());
-    expect(screen.getByText("09:00")).toBeInTheDocument();
+    // Pendientes 1812: la columna siempre completa los segundos a ":00" al desplegarse.
+    expect(screen.getByText("09:00:00")).toBeInTheDocument();
     expect(screen.getByText("Nuevo")).toBeInTheDocument();
     expect(
       screen.getByText("1 día(s) nuevo(s) listo(s) para crear al avanzar a 2.3."),
