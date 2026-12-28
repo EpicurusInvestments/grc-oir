@@ -21,18 +21,28 @@ ambientes) — mismo criterio que un commit de git: nunca se "amenda" una migrac
 aplicada. Solo toca datos, ningún cambio de esquema.
 
 Alcance: SOLO `precio_unitario_cliente` (lo que pidió el usuario). No se backfillea
-`cantidad_spots_bonificables_cliente` (se deja en 0, sin equivalente legado inequívoco
-tampoco a nivel de pregunta explícita) — pero para que la OE no quede con una tarifa
-capturada y sus totales de venta en $0.00 (inconsistente en pantalla), SÍ se recalculan
-`subtotal_venta`/`iva_venta`/`total_venta` con la misma fórmula que usa el servicio
-(`spots_facturables_cliente = spots activos de la OE - cantidad_spots_bonificables_cliente`;
-`subtotal_venta = spots_facturables_cliente * precio_unitario_cliente`; `iva_venta =
-subtotal_venta * 0.16`; `total_venta = subtotal_venta + iva_venta` — misma tasa fija que
-`settings.iva_rate` por default, ver `orden_estacion.py`).
+`cantidad_spots_bonificables_cliente` (se deja en 0) — pero para que la OE no quede con
+una tarifa capturada y sus totales de venta en $0.00 (inconsistente en pantalla), SÍ se
+recalculan `subtotal_venta`/`iva_venta`/`total_venta` con la misma fórmula que usa el
+servicio (`spots_facturables_cliente = spots activos de la OE - cantidad_spots_
+bonificables_cliente`; `subtotal_venta = spots_facturables_cliente * precio_unitario_
+cliente`; `iva_venta = subtotal_venta * 0.16`; `total_venta = subtotal_venta +
+iva_venta` — misma tasa fija que `settings.iva_rate` por default).
 
 Salvaguarda: solo toca OE cuyo `precio_unitario_cliente` siga en 0 (no pisa ninguna que
 el equipo ya haya corregido a mano después de `4c7dfc420fea`), y solo cuenta como "spots
 activos" los días NO cancelados de `orden_estacion_dia`.
+
+ADR (corrige un bug real, descubierto al promover a TEST): la primera versión de esta
+migración hacía `conn.execute(SELECT...).fetchall()`/`.scalar_one()` en Python para leer
+los datos existentes y decidir el UPDATE fila por fila. Esto revienta con `AttributeError:
+'NoneType' object has no attribute 'fetchall'` en el paso de "Generar el SQL de
+migraciones pendientes (preview)" del pipeline: ese paso corre `alembic upgrade --sql`
+(modo OFFLINE, sin conexión real) para generar el SQL a revisar antes de aplicarlo —
+offline, `conn.execute()` de un SELECT no trae filas reales, así que leer resultados en
+Python ahí no es viable. Se reescribió como `UPDATE ... FROM ...` puro (JOIN/subconsulta
+resuelto por el propio motor), sin ningún `fetchall`/`scalar_one` — el mismo patrón que
+el resto de migraciones de este proyecto usa para generar SQL revisable en preview.
 
 Revision ID: b7d0a002625f
 Revises: 22d004eb3f14
@@ -41,9 +51,7 @@ Create Date: 2026-12-28 12:00:00.000000
 from __future__ import annotations
 
 from collections.abc import Sequence
-from decimal import Decimal
 
-import sqlalchemy as sa
 from alembic import op
 
 # identificadores de revisión, usados por Alembic.
@@ -52,59 +60,72 @@ down_revision: str | None = '22d004eb3f14'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-CENTAVOS = Decimal("0.01")
-IVA_RATE = Decimal("0.16")
-
 
 def upgrade() -> None:
-    conn = op.get_bind()
-
-    oc_con_precio = conn.execute(
-        sa.text(
-            "SELECT orden_id, precio_unitario FROM orden_cliente WHERE precio_unitario > 0"
+    if op.get_bind().dialect.name == 'sqlite':
+        # SQLite (3.33+) soporta `UPDATE ... FROM (subconsulta)`, pero no `CROSS APPLY` —
+        # el conteo de días activos se resuelve con una subconsulta correlacionada dentro
+        # de la subconsulta de origen.
+        op.execute(
+            """
+            UPDATE orden_estacion
+            SET
+                precio_unitario_cliente = calc.precio_unitario,
+                subtotal_venta = (calc.spots_activos - orden_estacion.cantidad_spots_bonificables_cliente)
+                    * calc.precio_unitario,
+                iva_venta = ROUND(
+                    (calc.spots_activos - orden_estacion.cantidad_spots_bonificables_cliente)
+                    * calc.precio_unitario * 0.16, 2
+                ),
+                total_venta = (calc.spots_activos - orden_estacion.cantidad_spots_bonificables_cliente)
+                    * calc.precio_unitario
+                    + ROUND(
+                        (calc.spots_activos - orden_estacion.cantidad_spots_bonificables_cliente)
+                        * calc.precio_unitario * 0.16, 2
+                    )
+            FROM (
+                SELECT
+                    oe.orden_estacion_id AS orden_estacion_id,
+                    oc.precio_unitario AS precio_unitario,
+                    (
+                        SELECT COUNT(*) FROM orden_estacion_dia d
+                        WHERE d.orden_estacion_id = oe.orden_estacion_id AND d.cancelada = 0
+                    ) AS spots_activos
+                FROM orden_estacion oe
+                JOIN orden_cliente oc ON oc.orden_id = oe.orden_id
+                WHERE oc.precio_unitario > 0 AND oe.precio_unitario_cliente = 0
+            ) AS calc
+            WHERE orden_estacion.orden_estacion_id = calc.orden_estacion_id
+            """
         )
-    ).fetchall()
-
-    for orden_id, precio_unitario in oc_con_precio:
-        oe_hijas = conn.execute(
-            sa.text(
-                "SELECT orden_estacion_id, cantidad_spots_bonificables_cliente "
-                "FROM orden_estacion "
-                "WHERE orden_id = :orden_id AND precio_unitario_cliente = 0"
-            ),
-            {"orden_id": orden_id},
-        ).fetchall()
-
-        for oe_id, spots_bonificables_cliente in oe_hijas:
-            spots_activos = conn.execute(
-                sa.text(
-                    "SELECT COUNT(*) FROM orden_estacion_dia "
-                    "WHERE orden_estacion_id = :oe_id AND cancelada = 0"
+    else:
+        op.execute(
+            """
+            UPDATE oe
+            SET
+                precio_unitario_cliente = oc.precio_unitario,
+                subtotal_venta = (dias.spots_activos - oe.cantidad_spots_bonificables_cliente)
+                    * oc.precio_unitario,
+                iva_venta = ROUND(
+                    (dias.spots_activos - oe.cantidad_spots_bonificables_cliente)
+                    * oc.precio_unitario * 0.16, 2
                 ),
-                {"oe_id": oe_id},
-            ).scalar_one()
-
-            spots_facturables_cliente = spots_activos - spots_bonificables_cliente
-            subtotal_venta = (
-                Decimal(spots_facturables_cliente) * Decimal(str(precio_unitario))
-            ).quantize(CENTAVOS)
-            iva_venta = (subtotal_venta * IVA_RATE).quantize(CENTAVOS)
-            total_venta = subtotal_venta + iva_venta
-
-            conn.execute(
-                sa.text(
-                    "UPDATE orden_estacion SET precio_unitario_cliente = :precio, "
-                    "subtotal_venta = :subtotal, iva_venta = :iva, total_venta = :total "
-                    "WHERE orden_estacion_id = :oe_id"
-                ),
-                {
-                    "precio": precio_unitario,
-                    "subtotal": subtotal_venta,
-                    "iva": iva_venta,
-                    "total": total_venta,
-                    "oe_id": oe_id,
-                },
-            )
+                total_venta = (dias.spots_activos - oe.cantidad_spots_bonificables_cliente)
+                    * oc.precio_unitario
+                    + ROUND(
+                        (dias.spots_activos - oe.cantidad_spots_bonificables_cliente)
+                        * oc.precio_unitario * 0.16, 2
+                    )
+            FROM orden_estacion oe
+            JOIN orden_cliente oc ON oc.orden_id = oe.orden_id
+            CROSS APPLY (
+                SELECT COUNT(*) AS spots_activos
+                FROM orden_estacion_dia d
+                WHERE d.orden_estacion_id = oe.orden_estacion_id AND d.cancelada = 0
+            ) AS dias
+            WHERE oc.precio_unitario > 0 AND oe.precio_unitario_cliente = 0
+            """
+        )
 
 
 def downgrade() -> None:
