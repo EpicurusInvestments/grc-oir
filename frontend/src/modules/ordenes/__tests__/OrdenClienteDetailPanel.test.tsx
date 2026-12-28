@@ -6,13 +6,14 @@
  */
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { verAdjuntoOrden } from "../adapters/adjuntosApi";
 import { OrdenClienteDetailPanel } from "../ordenCliente/components/OrdenClienteDetailPanel";
 import type { HistorialComision } from "../state/OrdenesContext";
-import { makeOC } from "./fixtures";
+import { estaciones } from "../state/catalogosCache";
+import { makeOC, makeOE } from "./fixtures";
 
 vi.mock("../adapters/adjuntosApi", () => ({
   nombreDeAdjuntoRef: (ref: string) => ref.split("/").pop()!.split("_").slice(1).join("_"),
@@ -36,13 +37,17 @@ beforeEach(() => {
   verEnVisorMock.mockReset();
 });
 
-function renderPanel(oc: ReturnType<typeof makeOC>, historialComisiones: HistorialComision[] = []) {
+function renderPanel(
+  oc: ReturnType<typeof makeOC>,
+  historialComisiones: HistorialComision[] = [],
+  ordenesEstacion: ReturnType<typeof makeOE>[] = [],
+) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
       <OrdenClienteDetailPanel
         oc={oc}
-        ordenesEstacion={[]}
+        ordenesEstacion={ordenesEstacion}
         incidencias={[]}
         historialComisiones={historialComisiones}
         onSeleccionarOE={vi.fn()}
@@ -213,5 +218,35 @@ describe('Sección "Factura": Ver/Descargar PDF/XML cuando la orden ya está fac
     fireEvent.click(await screen.findByText("Descargar PDF"));
     await waitFor(() => expect(verMock).toHaveBeenCalledWith("facturacion/clientes/pdf/NUEVA.pdf"));
     expect(verMock).not.toHaveBeenCalledWith("facturacion/clientes/pdf/VIEJA.pdf");
+  });
+});
+
+describe("Pendientes 1812 (petición del usuario, 2026-12-27): columnas abreviadas en 'Desglose económico por emisora'", () => {
+  it("Emisora muestra solo siglas (nunca el nombre completo), y los encabezados dicen 'Fac.'/'Precio'", () => {
+    estaciones.push({
+      id: "est1",
+      afiliado_id: "af1",
+      plaza_id: "pl1",
+      nombre_estacion: "Radio Fórmula",
+      siglas: "XHSJ",
+      frecuencia: "104.1 FM",
+      tipo_senal: "fm",
+    });
+    const oc = makeOC();
+    const oe = makeOE({ orden_id: oc.id, estacion_id: "est1" });
+    renderPanel(oc, [], [oe]);
+
+    expect(screen.getByText("Fac.")).toBeInTheDocument();
+    expect(screen.getByText("Precio")).toBeInTheDocument();
+    expect(screen.queryByText("Facturables")).toBeNull();
+    expect(screen.queryByText("Precio unit.")).toBeNull();
+    const celdaSiglas = screen.getByText("XHSJ");
+    expect(celdaSiglas).toBeInTheDocument();
+    // "Radio Fórmula" (nombre completo) sí puede aparecer en OTRA sección del panel
+    // (p.ej. la lista de Órdenes de Transmisión) — lo que no debe pasar es que
+    // aparezca DENTRO de esta tabla, en la columna Emisora.
+    const tablaDesglose = celdaSiglas.closest("table") as HTMLTableElement;
+    expect(tablaDesglose).not.toBeNull();
+    expect(within(tablaDesglose).queryByText("Radio Fórmula")).toBeNull();
   });
 });

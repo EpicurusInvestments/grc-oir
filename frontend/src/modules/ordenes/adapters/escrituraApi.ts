@@ -15,6 +15,7 @@ import type {
   LogEnvioCorreoApiDTO,
   MaterialStagingApiDTO,
   OrdenClienteApiDTO,
+  OrdenClienteDocumentoApiDTO,
   OrdenEstacionApiDTO,
   OrdenEstacionAudioApiDTO,
   OrdenEstacionDiaApiDTO,
@@ -60,6 +61,56 @@ export async function cerrarOrdenClienteApi(
     body,
   );
   return data;
+}
+
+// ── Documentos adicionales del Cierre (petición del usuario, 2026-12-21) ────────
+export async function listarDocumentosOrdenClienteApi(
+  ordenId: string,
+): Promise<OrdenClienteDocumentoApiDTO[]> {
+  const { data } = await apiClient.get<OrdenClienteDocumentoApiDTO[]>(
+    `/ordenes/clientes/${ordenId}/documentos`,
+  );
+  return data;
+}
+
+export function subirDocumentoOrdenClienteApi(
+  ordenId: string,
+  archivo: File,
+): Promise<OrdenClienteDocumentoApiDTO> {
+  const fd = new FormData();
+  fd.append("archivo", archivo);
+  return postFormData<OrdenClienteDocumentoApiDTO>(
+    `/ordenes/clientes/${ordenId}/documentos`,
+    fd,
+  );
+}
+
+export async function eliminarDocumentoOrdenClienteApi(
+  ordenId: string,
+  documentoId: string,
+): Promise<void> {
+  await apiClient.delete(`/ordenes/clientes/${ordenId}/documentos/${documentoId}`);
+}
+
+/** Descarga el documento (blob con auth) forzando el nombre original — mismo patrón que
+ * `descargarAudioOrdenEstacionApi`. */
+export async function descargarDocumentoOrdenClienteApi(
+  ordenId: string,
+  documentoId: string,
+  nombreArchivo: string,
+): Promise<void> {
+  const { data } = await apiClient.get<Blob>(
+    `/ordenes/clientes/${ordenId}/documentos/${documentoId}/archivo`,
+    { responseType: "blob" },
+  );
+  const url = URL.createObjectURL(data);
+  const enlace = document.createElement("a");
+  enlace.href = url;
+  enlace.download = nombreArchivo;
+  document.body.appendChild(enlace);
+  enlace.click();
+  enlace.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 // ── OrdenEstacion ─────────────────────────────────────────────────────────────

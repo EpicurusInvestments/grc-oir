@@ -222,6 +222,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion=None,
         dias=[
             OrdenEstacionDiaCreate(
@@ -339,11 +340,15 @@ def test_cancelar_dia_libera_cupo_para_otra_oe(
     oe_svc: OrdenEstacionService,
     cat: dict[str, uuid.UUID],
 ) -> None:
-    """`_oc_payload` por defecto trae `total_spots=100`; la OE de `_oe_payload` usa 20
-    (10+10). Al cancelar un día (10), quedan 10 asignados — hay espacio de sobra para
-    otra OE de 90 (100-10), pero NO para una de 91."""
+    """Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): ya no hay un
+    tope de `oc.total_spots` CAPTURADO contra el cual validar al crear otra OE (ver
+    `_validar_costo_no_excede_venta`/rollup) — lo que sí debe seguir siendo cierto es
+    que "cancelar un día libera su cupo" en el ROLLUP: el día cancelado deja de contar
+    en `OrdenCliente.total_spots`, y se puede seguir creando otras OE sin candado."""
     oc = oc_svc.create(_oc_payload(cat), VENTAS)
-    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)  # 20 spots (10+10)
+    assert oc_svc.get(oc.orden_id).total_spots == 20
+
     dia = oe_svc.dias(oe.orden_estacion_id)[0]
     oe_svc.cancelar_dia(
         oe.orden_estacion_id,
@@ -351,8 +356,8 @@ def test_cancelar_dia_libera_cupo_para_otra_oe(
         OrdenEstacionDiaCancelarIn(motivo="x"),
         VENTAS,
     )
+    assert oc_svc.get(oc.orden_id).total_spots == 10  # el día cancelado ya no cuenta
 
-    # 10 (el día que sigue vivo) + 90 = 100: cabe justo.
     oe_svc.create(
         _oe_payload(
             cat,
@@ -368,23 +373,7 @@ def test_cancelar_dia_libera_cupo_para_otra_oe(
         ),
         VENTAS,
     )
-
-    with pytest.raises(DomainError):
-        oe_svc.create(
-            _oe_payload(
-                cat,
-                oc.orden_id,
-                dias=[
-                    OrdenEstacionDiaCreate(
-                        fecha_transmision=date.today() + timedelta(days=34),
-                        hora_inicio=time(7, 0),
-                        hora_fin=time(9, 0),
-                        spots_asignados=1,
-                    )
-                ],
-            ),
-            VENTAS,
-        )
+    assert oc_svc.get(oc.orden_id).total_spots == 100
 
 
 def test_cancelar_dia_con_bonificables_que_excederian_lo_restante_400(

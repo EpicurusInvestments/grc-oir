@@ -63,6 +63,30 @@ class Settings(BaseSettings):
     # que el valor real está PENDIENTE de confirmar con el proveedor. Se deja como
     # variable para poder cambiarlo sin tocar código.
     timbrado_encoding: str = "cp1252"
+
+    # ── Timbrado real vía EGRID (petición del usuario, 2026-12-05) ───────────────
+    # "mock" (default): nadie tiene todavía un token real de EGRID — el adaptador
+    # simulado corre sin red, para poder probar el flujo completo (timbrar → scheduler
+    # → cancelar → scheduler). "real": llama de verdad a las APIs documentadas.
+    egrid_modo: str = "mock"
+    egrid_token: str = ""
+    # `sending`/`searching` usan el host de QA ("no tendrán validez fiscal" según la
+    # documentación); `CancelarCFDI`/`ObtenerEstatus` usan OTRO host, sin calificador de
+    # QA — son dos variables separadas a propósito, nunca intercambiables.
+    egrid_base_url_facturacion: str = "https://apiqa.egridhub.com"
+    egrid_base_url_cancelacion: str = "https://api.egridhub.com"
+    egrid_timeout_seconds: float = 15.0
+    # Dónde el adaptador MOCK persiste "cuántas veces ya se preguntó por este UUID"
+    # (bug real: cada corrida del scheduler es un proceso nuevo, un dict en memoria se
+    # olvidaba todo). Nunca se usa en EGRID_MODO=real.
+    egrid_mock_state_path: str = ".egrid_mock_state.json"
+
+    # ── Scheduler de jobs (petición del usuario, 2026-12-05) ─────────────────────
+    # Solo lo usa `app/jobs/run_scheduler.py` (el loop de desarrollo local, dentro del
+    # contenedor `worker`) — en producción el cronograma lo define el scheduler
+    # externo (EventBridge/ECS), fuera de alcance de esta rama.
+    jobs_intervalo_segundos: int = 300
+
     # ── Importación masiva CSV (F0-05) ───────────────────────────────────────────
     # Límites del archivo de carga masiva de constantes. Configurables por entorno; si algún
     # día se necesita cargar un catálogo SAT completo (p.ej. c_ClaveProdServ ~52k filas) se

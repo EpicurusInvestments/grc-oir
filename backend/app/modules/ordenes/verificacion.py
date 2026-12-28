@@ -89,6 +89,20 @@ class Verificacion(Base):
     archivo_path: Mapped[str | None] = mapped_column(Unicode(500), default=None)
     notas_verificacion: Mapped[str | None] = mapped_column(texto_largo(), default=None)
     reconciliada: Mapped[bool] = mapped_column(default=False)
+    # Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" — qué
+    # audio de "Material a Transmitir" (`OrdenEstacionAudio`) de verdad se transmitió este
+    # día, capturado en "Capturar Reales". `NULL` = no se capturó explícitamente (se
+    # asume el mismo que se programó — `OrdenEstacionDia.orden_estacion_audio_id` o el
+    # default `orden=0`). El front compara este valor contra el programado para mostrar
+    # "Diferencia en material"; aquí solo se persiste la captura.
+    orden_estacion_audio_id_real: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "orden_estacion_audio.orden_estacion_audio_id",
+            name="fk_verificacion_orden_estacion_audio_real",
+            ondelete="NO ACTION",
+        ),
+        default=None,
+    )
 
     created_by: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("usuario.usuario_id", name="fk_verificacion_created_by", ondelete="NO ACTION")
@@ -114,6 +128,7 @@ class VerificacionRead(BaseModel):
     archivo_path: str | None = None
     notas_verificacion: str | None = None
     reconciliada: bool
+    orden_estacion_audio_id_real: uuid.UUID | None = None
     created_by: uuid.UUID
     created_at: datetime
     updated_at: datetime | None = None

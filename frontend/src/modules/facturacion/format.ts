@@ -98,6 +98,11 @@ export function badgeEstadoFactura(estado: string): string {
     case "timbrada":
     case "entregada":
       return "b-blue";
+    // Timbrado real vía EGRID (petición del usuario, 2026-12-05): esperando a que el
+    // scheduler confirme la cancelación con el SAT — mismo ámbar que "enviada a
+    // timbrado" (otro estado "en tránsito hacia algo más", no un error).
+    case "pendiente_cancelado_pac":
+      return "b-amber";
     case "cobrada":
       // Badge OSCURO, no verde (mockup `Fase_2_-_Facturacion.html`: `.st-cobrada` es
       // `background:#181816; color:#fff`). `.b-dark` ya es exactamente esa combinación

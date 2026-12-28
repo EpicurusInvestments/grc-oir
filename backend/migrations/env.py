@@ -17,7 +17,10 @@ from alembic import context
 # Importar los modelos para que Base.metadata conozca sus tablas (autogenerate).
 # F0-01: operativos · F0-02: tarifa · F0-03: comerciales + bitácora
 # F0-04: facturación/finanzas + Usuario · F1: ordenes · F5-00: Usuario.password_hash
-from app.core import audit  # noqa: F401  (modelo LogCambioParametro)
+from app.core import (
+    audit,  # noqa: F401  (modelo LogCambioParametro)
+    integraciones_log,  # noqa: F401  (modelo LogErrorIntegracion)
+)
 from app.core.config import settings
 from app.core.db import Base
 from app.modules.catalogos import (  # noqa: F401

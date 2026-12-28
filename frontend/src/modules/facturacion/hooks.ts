@@ -42,6 +42,7 @@ import type {
   FacturaAgenciaCreate,
   FacturaAgenciaUpdate,
   FacturaClienteCreate,
+  FacturaClienteUpdate,
   FacturaVendedorCreate,
   FacturaVendedorUpdate,
   TimbrarInput,
@@ -74,8 +75,19 @@ export function useFacturasCliente(filtros: FiltrosFacturaCliente) {
     onSuccess: invalidar,
   });
 
+  const actualizar = useMutation({
+    mutationFn: ({ id, data }: { id: string; data: FacturaClienteUpdate }) =>
+      facturaClienteApi.actualizar(id, data),
+    onSuccess: invalidar,
+  });
+
   const enviarATimbrado = useMutation({
     mutationFn: (id: string) => facturaClienteApi.enviarATimbrado(id),
+    onSuccess: invalidar,
+  });
+
+  const timbrarViaEgrid = useMutation({
+    mutationFn: (id: string) => facturaClienteApi.timbrarViaEgrid(id),
     onSuccess: invalidar,
   });
 
@@ -103,7 +115,7 @@ export function useFacturasCliente(filtros: FiltrosFacturaCliente) {
     },
   });
 
-  return { list, crear, enviarATimbrado, timbrar, entregar, cancelar };
+  return { list, crear, actualizar, enviarATimbrado, timbrarViaEgrid, timbrar, entregar, cancelar };
 }
 
 // ── FacturaAfiliado ───────────────────────────────────────────────────────────

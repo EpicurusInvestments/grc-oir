@@ -96,7 +96,11 @@ def _hora_12h(t: time) -> str:
 
 
 def _hora_24h(t: time) -> str:
-    return t.strftime("%H:%M")
+    # Pendientes 1812 (petición del usuario, 2026-12-23): "que se vean reflejados los
+    # segundos" — único uso de este helper es la columna HORA de PDF #3 (reales), que
+    # sí captura segundos (`step="1"` en "Capturar Reales"); mostrar solo HH:MM los
+    # perdía en el PDF aunque sí estuvieran guardados.
+    return t.strftime("%H:%M:%S")
 
 
 def _nombre_adjunto(ref: str) -> str:
@@ -406,6 +410,28 @@ def _nombre_material(dia: OrdenEstacionDia, audios: list[OrdenEstacionAudio]) ->
     return None
 
 
+def _nombre_material_real(
+    dia: OrdenEstacionDia,
+    verificacion: Verificacion | None,
+    audios: list[OrdenEstacionAudio],
+) -> str | None:
+    """Pendientes 1812 (corrige un bug real, petición del usuario): PDF #3 (Reales)
+    reusaba `_nombre_material` (pensado para PDF #2, que solo conoce lo PROGRAMADO,
+    `OrdenEstacionDia.orden_estacion_audio_id`) — un cambio de material capturado al
+    reabrir "Capturar Reales" (`Verificacion.orden_estacion_audio_id_real`) nunca se
+    veía reflejado aquí. Prioriza la versión REAL capturada; si no se capturó una
+    distinta (`verificacion` es `None` o su campo es `None`), cae a la programada —
+    mismo criterio que ya usa el frontend (`nombreAudio` en `RealesForm.tsx`:
+    `fila.orden_estacion_audio_id_real ?? fila.orden_estacion_audio_id`)."""
+    audio_id = (
+        verificacion.orden_estacion_audio_id_real if verificacion else None
+    ) or dia.orden_estacion_audio_id
+    if not audio_id:
+        return None
+    coincidencia = next((a for a in audios if a.orden_estacion_audio_id == audio_id), None)
+    return coincidencia.nombre_archivo if coincidencia else None
+
+
 @dataclass
 class _GrupoFechaDia:
     """ADR-196 (corrige un bug real): agrupado de TODAS las filas reales de una misma
@@ -541,8 +567,18 @@ def generar_pdf_servicio(db: Session, orden_estacion_id: uuid.UUID) -> bytes:
     grupos_dias = _agrupar_dias_por_fecha(ctx.dias)
     total_spots = sum(g.spots for g in grupos_dias)
 
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): título de la
+    # estación = Siglas + Tipo (ej. "XHHO FM"), no nombre + frecuencia; plaza = nombre +
+    # estado (ej. "Cd. Obregón, Sonora"), cuando el catálogo los tiene capturados — si
+    # falta alguno, se cae al criterio anterior (nunca se inventa un dato que no existe).
+    titulo_estacion = (
+        f"{estacion.siglas} {estacion.tipo_senal.upper()}"
+        if estacion.siglas
+        else f"{estacion.nombre_estacion} ({estacion.frecuencia or '—'})"
+    )
+    titulo_plaza = f"{plaza.nombre_plaza}, {plaza.estado}" if plaza.estado else plaza.nombre_plaza
     tabla_estacion_plaza = Table(
-        [[f"{estacion.nombre_estacion} ({estacion.frecuencia or '—'})", plaza.nombre_plaza]],
+        [[titulo_estacion, titulo_plaza]],
         colWidths=_proporciones(_ANCHO_DISPONIBLE, [10, 6]),
         style=TableStyle(
             [
@@ -564,20 +600,25 @@ def generar_pdf_servicio(db: Session, orden_estacion_id: uuid.UUID) -> bytes:
     # en realidad mostraba `oc.producto` (texto libre, la CAMPAÑA), y el Producto de
     # verdad (`oe.producto_tarifa`, del catálogo F0-06, conectado por ADR-166/169) no
     # aparecía en ningún PDF. "Producto"/"Campaña" quedan como 2 campos DISTINTOS.
+    # Pendientes 1812 (petición del usuario, 2026-12-23): "Número de orden" (folio de la
+    # OT) se mueve justo debajo de "Solicitud Orden" (folio del cliente) — antes quedaba
+    # hasta el final de la columna izquierda. Solo se reordena la columna izquierda; la
+    # derecha (duración/spots/precio/días/importe/iva/total) no cambia de fila.
     tabla_campos = Table(
         [
             _campo("Solicitud Orden", oc.numero_orden_cliente)
             + _campo_der("Duración", oe.duracion_spot or "—"),
-            _campo("Agencia", ctx.agencia.nombre_agencia if ctx.agencia else "Venta directa")
+            _campo("Número de orden", oe.folio_orden_estacion)
             + _campo_der("Total de Spots", str(total_spots)),
-            _campo("Anunciante", ctx.anunciante.nombre_comercial)
+            _campo("Agencia", ctx.agencia.nombre_agencia if ctx.agencia else "Venta directa")
             + _campo_der("Precio Unitario", _moneda(oe.precio_spot)),
-            _campo("Campaña", oc.producto or "—")
+            _campo("Anunciante", ctx.anunciante.nombre_comercial)
             + _campo_der("Total de Días", str(len(grupos_dias))),
-            _campo("Marca", ctx.marca.nombre_marca if ctx.marca else "—")
+            _campo("Campaña", oc.producto or "—")
             + _campo_der("Importe", _moneda(oe.importe_estacion)),
-            _campo("Producto", oe.producto_tarifa or "—") + _campo_der("I.V.A.", _moneda(iva)),
-            ["", ""] + _campo_der("Total", _moneda(total)),
+            _campo("Marca", ctx.marca.nombre_marca if ctx.marca else "—")
+            + _campo_der("I.V.A.", _moneda(iva)),
+            _campo("Producto", oe.producto_tarifa or "—") + _campo_der("Total", _moneda(total)),
         ],
         colWidths=_proporciones(_ANCHO_MARCO_INTERNO, [3, 5, 3.5, 4.5]),
     )
@@ -647,21 +688,10 @@ def generar_pdf_servicio(db: Session, orden_estacion_id: uuid.UUID) -> bytes:
             )
         )
 
-    # Bug corregido (petición del usuario, con captura): este PDF es la "Orden de
-    # Servicio" — su comentario es el de la OrdenCliente (`oc.observaciones_predefinidas`
-    # / `oc.observaciones_libres`), NO el de la OrdenEstacion (`oe.observaciones_estacion`,
-    # que ahora solo aparece en el PDF de Programados — ver `generar_pdf_programados`).
-    # Mismo criterio de unión que `OrdenClienteDetailPanel.tsx` (" · " entre ambos).
-    comentario_oc = " · ".join(
-        t for t in (oc.observaciones_predefinidas, oc.observaciones_libres) if t
-    ) or "—"
-    elementos.append(Spacer(1, 6))
-    elementos.append(
-        Paragraph(
-            f'<font color="red"><b>Observaciones:</b></font> {comentario_oc}',
-            _VALOR,
-        )
-    )
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita el
+    # bloque de "Observaciones" — `OrdenCliente.observaciones_predefinidas`/
+    # `observaciones_libres` ya no existen (el combo desapareció y la nota libre se
+    # convirtió en "Notas a Facturación", capturada en el Cierre, no visible en este PDF).
     elementos.append(Spacer(1, 10))
     elementos.append(
         Paragraph(f"<b>Facturar al término de la pauta a {ctx.empresa.nombre_empresa}</b>", _VALOR)
@@ -831,15 +861,26 @@ def generar_pdf_reales(db: Session, orden_estacion_id: uuid.UUID) -> bytes:
     # este detalle — cada renglón YA es un solo spot (ADR-127), así que siempre mostraba
     # "1" (o "—"), sin aportar nada; ese conteo tiene sentido agrupado por día, no aquí —
     # ver el nuevo "Spots" por día que sí se agregó al PDF de Programados.
-    filas = [["", "FECHA", "HORA", "DESCRIPCION", "EMISORA"]]
+    # Pendientes 1812 (petición del usuario, 2026-12-23): "la nueva columna versión que
+    # agregaste" — "Versión del material" no se reflejaba en este PDF. Corregido
+    # (petición del usuario, corrige un bug real): usa `_nombre_material_real`, que
+    # prioriza la versión REAL capturada en "Capturar Reales"
+    # (`Verificacion.orden_estacion_audio_id_real`) sobre la programada — el primer
+    # intento reusó `_nombre_material` (pensado para PDF #2, que solo conoce lo
+    # programado) y por eso un cambio de material al reabrir Reales nunca se veía aquí.
+    filas = [["", "FECHA", "HORA", "DESCRIPCION", "VERSION", "EMISORA"]]
     descripcion_estacion = _descripcion_estacion(estacion).upper()
     for i, dia in enumerate(ctx.dias, start=1):
+        verificacion = verificaciones.get(dia.orden_estacion_dia_id)
         filas.append(
             [
                 str(i),
                 _fecha_corta(dia.fecha_transmision),
                 _hora_24h(dia.hora_inicio),
                 Paragraph((oc.producto or "—").upper(), _FILA_REALES),
+                Paragraph(
+                    _nombre_material_real(dia, verificacion, ctx.audios) or "—", _FILA_REALES
+                ),
                 Paragraph(descripcion_estacion, _FILA_REALES),
             ]
         )
@@ -847,7 +888,7 @@ def generar_pdf_reales(db: Session, orden_estacion_id: uuid.UUID) -> bytes:
         Table(
             filas,
             style=_TABLA_SIN_MARCO,
-            colWidths=[1 * cm, 2.5 * cm, 2.8 * cm, 8.6 * cm, 2.9 * cm],
+            colWidths=[1 * cm, 2.3 * cm, 2.6 * cm, 6 * cm, 2.9 * cm, 3 * cm],
         )
     )
 

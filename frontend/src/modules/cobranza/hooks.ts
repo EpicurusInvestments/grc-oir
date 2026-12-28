@@ -38,6 +38,7 @@ import {
 } from "./api";
 import type {
   CobranzaFacturaUpdate,
+  ComplementoPagoUpdate,
   EstatusRequisicion,
   MovimientoBancarioCreate,
   PagoClienteCreate,
@@ -223,6 +224,24 @@ export function useEnviarATimbradoComplementoPago() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (pagoId: string) => complementoPagoApi.enviarATimbrado(pagoId),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
+  });
+}
+
+/** Check "Timbrar vía EGRID" (petición del usuario, 2026-12-16). */
+export function useActualizarComplementoPago() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pagoId, data }: { pagoId: string; data: ComplementoPagoUpdate }) =>
+      complementoPagoApi.actualizar(pagoId, data),
+    onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
+  });
+}
+
+export function useTimbrarComplementoPagoViaEgrid() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (pagoId: string) => complementoPagoApi.timbrarViaEgrid(pagoId),
     onSuccess: () => qc.invalidateQueries({ queryKey: [K_COMPLEMENTO_PAGO] }),
   });
 }

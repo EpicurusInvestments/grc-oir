@@ -131,7 +131,8 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
     q: q || undefined,
     estado_facturacion: ESTADO_POR_FILTRO[filtro],
   };
-  const { list, crear, enviarATimbrado, timbrar, entregar, cancelar } = useFacturasCliente(filtros);
+  const { list, crear, actualizar, enviarATimbrado, timbrarViaEgrid, timbrar, entregar, cancelar } =
+    useFacturasCliente(filtros);
   // Solo para saber si queda algo por facturar y así habilitar/inhabilitar el botón del
   // header — la bandeja en sí vive en «Listas para facturar» (ADR pendiente de numerar).
   const porFacturar = useOrdenesPorFacturar({ page: 1, size: 1 });
@@ -213,6 +214,19 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
     return () => clearTimeout(id);
   }, [faltantes]);
 
+  // Check "Facturado en sistema externo" (petición del usuario, 2026-12-13, reusando
+  // este campo ya existente desde 2026-12-15 — ver ADR-302/303 en docs/arquitectura.md):
+  // decide, por factura, entre el flujo automático (botón "Timbrar") y el manual de
+  // siempre ("Archivo plano" + "Marcar enviada a timbrado"). Prendido = manual. Solo
+  // editable mientras `preparada` — el backend lo rechaza con 409 fuera de ese estado.
+  const onCambiarFacturadoEnSistemaExterno = (valor: boolean) =>
+    ejecutar(() =>
+      actualizar.mutateAsync({
+        id: selected!.factura_id,
+        data: { facturado_en_sistema_externo: valor },
+      }),
+    );
+
   const onTimbrar = async (data: TimbrarInput) => {
     if (!selected) return;
     setErrorAccion(null);
@@ -285,8 +299,8 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
                     {selected.ordenes.length > 1 && ` +${selected.ordenes.length - 1}`}
                   </span>
                 )}
-                {/* ADR-248 (petición del usuario): también consultable en el detalle,
-                    no solo al registrar el timbrado. */}
+                {/* ADR-248 (petición del usuario): también consultable aquí, no solo en
+                    el checkbox de "preparada" (más abajo) que ahora lo controla. */}
                 {selected.facturado_en_sistema_externo && (
                   <span className="badge b-purple" title="Se facturó en otro sistema (p.ej. OIR); el monto de arriba es el que calculó este sistema, no el del archivo/folio cargado.">
                     Facturado en sistema externo
@@ -554,14 +568,70 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
 
           {estado === "preparada" && (
             <div className="state-msg" style={{ textAlign: "left" }}>
-              <strong>Lista para enviar a timbrado.</strong> Descarga el archivo plano,
-              envíalo al timbrador externo y regresa a registrar el folio fiscal.
+              {/* Check "Facturado en sistema externo" (petición del usuario,
+                  2026-12-13, reusando este campo ya existente desde 2026-12-15): elige,
+                  por factura, entre el flujo automático y el manual de siempre. */}
+              <label
+                style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 6, cursor: "pointer" }}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.facturado_en_sistema_externo}
+                  disabled={actualizar.isPending}
+                  onChange={(e) => onCambiarFacturadoEnSistemaExterno(e.target.checked)}
+                />
+                Facturado en sistema externo
+              </label>
+              {!selected.facturado_en_sistema_externo ? (
+                <>
+                  <strong>Lista para timbrar.</strong> El botón "Timbrar" la manda directo
+                  a EGRID; cuando confirme, el folio fiscal se registra solo.
+                </>
+              ) : (
+                <>
+                  <strong>Lista para timbrar manualmente.</strong> Descarga el "Archivo
+                  plano", súbelo al PAC y usa "Marcar enviada a timbrado →"; el folio
+                  fiscal se captura después a mano con "Registrar respuesta del timbrado".
+                </>
+              )}
+            </div>
+          )}
+          {/* Visible también en "enviada_a_timbrado" (petición del usuario,
+              2026-12-17): el job de `searching` puede guardar aquí un rechazo LÓGICO
+              de EGRID (estatus/msgError) sin cambiar el estado — si no se mostrara
+              aquí también, el usuario nunca se enteraría de por qué se quedó
+              pegado. */}
+          {["preparada", "enviada_a_timbrado"].includes(estado) && selected.ultimo_error_timbrado && (
+            <div className="state-msg error" style={{ textAlign: "left" }}>
+              <strong>EGRID rechazó el último envío:</strong> {selected.ultimo_error_timbrado}
+            </div>
+          )}
+          {estado === "pendiente_cancelado_pac" && (
+            <div className="state-msg" style={{ textAlign: "left" }}>
+              <strong>Esperando que EGRID confirme la cancelación.</strong> El scheduler
+              consulta el estatus periódicamente; cuando el SAT la confirme, la factura
+              pasará a "Cancelada" sola.
+            </div>
+          )}
+          {["timbrada", "entregada"].includes(estado) && selected.ultimo_error_cancelacion && (
+            <div className="state-msg error" style={{ textAlign: "left" }}>
+              <strong>EGRID rechazó la última solicitud de cancelación:</strong>{" "}
+              {selected.ultimo_error_cancelacion}
             </div>
           )}
           {estado === "enviada_a_timbrado" && (
             <div className="state-msg" style={{ textAlign: "left" }}>
-              <strong>Esperando respuesta del timbrado.</strong> Cuando la recibas, captura el
-              folio fiscal.
+              {!selected.facturado_en_sistema_externo ? (
+                <>
+                  <strong>Esperando respuesta de EGRID.</strong> El scheduler consulta el
+                  estatus periódicamente; cuando confirme, el folio fiscal se registra solo.
+                </>
+              ) : (
+                <>
+                  <strong>Enviada a timbrado (flujo manual).</strong> Captura el folio
+                  fiscal con "Registrar respuesta del timbrado" cuando el PAC lo regrese.
+                </>
+              )}
             </div>
           )}
         </div>
@@ -603,8 +673,14 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             {/* Notas de Crédito (`tipo_comprobante === "E"`) ya generan el archivo
                 plano (petición del usuario 2026-11-27) — cualquier OTRO tipo (p.ej.
-                "P") sigue fuera de alcance, el backend lo rechaza con 409. */}
+                "P") sigue fuera de alcance, el backend lo rechaza con 409.
+                En "preparada" solo se ofrece con "Facturado en sistema externo"
+                PRENDIDO (petición del usuario, 2026-12-13: el flujo manual vuelve a
+                ser una opción) — apagado, el botón "Timbrar" de abajo reemplaza este
+                paso entero. Se conserva en los estados posteriores como respaldo/
+                consulta. */}
             {estado !== "cancelada" &&
+              (estado !== "preparada" || selected.facturado_en_sistema_externo) &&
               (selected.tipo_comprobante == null ||
                 selected.tipo_comprobante === "I" ||
                 selected.tipo_comprobante === "E") && (
@@ -630,14 +706,29 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
                 + Nota de crédito
               </button>
             )}
-            {estado === "preparada" && (
+            {estado === "preparada" && !selected.facturado_en_sistema_externo && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm btn-primary"
+                disabled={timbrarViaEgrid.isPending}
+                title="Manda la factura directo a EGRID para timbrarla."
+                onClick={() => ejecutar(() => timbrarViaEgrid.mutateAsync(selected.factura_id))}
+              >
+                {timbrarViaEgrid.isPending ? "Timbrando…" : "Timbrar"}
+              </button>
+            )}
+            {/* Flujo manual (petición del usuario, 2026-12-13, check "Facturado en
+                sistema externo" prendido): mismo paso que antes de EGRID — solo cambia
+                el estado, el folio fiscal se captura después a mano con "Registrar
+                respuesta del timbrado". */}
+            {estado === "preparada" && selected.facturado_en_sistema_externo && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
                 disabled={enviarATimbrado.isPending}
                 onClick={() => ejecutar(() => enviarATimbrado.mutateAsync(selected.factura_id))}
               >
-                Marcar enviada a timbrado →
+                {enviarATimbrado.isPending ? "Enviando…" : "Marcar enviada a timbrado →"}
               </button>
             )}
             {estado === "enviada_a_timbrado" && (
@@ -680,7 +771,9 @@ export function FacturasClientePage({ onIrAListasParaFacturar }: Props) {
                 disabled={cancelar.isPending}
                 title={
                   ["timbrada", "entregada"].includes(estado)
-                    ? "La orden asociada regresará a «orden cerrada» y podrá volver a facturarse."
+                    ? "Se le pide la cancelación a EGRID — puede quedar 'Pendiente " +
+                      "cancelado PAC' hasta que el SAT la confirme. La orden asociada " +
+                      "regresará a «orden cerrada» una vez confirmada."
                     : undefined
                 }
                 onClick={() => setACancelar(selected)}

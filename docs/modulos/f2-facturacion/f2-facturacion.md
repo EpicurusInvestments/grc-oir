@@ -175,15 +175,19 @@ llenan al pasar a `timbrada` (vía el mismo endpoint genérico de adjuntos que F
 "Adjuntos" abajo, para XML/PDF).
 
 **ADR-248 (petición del usuario, "NEW FEATURE") — checkbox "Facturado en sistema
-externo":** en "Registrar respuesta del timbrado", además de los campos de arriba, se
-agrega `facturado_en_sistema_externo` (bool, default `False`) — solo IDENTIFICA que
-esta factura en realidad se facturó en otro sistema (p.ej. OIR). No cambia ningún
-cálculo ni ninguna otra parte del flujo: el monto para OIR sigue siendo
-`total_factura`, derivado de las órdenes por ESTE sistema; el folio/archivo que se
-carga en esa pantalla puede traer un monto distinto, y es justo eso lo que el campo
-distingue. Se consulta también en el panel de detalle de la factura (badge "Facturado
-en sistema externo"), no solo al momento de registrar el timbrado. Sin backfill: el
+externo":** `FacturaCliente.facturado_en_sistema_externo` (bool, default `False`) —
+solo IDENTIFICA que esta factura en realidad se facturó en otro sistema (p.ej. OIR).
+No cambia ningún cálculo ni ninguna otra parte del flujo: el monto para OIR sigue
+siendo `total_factura`, derivado de las órdenes por ESTE sistema. Se consulta en el
+panel de detalle de la factura (badge "Facturado en sistema externo"). Sin backfill: el
 default `False` es correcto para toda factura ya timbrada antes de esta feature.
+
+> **Reutilizado (2026-12-15, petición del usuario):** originalmente se capturaba en
+> "Registrar respuesta del timbrado" — desde ADR-302 (sección "Corrección posterior
+> 2026-12-15") es también el checkbox que, en el panel de detalle mientras `preparada`,
+> decide el flujo EGRID (automático) vs. manual, reemplazando al `timbrado_via_egrid`
+> que se había creado para eso el 2026-12-13. "Registrar respuesta del timbrado" ya NO
+> lo captura — ver el detalle del check más abajo, en la sección de EGRID.
 
 **Orden de la lista (ADR-202, petición del usuario):** "Facturas al cliente" ordena por
 Fecha (`fecha_factura`) y No. factura (`numero_factura`), AMBAS descendentes — a
@@ -1210,6 +1214,55 @@ exenta de IVA), estos 3 primeros dejarían de ser constantes seguras y habría q
 capturarlos por factura — pero eso no existe hoy como estado posible en `OrdenCliente`
 ni `FacturaCliente`, así que anticiparlo sin que el negocio lo pida sería inventar un
 campo sin uso real.
+
+## Timbrado real vía EGRID (ADR-302, petición del usuario 2026-12-05)
+
+El botón **"Timbrar"** (`estado === "preparada"`) reemplaza, de cara al usuario, tanto
+"Archivo plano" como "Marcar enviada a timbrado": en vez de descargar el archivo V40
+para subirlo a mano al PAC, el sistema llama directo a las APIs de **EGRID**
+(`POST /clientes/{id}/timbrar-egrid`). Sigue sin timbrar (CLAUDE.md §6): EGRID
+firma el CFDI, el sistema solo prepara el JSON y recibe la respuesta.
+
+- **Check "Facturado en sistema externo" por factura, controla EGRID/manual
+  (2026-12-13, petición del usuario; reusa el campo ya existente desde 2026-12-15)** —
+  el flujo manual original vuelve a estar disponible AL LADO del automático, elegible
+  por factura con `FacturaCliente.facturado_en_sistema_externo` (default `False`,
+  editable solo en `preparada` vía `PUT /clientes/{id}`). Apagado (default): botón
+  "Timbrar" → EGRID. Prendido: vuelven "Archivo plano" + "Marcar enviada a timbrado →",
+  igual que antes de ADR-302 — el folio fiscal se captura a mano con "Registrar
+  respuesta del timbrado" (que ya NO captura este check — se decide antes, en
+  `preparada`). El scheduler (`consultar_estatus_timbrado.py`) filtra por este campo,
+  para no intentar confirmar en EGRID una factura que nunca se le mandó. Detalle y
+  razones de diseño (por qué se reusa este campo en vez del `timbrado_via_egrid`
+  original, semántica invertida) en ADR-302, sección "Corrección posterior
+  (2026-12-15)".
+- **Factura/NC solamente** — Complemento de Pago sigue con su "Archivo Plano
+  (ejemplo)" de ADR-301; la documentación de EGRID no trae el JSON de un CFDI "Pago".
+- **Cancelar una factura ya timbrada ya NO es instantáneo.** Pasa por
+  `EstadoFacturacion.PENDIENTE_CANCELADO_PAC` hasta que el scheduler (ver
+  `docs/modulos/jobs.md`) confirme con EGRID que el SAT la canceló — o la regrese a
+  `timbrada`/`entregada` si el receptor rechaza la solicitud. Cancelar desde
+  `preparada`/`enviada_a_timbrado` (nunca se timbró) sigue siendo instantáneo.
+- **Adaptador mock por default** (`EGRID_MODO=mock`, `.env.example`): no hay token
+  real de EGRID todavía. El real (`app/integrations/egrid/adapter_real.py`) ya está
+  completo, listo para activarse con una sola variable de entorno.
+- **EGRID caído no truena la app (petición del usuario, 2026-12-16)**: cualquier
+  excepción de transporte de `httpx` (no solo timeout/sin conexión) y una respuesta
+  2xx con cuerpo no-JSON se traducen a `ok=False` con un motivo claro — nunca se
+  escapan. `timbrar_via_egrid()` deja la factura/NC en `preparada` con
+  `ultimo_error_timbrado` y un 409 limpio; el flujo manual sigue disponible de
+  inmediato. Detalle en ADR-302, sección "Corrección posterior 2026-12-16".
+- **Fecha real de timbrado**: ningún endpoint de EGRID la regresa — el job usa la
+  fecha de su propia corrida.
+- **Descarga automática de XML/PDF (2026-12-09, petición del usuario, provisional)**:
+  el job ahora SÍ descarga y guarda el XML/PDF (`obtener_documento()`,
+  `ApiGetDataVM/api/GetInfo`) justo antes de timbrar, con el mismo mecanismo de
+  almacenamiento que la carga manual. **Duda de alcance sin resolver con EGRID**: ese
+  endpoint está documentado por rango de fechas y con campos de "proveedor" — pinta
+  para el módulo de Facturas de proveedor, no para el CFDI propio; se usa adaptado
+  (por `uuid`) mientras se confirma. Detalle en ADR-302, sección "Corrección posterior
+  (2026-12-09)".
+- Detalle completo del diseño: ver ADR-302 en `docs/arquitectura.md`.
 
 ## Pendientes / dudas
 

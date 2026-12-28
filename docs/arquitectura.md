@@ -13053,7 +13053,464 @@ requisición al proveedor) — unifica y reemplaza los bloqueos "ciegos" de ADR-
   formulario abierto — se probó que SÍ falla sin el fix, vía `git stash`), 25/25 en ese
   archivo, 75/75 en `src/modules/cobranza`, `tsc`/`eslint` limpios.
 
-### ADR-302 — "Número de pedido" de la Nota de Crédito se precarga de la factura de origen
+### ADR-302 — Timbrado real vía EGRID (Factura/Nota de Crédito) + scheduler de estatus
+
+- **Estado:** aceptada (parcial — ver "Fuera de alcance") · **Fecha:** 2026-12-05
+  (petición del usuario: automatizar el intercambio con el PAC en vez de archivo plano
+  + captura manual, usando la documentación real de EGRID).
+- **Contexto:** hasta ahora el sistema solo PREPARABA el archivo plano V40 de la
+  factura/NC para que un humano lo subiera a mano al PAC y, después, capturara a mano
+  el folio fiscal/XML/PDF que regresaba ("Registrar respuesta del timbrado"). El
+  usuario compartió la documentación real del proveedor **EGRID** (API de envío/
+  consulta de CFDI y API de cancelación) y pidió que el sistema llamara DIRECTO a esas
+  APIs. Esto sigue siendo "preparar y recibir" (CLAUDE.md §6: el sistema nunca timbra —
+  EGRID, el PAC, sigue siendo quien firma el CFDI); solo cambia CÓMO se entrega la
+  información y CÓMO se recibe la respuesta: antes por archivo + captura manual, ahora
+  por HTTP directo + un scheduler que consulta el estatus.
+- **Decisión (3 preguntas confirmadas con el usuario antes de programar):**
+  1. **Solo Factura y Nota de Crédito en esta ronda** (comparten `FacturaCliente`/el
+     mismo "Comprobante" I/E). Complemento de Pago se queda con su "Archivo Plano
+     (ejemplo)" de ADR-301 — la documentación de EGRID solo trae el JSON de un CFDI
+     Ingreso/Egreso, no el de un CFDI de Pago.
+  2. **Nuevo estado `EstadoFacturacion.PENDIENTE_CANCELADO_PAC`**: cancelar una
+     factura YA TIMBRADA deja de ser instantáneo — EGRID cancela de forma asíncrona
+     (puede quedar "en proceso" o "rechazada" si el receptor no acepta). Una factura
+     NO timbrada (`preparada`/`enviada_a_timbrado`) se sigue cancelando igual que
+     siempre: local, instantáneo.
+  3. **Mock primero, real después**: no hay token real de EGRID todavía. Se construyó
+     el adaptador REAL completo (URLs/payloads exactos de la documentación: `sending`/
+     `SendFileDB` y `searching`/`GetInfoCFDI` en `apiqa.egridhub.com`;
+     `CancelarCFDI`/`ObtenerEstatus` en OTRO host, `api.egridhub.com`), pero el que
+     corre por default en desarrollo (`EGRID_MODO=mock`) es un adaptador simulado —
+     swap por una sola variable de entorno el día que llegue el token.
+- **Diseño — integración nueva (`backend/app/integrations/egrid/`, mismo patrón
+  puerto+adaptador que `app/integrations/timbrado/`):**
+  - `port.py`: `TimbradoEgridPort` (`enviar`/`consultar`/`cancelar`/
+    `consultar_estatus_cancelacion`) + dataclasses de resultado (`ResultadoEnvioCfdi`,
+    `ResultadoConsultaCfdi`, `ResultadoCancelacionCfdi`,
+    `ResultadoConsultaEstatusCancelacion`, `DatosCancelacionCfdi`). Reutiliza
+    `DatosTimbrado` (`timbrado/port.py`) como entrada de `enviar()` — el mismo
+    dataclass que ya resuelve `FacturaClienteService._datos_timbrado()` para el
+    archivo plano V40, sin re-resolver nada contra la base.
+  - `mapper.py` (`a_json_egrid`): traduce `DatosTimbrado` al JSON exacto documentado
+    (`Comprobante`/`CfdiRelacionados`/`Emisor`/`DomicilioFiscalEmisor`/`Receptor`/
+    `DomicilioFiscalReceptor`/`Detalle[]`/`Impuestos`/`Personalizados`) — mismo
+    criterio que `adapter_pac_v40.py`: un domicilio desglosado incompleto se OMITE
+    entero, nunca se manda con huecos.
+  - `adapter_real.py` (`TimbradoExportEgrid`): `httpx.Client` con 1 reintento ante
+    timeout/5xx (nunca ante 4xx), Bearer token, las 4 llamadas documentadas.
+  - `adapter_mock.py` (`TimbradoExportEgridMock`): `enviar()` siempre acepta;
+    `consultar()` regresa un UUID determinístico (hash del `numero_factura`);
+    `cancelar()`/`consultar_estatus_cancelacion()` simulan el ciclo asíncrono real
+    (211→202 en cancelar; "En proceso"→"Cancelado" en la 2a consulta) con estado a
+    nivel de MÓDULO — así se prueba el flujo completo del scheduler sin esperar de
+    verdad. Es el que corre por default (`EGRID_MODO=mock`).
+  - `get_timbrado_egrid()`: un solo punto de selección, mismo criterio que
+    `get_timbrado_export()`.
+  - `httpx` se promovió de `[dependency-groups] dev` a `[project] dependencies`
+    (`pyproject.toml`) — antes solo era cliente de pruebas del `TestClient`.
+- **Diseño — estado nuevo y columnas (migración `e8207d216796`):**
+  - `EstadoFacturacion.PENDIENTE_CANCELADO_PAC` + `TRANSICIONES`:
+    `timbrada`/`entregada → pendiente_cancelado_pac`,
+    `pendiente_cancelado_pac → {cancelada, timbrada, entregada}` (la reversa, si EGRID
+    rechaza, va a `entregada` si `fecha_entrega_factura is not None`, si no a
+    `timbrada` — mismo criterio que ya usaba `revertir_cobro` para inferir el estado
+    anterior sin columna nueva).
+  - `factura_cliente.ultimo_error_timbrado`/`ultimo_error_cancelacion` (`Unicode(500)`,
+    nullable): el `descripcion`/`motivo` exacto que EGRID regresó la última vez que
+    rechazó algo, para mostrárselo al usuario tal cual.
+  - `job_lock`/`job_ejecucion`: candado anti-duplicado (con expiración) y bitácora de
+    corridas del scheduler — infraestructura, no entidades de la spec BD v2.
+- **Diseño — servicio (`FacturaClienteService`, `factura_cliente.py`):**
+  - `timbrar_via_egrid()` (nuevo): arma `_datos_timbrado()`, llama
+    `get_timbrado_egrid().enviar()`; si acepta, pasa a `enviada_a_timbrado` (mismo
+    efecto que `enviar_a_timbrado()`); si EGRID rechaza, se queda en `preparada` con
+    `ultimo_error_timbrado` guardado y un 409 con el motivo exacto.
+  - `cancelar()` se dividió en dos: la decisión de ENTRADA (¿ya está timbrada?,
+    ¿hay que preguntarle a EGRID primero?) y `_cancelar_efectivo()` (la cascada
+    completa F1/F3/NC/ADR-292/297, CUERPO SIN CAMBIOS, solo renombrado) —
+    `_cancelar_via_egrid()` (nuevo) llama `get_timbrado_egrid().cancelar()`: claves
+    201/202 (ya cancelado) → `_cancelar_efectivo()` de una vez; 211/214 (aceptado/en
+    proceso) → `pendiente_cancelado_pac`, con `motivo_cancelacion` ya guardado para
+    cuando el job confirme; cualquier otra clave → 409 con la `descripcion` de EGRID,
+    sin tocar el estado.
+  - Nuevo endpoint `POST /facturacion/clientes/{id}/timbrar-egrid`.
+- **Diseño — scheduler de jobs (`backend/app/jobs/`, nuevo):** jobs CLI-based
+  (`python -m app.jobs.run <nombre_job>`), NUNCA dentro de FastAPI/uvicorn
+  (`BackgroundTasks` no sobrevive un restart y no es programable; `APScheduler` en el
+  proceso dispara doble con 2+ réplicas/workers).
+  - `consultar_estatus_timbrado.ejecutar(db)`: candidatas `enviada_a_timbrado`; llama
+    `consultar()`; si trae folio fiscal, llama **`FacturaClienteService.timbrar()`
+    tal cual ya existía** (reutiliza TODO el handoff F1/F3/NC, cero duplicación). Un
+    `try/except` + commit POR FACTURA.
+  - `consultar_estatus_cancelacion.ejecutar(db)`: candidatas
+    `pendiente_cancelado_pac`; llama `consultar_estatus_cancelacion()`;
+    `estadoSAT == "Cancelado"` → **`FacturaClienteService._cancelar_efectivo()`**
+    (mismo cuerpo que usa la cancelación instantánea); `estatusCancelacionSAT ==
+    "Solicitud Rechazada"` → regresa al estado de origen + guarda
+    `ultimo_error_cancelacion`.
+  - `lock.py` (`candado_job`): candado por nombre de job sobre la tabla `job_lock`
+    (expira a los 30 min — portable entre SQL Server/SQLite, no usa
+    `sp_getapplock`).
+  - `run.py` (`ejecutar_job`): CLI que toma el candado, registra `JobEjecucion`
+    (inicio/fin/procesados/fallidos/error), corre el job, libera el candado SIEMPRE
+    (incluso si el job lanza). "Usuario sistema" para el `created_by`/handoff de los
+    registros que crea el job: se REUTILIZA el admin sembrado desde F0-04
+    (`dev.admin`), mismo criterio que ya usan los scripts de un solo uso
+    (`scripts/seed_qa_cancelaciones.py`) — no se sembró un usuario nuevo.
+  - `run_scheduler.py`: loop simple SOLO para desarrollo local (nuevo servicio
+    `worker` en `docker-compose.yml`, mismo `build: ./backend`). En producción, un
+    scheduler EXTERNO (EventBridge/ECS) invocaría `run.py` directo con su propio
+    cronograma — **fuera de alcance de esta rama**.
+- **Diseño — frontend:** en `FacturasClientePage.tsx`, los botones "Archivo plano" y
+  "Marcar enviada a timbrado →" (ambos solo en `estado === "preparada"`) se
+  reemplazaron por un solo botón **"Timbrar"** (llama
+  `POST .../timbrar-egrid`); "Archivo plano" se conserva en los estados posteriores
+  como respaldo/consulta. Badge nuevo para `pendiente_cancelado_pac` (ámbar, mismo
+  criterio que "enviada a timbrado"). `ultimo_error_timbrado`/`ultimo_error_cancelacion`
+  se muestran como banner persistente cuando existen.
+- **Fuera de alcance de esta ronda (confirmado con el usuario):**
+  - **Fecha real de timbrado**: ningún endpoint documentado por EGRID la regresa — el
+    job usa la fecha de la corrida como `fecha_timbrado`.
+  - **Despliegue a producción del scheduler** (EventBridge/ECS): se queda en el
+    `docker-compose.yml` local por ahora.
+  - **Complemento de Pago** sigue con "Archivo Plano (ejemplo)" de ADR-301.
+- **Corrección posterior (2026-12-09, petición del usuario) — descarga automática de
+  XML/PDF, con una duda de alcance abierta:**
+  - El usuario compartió documentación adicional de EGRID (`APIS EGRID.pdf`) que
+    agrega un 3er endpoint no visto antes: `ApiGetDataVM/api/GetInfo` ("Recepción de
+    documentos CFDI"), que sí regresa `xmlBase64`/`pdfBase64`. **Duda sin resolver
+    con EGRID todavía**: su contrato documentado consulta por RANGO DE FECHAS
+    (`FechaDe`/`FechaHasta`) y su respuesta trae campos de "proveedor"
+    (`rfcProveedor`, `razonSocialProveedor`, `ordenCompra`) — todo apunta a que es
+    el endpoint del módulo de **Facturas de proveedor** (Afiliado/Agencia/Vendedor),
+    no el de recuperar el CFDI que NOSOTROS mandamos a timbrar vía `sending`.
+  - **Decisión explícita del usuario**: usarlo de todas formas para esta ronda de
+    pruebas, pero ADAPTADO — se manda `uuid` en vez del rango de fechas (junto con
+    `ObtenerPDF`/`ObtenerXML`) — hasta confirmar con EGRID el contrato real.
+    Documentado como "provisional" en el docstring de
+    `ResultadoObtenerDocumento` (`app/integrations/egrid/port.py`).
+  - Nuevo método `obtener_documento()` en el puerto EGRID (`port.py`,
+    `adapter_real.py`, `adapter_mock.py`). `consultar_estatus_timbrado.py` lo llama
+    justo antes de `timbrar()`: si trae XML/PDF, los guarda con
+    `AlmacenamientoPort.subir()` (mismo prefijo que la carga manual de "Registrar
+    respuesta del timbrado": `facturacion/cfdi/xml/` / `facturacion/cfdi/pdf/`) y
+    pasa esas claves a `TimbrarIn` en vez de `None`. "Mejor esfuerzo": si la
+    descarga falla (red, almacenamiento), el timbrado sigue adelante igual que
+    antes — el folio fiscal ya se confirmó por `searching` y no debe bloquearse por
+    esto; se puede cargar el XML/PDF a mano después, como ya se podía.
+  - **Verificado:** `test_mock_obtener_documento_regresa_xml_y_pdf_segun_lo_pedido`
+    (`test_f2_07_egrid_timbrado.py`) y
+    `test_job_descarga_y_guarda_xml_pdf_via_obtener_documento`
+    (`test_f2_08_jobs_egrid.py`, verifica que el archivo guardado se puede releer
+    con `AlmacenamientoPort.obtener()` y que su contenido es el esperado). Suite
+    completa en verde, `ruff`/`mypy` sin errores nuevos.
+  - **Nueva metodología de pruebas manuales (petición del usuario)**: en vez del
+    servidor mock standalone de Python, ahora se usa un **Postman Mock Server**
+    (`backend/scripts/egrid_testing/postman_mock_server_collection.json`) — una URL
+    pública que Postman hospeda, con una respuesta de ejemplo guardada por
+    endpoint. `EGRID_MODO=real` + `EGRID_BASE_URL_FACTURACION`/
+    `EGRID_BASE_URL_CANCELACION` apuntando ahí (ya eran variables de entorno
+    configurables desde ADR-302 original — no fue necesario agregar nada nuevo).
+    Limitación real: el Mock Server sirve SIEMPRE la misma respuesta guardada por
+    endpoint, así que el caso de 2 corridas del job de cancelación (1a "en
+    proceso", 2a "cancelado") necesita que el usuario cambie manualmente cuál
+    ejemplo está activo en Postman entre una corrida y otra — a diferencia del mock
+    standalone de Python, que sí alternaba solo.
+- **Verificado:** backend — nuevo `test_f2_07_egrid_timbrado.py` (mapper + mock, 10
+  pruebas) y `test_f2_08_jobs_egrid.py` (ciclo completo timbrar→job,
+  cancelar→pendiente→job confirma, rechazo de EGRID, candado anti-duplicado, CLI con
+  bitácora, 8 pruebas); 4 pruebas existentes de `test_f2_02_facturacion_escritura.py`,
+  3 de `test_f2_04_notas_credito.py` y 2 de `test_f3_02_cobranza_escritura.py` se
+  actualizaron para reflejar que cancelar una factura timbrada ya no es instantáneo
+  (quedan en `pendiente_cancelado_pac` hasta que el job confirma, 2 corridas con el
+  mock). Se agregó un fixture `autouse` (`conftest.py`) que limpia el estado del mock
+  de EGRID entre pruebas — varias pruebas reutilizan el MISMO `folio_fiscal_sat` fijo
+  y sin el reset una prueba anterior dejaba al mock pensando que ya se había pedido
+  la cancelación (bug real de aislamiento entre pruebas, detectado al correr la suite
+  completa). Suite completa de backend en verde, `ruff` limpio, `mypy` sin errores
+  nuevos (mismos 418 preexistentes confirmados vía `git stash` antes/después).
+  Migración probada con `alembic upgrade head` + viaje redondo `downgrade`/`upgrade`
+  en SQLite. Frontend: `tsc --noEmit` y `eslint` limpios, suite de
+  `src/modules/facturacion` en verde.
+- **Corrección posterior (2026-12-06, 2 bugs reales — detectados al correr el CLI de
+  jobs de VERDAD, como proceso de terminal separado, en vez de solo bajo pytest; ver
+  `scripts/egrid_testing/README.md` para la guía de prueba manual completa):**
+  1. **`python -m app.jobs.run <nombre>` truena con `NoReferencedTableError`
+     ("could not find table 'cuenta_contable'"...).** Cada job solo importa los
+     modelos que toca directamente (`FacturaCliente`/`EmpresaFacturadora`), pero
+     `FacturaClienteService.timbrar()` resuelve relaciones hacia muchos otros
+     (`CuentaContable`, `CobranzaFactura`, `OrdenCliente`, `Requisicion`...).
+     SQLAlchemy resuelve esas FKs por NOMBRE de tabla la primera vez que se usa el
+     mapper — si esa clase nunca se importó en el proceso, truena. Bajo pytest nunca
+     se veía: la suite ya había importado casi todos los modelos antes de llegar a
+     cualquier prueba. **Fix:** `app/jobs/run.py` importa `app.main` al principio,
+     SOLO por su efecto de registrar todos los modelos vía sus routers (nunca usa su
+     `app` de FastAPI ni abre conexión — el engine sigue siendo perezoso).
+  2. **La cancelación nunca avanzaba de "en proceso" a "cancelado" al correr el job
+     de verdad dos veces.** `TimbradoExportEgridMock` simulaba el ciclo asíncrono con
+     2 `dict` a nivel de módulo — funciona perfecto bajo pytest (un solo proceso para
+     toda la suite) pero el uso REAL del scheduler es "un proceso nuevo por cada
+     invocación del CLI": con el estado solo en memoria, cada corrida se veía como
+     "la primera vez" y la cancelación se quedaba pegada para siempre en
+     `pendiente_cancelado_pac`. **Fix:** el mock ahora respalda sus 2 `dict` en un
+     archivo JSON chico (`settings.egrid_mock_state_path`, default
+     `.egrid_mock_state.json`, en `.gitignore` — nunca se usa en `EGRID_MODO=real`):
+     cada llamada primero carga lo que haya en el archivo, opera, y guarda de vuelta.
+     El fixture `_reset_egrid_mock` (`conftest.py`) ahora limpia memoria Y archivo
+     (`adapter_mock._resetear_estado()`), para que las pruebas seguan aisladas entre
+     sí igual que antes.
+  **Verificado de punta a punta, contra una COPIA de `dev_ordenes.db` (nunca se tocó
+  la base real del usuario) con el backend corriendo de verdad en un puerto aparte:**
+  tomada una factura real `preparada` (`FSOIR-1`) → `POST /timbrar-egrid` →
+  `enviada_a_timbrado` → `python -m app.jobs.run consultar_estatus_timbrado` (proceso
+  nuevo) → `timbrada` con `folio_fiscal_sat` lleno; tomada una factura real `timbrada`
+  (`FMEX-2411202601`) → `POST /cancelar` → `pendiente_cancelado_pac` → 1a corrida del
+  job (proceso nuevo) → sigue `pendiente_cancelado_pac` → 2a corrida (OTRO proceso
+  nuevo) → `cancelada`, con `motivo_cancelacion` correcto. Suite completa de backend
+  en verde después de ambos fixes, `ruff`/`mypy` sin errores nuevos.
+  **Hallazgo aparte, sin relación con EGRID, NO corregido aquí:**
+  `scripts/seed_dev.py` está roto contra el esquema actual (`FacturaAgencia` ya no
+  acepta `orden_id` como argumento — se movió a la tabla puente `FacturaAgenciaOrden`
+  en una migración anterior y el script de un solo uso nunca se actualizó). Se
+  documenta para que el equipo lo arregle en otra tarea; la guía de prueba manual de
+  EGRID lo evita a propósito (busca facturas YA existentes en vez de sembrar).
+- **Corrección posterior (2026-12-13, petición del usuario) — check "Timbrar vía
+  EGRID" por factura, reintroduce el flujo manual al lado del automático:**
+  - El usuario pidió volver a poder elegir, POR FACTURA, entre el flujo automático
+    (EGRID, el único posible desde el 2026-12-05) y el manual de siempre (archivo
+    plano + captura a mano del folio). Decisión delegada a Claude Code sobre dónde
+    poner el control: se eligió el **panel de detalle, mientras `preparada`** — no
+    la creación — porque reutiliza el endpoint de edición que YA existía
+    (`PUT /clientes/{id}` → `FacturaClienteService.update()`), ya restringido a
+    exactamente `preparada`/`enviada_a_timbrado`, y deja la decisión justo antes de
+    actuar sobre la factura, con los datos completos ya generados a la vista.
+  - Nueva columna `FacturaCliente.timbrado_via_egrid: bool` (migración
+    `5181c6477347`, `BIT NOT NULL DEFAULT 1`). **Default `True` a propósito**: las
+    facturas que ya estaban en `preparada`/`enviada_a_timbrado` el día de este
+    cambio dependían de EGRID como único flujo — poner el default en `False` las
+    habría cambiado de botón sin que nadie lo pidiera, y habría sacado del radar
+    del scheduler a facturas que SÍ se mandaron a `sending`.
+  - **Nombre evitado a propósito**: el usuario sugirió una leyenda parecida a
+    "facturar/timbrar en sistema externo" — ese texto ya lo usa
+    `facturado_en_sistema_externo` (ADR-248) para un concepto DISTINTO ("esta
+    factura ya se facturó en otro ERP, aquí solo se identifica"). Se usó
+    `timbrado_via_egrid` / leyenda "Timbrar vía EGRID (automático)" para no
+    confundir los dos campos.
+  - `timbrar_via_egrid()` ahora exige `timbrado_via_egrid == True` (409 si no). A
+    propósito, `enviar_a_timbrado()` (el flujo manual) **NO** quedó espejado con el
+    chequeo inverso: bloquearlo también habría roto varias pruebas existentes de
+    F2/F3 que lo llaman directo como atajo de fixture, sin pasar por el check — la
+    pantalla ya solo ofrece ese botón con el check apagado, y el único lugar donde
+    de verdad importa no mezclar los dos flujos es el scheduler.
+  - `app/jobs/consultar_estatus_timbrado.py` agrega
+    `FacturaCliente.timbrado_via_egrid.is_(True)` al filtro de candidatas: una
+    factura `enviada_a_timbrado` por el flujo manual nunca recibió el `sending`, así
+    que el job ya no intenta confirmarla en EGRID.
+  - Frontend (`FacturasClientePage.tsx`): checkbox visible solo en `preparada`,
+    llama al PUT existente. Marcado → botón "Timbrar" (como antes); desmarcado →
+    vuelven "Archivo plano" y "Marcar enviada a timbrado →" (ya existían en
+    `api.ts`/`hooks.ts`, solo se volvieron a ofrecer en la pantalla). El banner
+    informativo de `preparada`/`enviada_a_timbrado` ahora tiene texto distinto para
+    cada flujo.
+  - **Verificado:** backend — 3 pruebas nuevas en `test_f2_08_jobs_egrid.py`
+    (`timbrar_via_egrid` rechaza con el check apagado; `update()` rechaza cambiar
+    el check fuera de `preparada`; el job ignora una factura `enviada_a_timbrado`
+    por el flujo manual). Suite completa de backend en verde (1107+ pruebas),
+    `ruff`/`mypy` sin errores nuevos. Migración probada con `alembic upgrade head` +
+    viaje redondo `downgrade`/`upgrade` en SQLite. Frontend: `tsc --noEmit` limpio,
+    2 pruebas nuevas en `FacturasClientePage.test.tsx` (banner/botones condicionados
+    al check; el check llama a `actualizar()` con el valor nuevo), suite de
+    `src/modules/facturacion` en verde (41 pruebas).
+- **Corrección posterior (2026-12-15, petición del usuario) — se elimina
+  `timbrado_via_egrid`, se reusa `facturado_en_sistema_externo` para el mismo control:**
+  - El usuario pidió explícitamente "no crear campos nuevos, usar el que ya existe" —
+    el nombre evitado arriba ("facturar/timbrar en sistema externo", por chocar con
+    ADR-248) deja de ser un problema: el usuario decidió que sea el MISMO campo el que
+    sirva para ambas cosas, con **semántica INVERTIDA** respecto a `timbrado_via_egrid`
+    (apagado = automático vía EGRID; prendido = manual), que tiene sentido con su
+    nombre: si la factura "se factura en sistema externo", EGRID no debe tocarla.
+  - Columna `timbrado_via_egrid` **eliminada** (migración `74caf29590ab`, `DROP COLUMN`
+    con reversa simétrica en `downgrade()`, batch mode en SQLite). `FacturaClienteRead`/
+    `FacturaClienteUpdate` ya no la exponen; `FacturaClienteUpdate.facturado_en_sistema_
+    externo: bool | None` ocupa su lugar (misma restricción: solo editable mientras
+    `preparada`, mismo mensaje de error reescrito).
+  - **Bug real detectado al correr la migración contra SQL Server de verdad por primera
+    vez (2026-12-15, el usuario conectó una instancia local nueva)**: `op.drop_column()`
+    tronaba con `[42000] ... DF__factura_c__timbr__... is dependent on column
+    'timbrado_via_egrid' ... ALTER TABLE DROP COLUMN ... failed` — `timbrado_via_egrid`
+    se creó con `server_default=sa.true()` (migración `5181c6477347`), y en SQL Server
+    eso genera un DEFAULT CONSTRAINT con nombre AUTOGENERADO que bloquea el `DROP
+    COLUMN` si no se suelta antes; en SQLite nunca aparece (el batch mode recrea la
+    tabla entera). Se había probado solo en SQLite antes de este punto — hueco real del
+    checklist de la skill `migraciones-sqlserver` ("toda migración corre en SQL Server
+    **y** en SQLite antes de abrir el PR"), no detectado porque no había una instancia
+    de SQL Server local disponible hasta ahora. **Fix:** se agrega
+    `_drop_default_constraint_mssql()` (mismo patrón, copiado tal cual, que ya existía
+    en `d5e6f7a8b9c0_f2_facturado_en_sistema_externo.py` para este exacto problema —
+    localiza el constraint vía `sys.default_constraints` y lo suelta antes del `DROP
+    COLUMN`). **Verificado:** `alembic upgrade head` + viaje redondo `downgrade`/
+    `upgrade` contra la instancia SQL Server local del usuario (además del de SQLite ya
+    probado antes).
+  - **El checkbox se MUEVE de "Registrar respuesta del timbrado" al panel de detalle**,
+    exactamente donde vivía "Timbrar vía EGRID (automático)" — mismos mensajes/banners
+    (invertidos), mismos botones condicionados (`Archivo plano`/`Timbrar`/`Marcar
+    enviada a timbrado`). `TimbrarIn` (el payload de "Registrar respuesta del
+    timbrado") ya NO acepta `facturado_en_sistema_externo` — `timbrar()` deja el valor
+    que ya se decidió antes, en `preparada`, intacto. El badge informativo del
+    encabezado (ADR-248 original) sigue mostrándose igual, ahora reflejando lo que
+    decide este mismo checkbox.
+  - `timbrar_via_egrid()`: invierte la condición (`if obj.facturado_en_sistema_externo:
+    raise ConflictError(...)`). `app/jobs/consultar_estatus_timbrado.py`: filtro
+    `facturado_en_sistema_externo.is_(False)` en vez de `timbrado_via_egrid.is_(True)`;
+    ya no manda ese campo en el `TimbrarIn` que construye para el handoff del job.
+  - **Verificado:** backend — las 3 pruebas del check (arriba) se reescriben sobre
+    `facturado_en_sistema_externo` con la semántica invertida; `test_f2_02_facturacion_
+    escritura.py` reescribe la prueba que mandaba el campo al registrar el timbrado
+    para en vez setearlo por `PUT` mientras `preparada` y confirmar que persiste hasta
+    `timbrar()`. Suite completa de backend en verde, `ruff`/`mypy` sin errores nuevos
+    en los archivos tocados. Migración probada con `alembic upgrade head` + viaje
+    redondo `downgrade`/`upgrade` en SQLite. Frontend: `tsc --noEmit` limpio, suite de
+    `src/modules/facturacion` en verde (155 pruebas) — se quitan las 2 pruebas de
+    interacción del checkbox en "Registrar respuesta del timbrado" (ya no existe ahí) y
+    se agregan pruebas que confirman su ausencia y que el payload de `timbrar()` ya no
+    trae ese campo.
+- **Corrección posterior (2026-12-16, petición del usuario) — el timbrado real vía
+  EGRID se extiende al Complemento de Pago (CFDI "P"):**
+  - El usuario pidió que el Complemento de Pago (ADR-301) tenga el mismo control
+    automático/manual que ya tienen Factura y Nota de Crédito. Se preguntó
+    explícitamente si había documentación de EGRID para el JSON de un CFDI tipo
+    "Pago" (nodo `Pagos` del SAT, distinto del de Ingreso/Egreso) — **no la hay**. El
+    usuario decidió, de forma EXPLÍCITA e informada, usar el MISMO JSON de Factura/NC
+    de todas formas ("en caso de que esté mal lo corregimos") — no es una suposición
+    de Claude Code, es una instrucción directa del usuario, documentada aquí para que
+    el equipo la tenga presente al llegar la documentación real de EGRID para Pagos.
+  - `ComplementoPago.timbrado_via_egrid: bool` (default `True`) +
+    `ultimo_error_timbrado: str | None` — **aquí SÍ son columnas nuevas** (migración
+    `bf9295914a07`): a diferencia de `FacturaCliente`, no existe ningún campo previo
+    en `ComplementoPago` con significado compatible que reusar
+    (`PagoCliente.pagado_en_sistema_externo` ya significa otra cosa y ya excluye el
+    Complemento por completo cuando está prendido — ver `elegibilidad()`).
+  - `ComplementoPagoService._datos_timbrado_egrid()` (nuevo): arma un `DatosTimbrado`
+    (el MISMO dataclass de Factura/NC) reutilizando ÍNTEGRA la resolución de
+    emisor/receptor/domicilio/régimen de la PRIMERA factura relacionada
+    (`FacturaClienteService._datos_timbrado()`, mismo criterio que ya usaban
+    `archivo_plano()`/`validar_xml()` de este servicio) y sobrescribiendo solo lo
+    propio del pago: folio interno (mismo criterio que `archivo_plano()`:
+    `referencia_pago` o `numero_pago` o el id — también sirve como `folioInterno` de
+    `searching`), fecha/descripción del pago, `subtotal=monto_total/iva=0/
+    total=monto_total` (un CFDI de Pago no desglosa IVA propio), un renglón de
+    `Detalle` por documento relacionado, `tipo_comprobante="P"`,
+    `metodo_pago_clave="PPD"`, los folios fiscales de las facturas cubiertas, y
+    `uso_cfdi` forzado a **"CP01"** — esta última NO es una suposición: es la regla
+    real del SAT que `validar_xml()` de este mismo servicio ya validaba desde ADR-301.
+  - `ComplementoPagoService.identificador_egrid()` (nuevo, público): extrae
+    `(folio_interno, rfc_emisor)` sin armar el `DatosTimbrado` completo — lo usan
+    tanto `_datos_timbrado_egrid()` como el job nuevo (que solo necesita esos 2 datos
+    para `consultar()`).
+  - `ComplementoPagoService.timbrar_via_egrid()`/`actualizar()`: mismo mecanismo que
+    `FacturaClienteService.timbrar_via_egrid()`/`update()` — el check solo se puede
+    cambiar mientras `preparado`, `timbrar_via_egrid()` rechaza con 409 si está
+    apagado.
+  - Nuevo job `app/jobs/consultar_estatus_timbrado_complemento_pago.py` (se suma a los
+    otros 2 en `run.py`/`run_scheduler.py`) — mismo mecanismo que
+    `consultar_estatus_timbrado.py`, reutiliza `_guardar_documento_descargado()` de
+    ese módulo en vez de duplicarla.
+  - Nuevos endpoints `PUT /cobranza/pagos/{id}/complemento-pago` (el check) y
+    `POST /cobranza/pagos/{id}/complemento-pago/timbrar-egrid`.
+  - Frontend (`PagosClientePage.tsx`, sección "Complemento de Pago"): mismo patrón que
+    `FacturasClientePage.tsx` — checkbox "Timbrar vía EGRID (automático)" visible en
+    `preparado`, botón "Timbrar" reemplaza a "Archivo Plano"/"Marcar enviada a
+    timbrado" cuando está prendido, banners informativos para `preparado`/
+    `enviado_a_timbrado` (automático vs. manual), banner de error si EGRID rechaza.
+  - **Verificado:** backend — 7 pruebas nuevas en `test_f3_04_complemento_pago.py`
+    (timbrar vía EGRID exitoso, rechazo con el check apagado, `actualizar()` rechaza
+    fuera de `preparado`, el job promueve a `timbrado` reusando `timbrar()`, el job
+    ignora un complemento enviado por el flujo manual, y una prueba dedicada de
+    `_datos_timbrado_egrid()`/`a_json_egrid()` que confirma `TipoDeComprobante: "P"` y
+    `UsoCFDI: "CP01"` en el JSON armado). Suite completa de backend en verde,
+    `ruff`/`mypy` sin errores nuevos. Migración `bf9295914a07` probada con `alembic
+    upgrade head` + viaje redondo `downgrade`/`upgrade` en **ambos** motores — SQLite Y
+    la instancia SQL Server local real del usuario (lección del bug de
+    `74caf29590ab`: antes solo se probaba en SQLite). Frontend: `tsc --noEmit` limpio,
+    3 pruebas nuevas en `PagosClientePage.test.tsx` (banner/botones condicionados al
+    check; el check llama a `actualizar()`; el botón "Timbrar" llama a
+    `timbrarViaEgrid()`), suite de `src/modules/cobranza` en verde (79 pruebas).
+  - **Fuera de alcance, a propósito:** no se agrega cancelación asíncrona
+    (`pendiente_cancelado_pac`) al Complemento de Pago — hoy no existe NINGÚN flujo de
+    cancelación para `ComplementoPago` que extender, y no se inventa uno nuevo sin que
+    el usuario lo pida.
+- **Corrección posterior (2026-12-16, petición del usuario) — que una caída de EGRID
+  nunca tumbe la aplicación, en Factura/NC/Complemento de Pago por igual:**
+  - El usuario pidió validar bien y marcar error claro si EGRID está caído, sin que la
+    app truene, y poder seguir por el timbrado manual. Revisando `adapter_real.py` se
+    encontró un hueco real: solo se atrapaba `httpx.TimeoutException`/`NetworkError`
+    (timeout, sin conexión) — pero `httpx` tiene otras excepciones de transporte
+    (`ProtocolError`, `ProxyError`, `UnsupportedProtocol`, `DecodingError`) que un
+    servicio caído DETRÁS de un proxy/balanceador también puede disparar (HTTP mal
+    formado) y que antes se hubieran escapado sin control. No llegaban a tumbar el
+    proceso completo (`CatchAllErrorMiddleware`, `app/core/errors.py`, ya atrapa
+    cualquier excepción no manejada y regresa un 500 con el sobre uniforme), pero sí
+    daban "Ocurrió un error interno" genérico en vez de un motivo claro, y
+    `ultimo_error_timbrado` se quedaba vacío.
+  - **Fix en `_post_con_reintento()` y los 5 métodos del puerto**
+    (`enviar`/`consultar`/`obtener_documento`/`cancelar`/`consultar_estatus_
+    cancelacion`): el `except` se amplía de `(TimeoutException, NetworkError)` a
+    `httpx.HTTPError` completo (la clase base que cubre TODO lo de transporte).
+  - **Nuevo helper `_parsear_json_seguro()`**: antes, un 2xx se asumía automáticamente
+    JSON válido (`respuesta.json()` sin protección) — un balanceador caído a veces
+    regresa 200 con una página de error en vez del JSON esperado, lo que tronaba con
+    `JSONDecodeError`. Ahora se valida el cuerpo antes de leerlo; si no es JSON (o no es
+    un objeto), regresa `ok=False` con "EGRID respondió en un formato inesperado...".
+  - **Confirmado, no se tocó**: `timbrar_via_egrid()` (Factura/NC y Complemento de
+    Pago) ya dejaba el documento en `preparada`/`preparado` con `ultimo_error_timbrado`
+    y un 409 limpio cuando `enviar()` regresa `ok=False` — el flujo manual (apagar el
+    check → "Archivo plano"/"Marcar enviada a timbrado") ya quedaba disponible de
+    inmediato sin cambios de UI. Lo que faltaba era que `enviar()` SIEMPRE llegara a
+    regresar `ok=False` en vez de propagar una excepción — eso es lo que corrige este
+    fix.
+  - **Verificado:** `test_f2_07_egrid_timbrado.py` — 5 pruebas nuevas con `monkeypatch`
+    sobre `httpx.Client.post` (sin tocar la red real): `ProtocolError`/`ProxyError` ya
+    no se escapan, una respuesta 200 con cuerpo no-JSON/vacío en
+    `consultar`/`cancelar`/`obtener_documento` regresa `ok=False` en vez de
+    `JSONDecodeError`. `test_f2_08_jobs_egrid.py`/`test_f3_04_complemento_pago.py` — 1
+    prueba nueva cada uno, a nivel de servicio: `enviar()` forzado a `ok=False`
+    (monkeypatch del mock) → `POST .../timbrar-egrid` responde **409 limpio** (no 500),
+    la factura/complemento queda en `preparada`/`preparado` con `ultimo_error_timbrado`,
+    y se confirma de punta a punta que el flujo manual (`PUT` del check +
+    `enviar-a-timbrado`) sigue funcionando normal justo después. Suite completa de
+    backend en verde, `ruff`/`mypy` sin errores nuevos.
+- **Corrección posterior (2026-12-16, petición del usuario, probando en vivo con el
+  Mock Server de Postman) — 2 bugs reales detectados al simular la caída de verdad:**
+  1. **El job del Complemento de Pago guardaba el XML/PDF bajo el prefijo de Factura**
+     (`facturacion/cfdi/xml|pdf/` en vez de `cobranza/pagos/complemento/xml|pdf/`):
+     `consultar_estatus_timbrado_complemento_pago.py` reutilizaba
+     `_guardar_documento_descargado()` de `consultar_estatus_timbrado.py` SIN cambiar
+     sus prefijos — `GET /cobranza/adjuntos` rechazaba la descarga con 404 (cada router
+     de adjuntos, `app/shared/adjuntos_router.py`, solo sirve objetos de SUS PROPIOS
+     prefijos; guardarraíl de seguridad entre módulos, no un bug de ese router). **Fix:**
+     `_guardar_documento_descargado()` ahora acepta `prefijo_xml`/`prefijo_pdf`
+     opcionales (default: los de Factura, sin tocar el job de Factura); el job de
+     Complemento pasa los suyos explícitos. Detalle en `docs/modulos/jobs.md`. Los
+     registros ya guardados mal en la base de desarrollo se corrigieron a mano
+     (re-descarga vía `obtener_documento()` + update de `xml_path`/`pdf_path`).
+  2. **El mensaje de error de red exponía el detalle crudo del sistema operativo**
+     ("EGRID rechazó el envío a timbrado: Error de red con EGRID: [Errno 11001]
+     getaddrinfo failed") — ilegible para quien opera la pantalla. **Fix:** nuevo
+     helper `_motivo_error_red()` en `adapter_real.py` que traduce la excepción a un
+     mensaje legible ("No se pudo conectar con EGRID — el servicio parece estar caído
+     o no disponible..." / "EGRID no respondió a tiempo...") — el detalle técnico
+     completo se sigue imprimiendo en consola para diagnóstico, nunca se mete en el
+     mensaje que ve el usuario. Reemplaza los 5 usos de
+     `f"Error de red con EGRID: {exc}"` en los 5 métodos del puerto.
+  - **Verificado:** suite completa de backend en verde (47 pruebas de los 3 archivos de
+    EGRID), `ruff`/`mypy` sin errores nuevos. Probado en vivo contra el Mock Server de
+    Postman con `EGRID_BASE_URL_FACTURACION`/`EGRID_BASE_URL_CANCELACION` apuntando a
+    un dominio `.invalid` (nunca resuelve) para simular timbrado Y cancelación caídos:
+    ambos casos regresan 409 limpio con el mensaje nuevo, sin tocar el estado del
+    documento ni el check automático/manual.
+
+### ADR-303 — "Número de pedido" de la Nota de Crédito se precarga de la factura de origen
 
 Corrección (2026-12-14, reportado por el usuario con captura): al abrir "+ Nota de
 crédito" desde una factura, el campo "Número de pedido" salía siempre vacío —
@@ -13067,3 +13524,542 @@ distinto si la NC aplica a un pedido diferente al de la factura). **Verificado:*
 nueva aserción del valor precargado en el input y del valor en el payload al guardar),
 153/153 en `src/modules/facturacion`, `tsc --noEmit` limpio. Sin cambios de backend (el
 campo ya viaja igual en el payload; solo faltaba precargarlo en el formulario).
+
+### ADR-309 — "Tarifa de Cliente por Estación" (rama `Feature/TarifaClientePorEstacion`)
+
+Desviación deliberada de la spec BD v2 original ("una tarifa por orden"), petición
+explícita del usuario (2026-12-21): cada emisora negocia un precio distinto con el
+mismo anunciante, así que la tarifa al cliente deja de capturarse una sola vez a nivel
+`OrdenCliente` y se mueve a `OrdenEstacion` (una por cada estación derivada).
+
+- **`OrdenCliente`** deja de ACEPTAR `precio_unitario`/`total_spots`/
+  `cantidad_spots_bonificables`/`subtotal_spots_bonificables`/`subtotal`/`iva`/`total`
+  como entrada (`OrdenClienteCreate`/`Update` ya no los tienen) — las columnas se
+  quedan, pero pasan a ser un **ROLLUP** calculado por `recalcular_rollup_oc()`
+  (agregados SQL, no un loop en Python) cada vez que se crea/edita/cancela cualquier
+  `OrdenEstacion` hija. `precio_unitario` queda congelado en 0 (ya no hay un solo
+  precio que tenga sentido mostrar ahí). Se retira, junto con esto, la validación
+  cruzada "spots asignados no pueden exceder `oc.total_spots`" (ya no hay un
+  presupuesto capturado contra qué comparar — el total ES la suma de lo asignado).
+- **`OrdenEstacion`** gana `precio_unitario_cliente` (tarifa VENTA) +
+  `cantidad_spots_bonificables_cliente` + calculados `subtotal_venta`/`iva_venta`/
+  `total_venta` (misma fórmula que antes tenía `OrdenCliente`). `precio_spot`/
+  `cantidad_spots_bonificables` (ya existentes) siguen siendo el COSTO/bonificable al
+  afiliado, sin tocar. `_validar_tarifa_no_excede_oc` se reescribe para comparar
+  costo contra venta **de la misma OE** (antes comparaba contra `oc.precio_unitario`);
+  `% participación OIR`/`importe_oir` igual.
+- **`observaciones_predefinidas`** (combo sin catálogo real detrás) desaparece.
+  `observaciones_libres` se renombra a **`notas_facturacion`**: cambia de propósito
+  (deja de ser nota interna de la orden, pasa a ser la nota que ve Facturación al
+  preparar el CFDI) y de pantalla (se captura en el Cierre, no en la captura/edición
+  normal).
+- **Bug real encontrado y corregido durante la implementación:** la sesión de
+  SQLAlchemy corre con `autoflush=False` (`app/core/db.py`) — `recalcular_rollup_oc()`
+  usa consultas SQL crudas que no veían filas `OrdenEstacion`/`OrdenEstacionDia` recién
+  agregadas en la MISMA transacción sin un flush explícito, produciendo rollups
+  erróneos (stale/cero). Fix: `db.flush()` como primera línea de la función.
+- **Bug de UX corregido:** al clonar una OrdenEstacion y cambiar de estación en el
+  formulario, `onEstacionChange` limpiaba Producto/Duración/Tarifa aunque vinieran de
+  un clon — condición cambiada a `if (estacionId && !clonarDesde)`, reutilizando el
+  mecanismo YA EXISTENTE de tarifa sugerida (`tarifaSugerida`, por estación+producto+
+  duración) en vez de inventar estado nuevo.
+- **Frontend:** `OrdenClienteForm`/`OrdenClienteDetailPanel` pierden los campos/
+  cálculos de tarifa única y la sección "Observaciones internas"; el detalle de la OC
+  gana una tabla "Desglose económico por emisora" (`totalesPorEstacion()`,
+  `selectors.ts`), reemplazando el concepto "Distribución de spots por estación"
+  (`balanceSpotsOC`, retirado — ya no hay un total capturado contra qué comparar).
+  `OrdenEstacionForm` separa "Venta (cliente)" de "Costo (emisora)" en dos secciones, y
+  agrega un panel de "Utilidad" (`montoUtilidad = subtotal_venta − importe_estacion`,
+  `pctUtilidad = montoUtilidad / subtotal_venta`, ambos pre-IVA) — cálculo nuevo,
+  solo en el frontend, no persistido.
+- **`FacturaClienteService`**: los puntos que leían `oc.precio_unitario` para armar el
+  renglón por estación pasan a leer `oe.precio_unitario_cliente` de la estación
+  correspondiente; las lecturas de totales de la orden completa siguen funcionando
+  porque ahora son rollup.
+
+**Pendientes 1812 (petición del usuario, 2026-12-21/22) — ampliaciones sobre la misma
+rama, documento "Pendientes 1812.pdf":**
+
+- **Cierre de la orden:** nuevo campo booleano `OrdenCliente.
+  facturacion_por_conducto_agencia` (checkbox "Por conducto de la Agencia", capturado
+  junto con `notas_facturacion` en `POST /clientes/{id}/cerrar`). Nueva tabla
+  `orden_cliente_documento` ("Documentos adicionales" — N archivos, cualquier formato
+  salvo ejecutables/scripts, lista PLANA sin concepto de "default" ni orden, mismo
+  patrón que `OrdenEstacionEvidencia`; endpoints dedicados `GET`/`POST`/`DELETE
+  /clientes/{id}/documentos` + descarga).
+- **Pantalla de Facturación:** "Concepto y observaciones" despliega `notas_facturacion`
+  de solo lectura (no editable ahí — la captura/edita F1). Si
+  `facturacion_por_conducto_agencia` viene en `True`, el formulario de alta precarga
+  "Por conducto de `<agencia>`" en Observaciones Adicionales (editable después, igual
+  que el resto de las sugerencias del formulario) — `OrdenPorFacturarRead`/
+  `OrdenesPorFacturarRepository.listar()` exponen ambos campos nuevos.
+- **Captura de Reales:** `<input type="time">` del horario gana `step="1"` (permite
+  capturar segundos — la BD ya los soportaba vía `hora_sql()`, solo faltaba el input).
+  Nueva columna `Verificacion.orden_estacion_audio_id_real` (nullable, FK a
+  `orden_estacion_audio`) — "Versión del material": qué audio de "Material a
+  Transmitir" de verdad se transmitió ese día, capturado al avanzar a 2.3
+  (`OrdenEstacionDiaRealIn.orden_estacion_audio_id_real`, validado contra la misma OE
+  igual que `asignar_audio_dia`). "Diferencia en material" es puramente un cálculo del
+  frontend (`RealesForm.tsx`, compara contra `orden_estacion_audio_id` programado del
+  día) — no se persiste ninguna bandera, es derivado.
+- **Confirmado ya resuelto, fuera de alcance de esta ampliación:** "cuando cargues el
+  Layout borre todo lo que generó el sistema en automático" — ya implementado desde
+  antes en esta misma rama (ADR-147/149/151/157/174b, `_parsear_layout_reales_csv` +
+  `onLayoutAplicado`): el backend concilia el layout contra TODO lo programado y manda
+  overrides con `spots=0` para los días que el archivo no menciona, así que la tabla ya
+  refleja únicamente lo que trae el layout.
+
+**Verificado:** migraciones con viaje redondo upgrade/downgrade/upgrade en SQLite
+(`4c7dfc420fea`, `8dedc455aaeb`, `974143aea076`). Suite completa de backend en verde,
+`ruff` sin errores. Frontend: `tsc --noEmit` limpio, `eslint` sin errores nuevos (7
+warnings pre-existentes sin relación), suites de `src/modules/ordenes` y
+`src/modules/facturacion` en verde (con una flakiness de aislamiento entre archivos
+pre-existente, NO causada por esta rama, ya señalada al usuario).
+
+**Pendiente, no entregado en esta rama:** documentación viva de los módulos
+`docs/modulos/ordenes.md`/`facturacion.md` no existe todavía (solo `jobs.md` existe hoy
+en `docs/modulos/`) — crearla es trabajo aparte, de mayor alcance que esta feature, y
+no se improvisó aquí.
+
+### ADR-304 — Pendientes 1812: QA de "Capturar Reales" (segundos, "Editar Reales", auditoría de cambios) y se quita "% participación OIR" de pantalla
+
+Correcciones reportadas por el usuario tras probar la QA de ADR-309, con capturas:
+
+- **Segundos siempre editables:** un horario capturado sin segundos (p.ej. "Generar
+  días desde calendario", que usa `<input type="time">` sin `step`) llegaba a
+  "Capturar Reales" como `"HH:MM"` — el input nativo con `step="1"` solo expone los
+  segundos como editables si el valor YA trae `"HH:MM:SS"`. Fix: `conSegundos()` en
+  `RealesForm.tsx` completa con `:00` antes de pintar el valor, en los 3 inputs de
+  horario (fila existente, fila en modo layout, día nuevo del layout).
+- **Columna recortada:** "Horario de transmisión" no cabía en su 13% de ancho y se
+  veía cortado — se abrevia a "Horario" (la fecha ya tiene su propia columna, no hace
+  falta repetir "de transmisión").
+- **"Editar Reales":** mientras la OT no esté cerrada (`programados_conciliados` en el
+  vocabulario v5, es decir `en_transmision`/`en_revision` en la spec), el mismo botón
+  que antes decía siempre "→ Capturar reales (2.3)" ahora se reetiqueta "✎ Editar
+  Reales" — mismo handler (`onCapturarReales`), mismo formulario, el cierre sigue
+  pasando exactamente igual al dar "Avanzar a 2.3". **Decisión de alcance (confirmada
+  con el usuario):** NO se construyó edición de Reales DESPUÉS de cerrada la OT —
+  `avanzar_reales` sigue siendo atómico (crea `Verificacion`/`Incidencia` y cierra en
+  la misma transacción); corregir una Verificacion ya creada sigue siendo el hueco
+  conocido y sin resolver documentado en `verificacion.py` (decisión de producto
+  pendiente, fuera de esta ampliación).
+- **Fecha editable + auditoría de cambios:** antes de cerrar la OT, ahora también se
+  puede mover de fecha un día YA programado (antes solo hora/material eran editables;
+  la fecha de un día existente era de solo lectura). Mecanismo:
+  - `OrdenEstacionDiaRealIn` gana `fecha_transmision_real: date | None` (`None` = sin
+    cambio). `avanzar_reales` valida que la nueva fecha siga dentro de la campaña de
+    la OC (mismo candado que cualquier fecha de la orden) y, si cambia de verdad,
+    actualiza `OrdenEstacionDia.fecha_transmision` en el mismo día (no hay columna
+    "fecha_real" separada — se sobrescribe la programada, igual que ya se hacía
+    implícitamente con `spots_programados`/`spots_verificados`).
+  - **Se audita en `LogCambioParametro`** — se reutiliza EL MISMO mecanismo genérico
+    que ya traía `precio_spot` vs. tarifa de catálogo (`entidad=self.entidad`,
+    `entidad_id=orden_estacion_id`), con `campo="fecha_transmision_real"` (anterior/
+    nuevo = fechas ISO) y `campo="material_transmitido_real"` (anterior/nuevo =
+    `nombre_archivo` del audio, no el UUID — legible en el historial). Sin `motivo`
+    obligatorio: a diferencia de `precio_spot`, esto no es un parámetro sensible con
+    permiso por campo, es una corrección operativa que solo necesita quedar
+    trazada.
+  - **Cero endpoints nuevos:** como ambos usan el mismo `(entidad, entidad_id)` que ya
+    usaba `precio_spot`, el historial se sirve con el endpoint/llamada YA EXISTENTE
+    (`GET .../historial-tarifa`, `historialTarifaOrdenEstacionApi`). El panel de
+    detalle de la OE renombra la sección "Historial de cambios de tarifa" →
+    "Historial de cambios" y antepone una etiqueta por `campo`
+    (`CAMPO_LABEL`: "Tarifa"/"Fecha de transmisión"/"Material transmitido") para
+    distinguir los 3 tipos mezclados en la misma lista.
+- **Se quita de pantalla "% participación OIR"** (`OrdenEstacionForm.tsx`, panel
+  "Cálculos Costo"; `OrdenEstacionDetailPanel.tsx`, bloque "Desglose económico") — el
+  campo `OrdenEstacion.porcentaje_participacion_oir` y su uso para calcular
+  `importe_oir`/los recuadros "OIR (margen)"/"Afiliado" NO se tocan, solo se deja de
+  mostrar el %/fórmula en pantalla (petición explícita del usuario, con captura).
+
+**Verificado:** suite completa de backend en verde (incluye 3 pruebas nuevas en
+`test_f1_07_material_a_transmitir.py`: persiste+audita cambio de fecha, rechaza fecha
+fuera de campaña, audita cambio de material con nombres legibles). Frontend: `tsc
+--noEmit` limpio en los archivos tocados (2 errores preexistentes en
+`OrdenClienteForm.tsx`/`fixtures.ts`, no relacionados, ya señalados aparte);
+`OrdenEstacionDetailPanel.test.tsx`/`OrdenEstacionForm.test.tsx`/`RealesForm.test.tsx`
+(89 pruebas) en verde.
+
+### ADR-305 — Pendientes 1812: segunda tanda de QA (panel de OC, comisiones con IVA, Tarifa venta/costo y Siglas+Tipo en OT, PDF #1/#3)
+
+**Contexto:** nueva ronda de bugs de QA sobre la misma feature (rama
+`Feature/TarifaClientePorEstacion`), reportados con 5 capturas. Algunos bullets del
+mensaje del usuario venían copiados tal cual del documento maestro "Pendientes 1812" (p.
+ej. "quitar % participación OIR" ya se había resuelto en ADR-304; las capturas que lo
+acompañaban eran de ANTES de ese fix, no un bug nuevo) — se verificó contra el código
+actual antes de tocar nada, en vez de asumir que todo lo pegado era nuevo.
+
+- **Panel de Orden de Servicio más ancho:** la tabla "Desglose económico por emisora"
+  (7 columnas, agregada en ADR-309) y la de "% Comisiones (snapshot)" obligaban a hacer
+  scroll horizontal en los ~420px por default del panel de detalle.
+  `OrdenClienteListPage.tsx` ahora pasa `detailWidth="560px"` a `ListDetailLayout`
+  (mecanismo YA EXISTENTE, mismo valor que ya usan las pantallas de Facturación —
+  `FacturasAfiliadoPage.tsx`/`FacturasAgenciaPage.tsx`/`FacturasVendedorPage.tsx` — para
+  este mismo problema). Ningún cambio en las tablas mismas.
+- **Comisiones de vendedor con IVA:** `CommissionSnapshotBlock.tsx` mostraba una sola
+  columna "Monto" — en realidad el monto SIN IVA de la comisión (`OrdenCliente.total
+  (C/IVA) × % snap / 100`, igual que `_calcular_comision` del backend en
+  `factura_vendedor.py`/`factura_agencia.py`: la comisión todavía no lleva su propio
+  IVA ahí, se le agrega al facturarla al vendedor/agencia). Se renombra a "Monto S/IVA"
+  y se agrega "Monto con IVA" (`monto × 1.16`), también en la fila de total — sin tocar
+  el cálculo existente, solo exponiendo el con-IVA que antes no se mostraba.
+- **"Tarifa venta"/"Tarifa costo" en el panel derecho de la OT:** `OrdenEstacionForm.tsx`
+  (edición) ya distinguía "Cálculos Venta"/"Cálculos Costo" desde ADR-309, pero
+  `OrdenEstacionDetailPanel.tsx` (solo lectura) seguía mostrando una sola "Tarifa por
+  spot" ambigua (en realidad el COSTO, `precio_spot`) sin dejar ver la tarifa VENTA
+  (`precio_unitario_cliente`) en ningún lado del detalle. Se agrega un renglón de 2
+  columnas (Tarifa venta / Tarifa costo) antes del importe; el importe y el desglose
+  OIR/Afiliado de abajo NO cambian (siguen derivándose del costo, cálculo preexistente
+  sin tocar).
+- **Estación como "Siglas + Tipo":** mismo criterio que ya usa el PDF #1 desde ADR-309
+  (`titulo_estacion` en `orden_estacion_pdf.py`, p.ej. "XHHO FM"), ahora también en
+  `OrdenEstacionDetailPanel.tsx` (badge del encabezado + campo "Estación" de "Estación /
+  plaza / afiliado") vía el nuevo helper `descripcionEstacion()` — con el mismo
+  fallback a `nombre_estacion (frecuencia)` si la estación no tiene siglas capturadas.
+- **PDF #1 (Orden de servicio):** "Número de orden" (folio de la OT) se reordena justo
+  debajo de "Solicitud Orden" (folio del cliente) en la columna izquierda de
+  `tabla_campos` — antes quedaba hasta el final. Solo se reordena esa columna; la
+  derecha (Duración/Total de Spots/Precio Unitario/Total de Días/Importe/I.V.A./Total)
+  no cambia de fila.
+- **PDF #3 (Horarios reales):** dos fixes:
+  - `_hora_24h()` (único uso: la columna HORA de este PDF) formateaba `"%H:%M"` —
+    perdía los segundos aunque la OE sí los tuviera capturados (ADR-304 ya los hace
+    editables en "Capturar Reales", `step="1"`). Ahora `"%H:%M:%S"`.
+  - Se agrega la columna "VERSION" (sin acento, mismo criterio que
+    "DESCRIPCION"/"EMISORA" en esta tabla) con el material transmitido de cada spot —
+    reutiliza `_nombre_material()`, el mismo helper que ya resolvía esto para PDF #2
+    (Programados); no se inventa un fallback nuevo (si el spot no tiene audio propio
+    asignado, muestra "—", igual que Programados).
+- **Tarifa sugerida desde catálogo:** el usuario pidió "hacer una prueba de que traiga
+  una tarifa del catálogo" — esta sugerencia (`_tarifa_sugerida`, solo para el lado
+  COSTO/`precio_spot`; el catálogo `TarifaPlaza` es la tarifa que se le paga al
+  afiliado, no existe un catálogo equivalente para la tarifa VENTA al cliente) ya tenía
+  cobertura completa en `test_f1_05_ordenes_escritura.py`
+  (`test_crear_oe_precio_igual_a_tarifa_sugerida_...`,
+  `test_crear_oe_precio_distinto_a_tarifa_sugerida_...`, etc.) desde antes de esta rama
+  — se confirmó que sigue en verde tras el refactor Venta/Costo, sin escribir pruebas
+  nuevas (no había brecha que cerrar). Si el usuario se refería a una sugerencia de
+  catálogo también para la tarifa VENTA, es una decisión de producto nueva (no existe
+  ese catálogo hoy) — pendiente de confirmar.
+
+**Verificado:** backend — suite completa en verde (incluye 2 pruebas nuevas en
+`test_f1_06_ordenes_pdf.py`: segundos reflejados en HORA, columna VERSION con el
+material asignado al día) + `ruff` limpio; se actualizó
+`test_pdf_reales_ya_no_tiene_columna_spots_por_renglon` para la nueva columna. Frontend
+— `tsc --noEmit`/`eslint` limpios en los archivos tocados (mismos 2 errores
+preexistentes de siempre, sin relación); 81 pruebas en verde
+(`OrdenEstacionDetailPanel.test.tsx`/`OrdenClienteForm.test.tsx`/
+`OrdenClienteDetailPanel.test.tsx`/`OrdenClienteListPage.test.tsx`).
+
+### ADR-306 — Pendientes 1812: los segundos de "Capturar Reales" no se veían hasta entrar a editar
+
+**Contexto:** el usuario probó el fix de ADR-304 ("que se vean los segundos... desde que
+se despliega la pantalla") y reportó que "no quedó" — con captura de "Capturar reales"
+mostrando la columna HORARIO en "08:01", "09:01", etc., sin segundos, para filas que
+todavía no se habían editado.
+
+**Causa:** ADR-304 solo agregó el helper `conSegundos()` (completa "HH:MM" → "HH:MM:00")
+al `value` del `<input type="time" step="1">` del modo EDICIÓN de cada fila
+(`RealesForm.tsx`). La celda de SOLO LECTURA que se ve antes de presionar "Editar" — la
+que aparece en la captura del usuario — seguía imprimiendo `fila.hora_inicio`/
+`ov.hora_inicio`/`d.hora` tal cual, sin pasar por `conSegundos()`. Había 3 puntos con el
+mismo problema: la tabla de días programados (sin layout cargado), la de overrides de
+layout aplicado, y la de días nuevos propuestos por un layout.
+
+**Fix:** se aplica `conSegundos()` también a las 3 celdas de solo lectura. No se tocó
+`soloHoraMinuto()` (`adapters/fromApi.ts`), que trunca a propósito todo `hora_inicio`/
+`hora_termino` que llega del backend a "HH:MM" — es una simplificación preexistente del
+modelo v5 del frontend (no un objetivo de este fix); lo que pidió el usuario fue
+exactamente que los segundos aparezcan con un valor por default ("00") y editable, no
+preservar segundos ya capturados entre recargas de pantalla — eso el PDF #3 (ADR-305) ya
+lo refleja correctamente porque lee directo del backend, sin pasar por este adaptador.
+
+**Verificado:** cambio solo de frontend. Se actualizaron las 2 aserciones de
+`RealesForm.test.tsx` que esperaban el texto sin segundos ("09:00" → "09:00:00") y se
+agregó una prueba nueva que cubre específicamente la celda de solo lectura de un día sin
+override — 24 pruebas en verde en `RealesForm.test.tsx`; `eslint`/`tsc --noEmit` limpios
+en el componente y la prueba.
+
+### ADR-307 — Pendientes 1812: "Editar Reales" deja de ser terminal — se permite reabrir mientras la ORDEN no esté cerrada
+
+**Contexto:** el usuario reportó, con captura de "Órdenes de Transmisión" mostrando el
+sub-estado "2.3 Reales conciliados", que capturar Reales y avanzar a 2.3 dejaba la OT sin
+forma de volver a editar esa captura. Pidió explícitamente: mientras la Orden (OC) no se
+cierre, "Capturar Reales" debe seguir siendo editable; solo al cerrar la OC debe
+bloquearse. Antes de programar se presentó un plan corto (confirmado por el usuario) —
+esto es un cambio de máquina de estados, no solo de UI: el propio docstring de
+`verificacion.py` (Tanda 4, auditoría de migración a RDS) ya dejaba anotado este hueco
+como decisión de negocio pendiente ("¿se permite editar una Verificacion ya usada para
+cerrar una OE?").
+
+- **Backend (`OrdenEstacionService.avanzar_reales`):** la precondición de estatus ahora
+  acepta también `cerrada` (antes solo `asignada`/`en_transmision`), SIEMPRE que la
+  `OrdenCliente` padre no esté en `FROZEN_STATES_OC` (`orden_cerrada`/`facturada`/
+  `cobrada` — el mismo corte que ya usa el resto del módulo); si ya cerró, 409 claro.
+- **El bucle por día pasa de INSERT ciego a UPSERT:** antes creaba una `Verificacion`
+  nueva por cada llamada — una segunda llamada sobre el mismo día violaría
+  `uq_verificacion_orden_estacion_dia`. Ahora, si ya existe una `Verificacion` para ese
+  `orden_estacion_dia_id`, se ACTUALIZA en el lugar (`spots_verificados`,
+  `fecha_verificacion`, `notas_verificacion`, `orden_estacion_audio_id_real`) — el
+  `updated_at` nulable que ya traía el modelo desde Tanda 4 (agregado "por el costo
+  asimétrico", sin usarlo entonces) por fin se dispara. Mismo criterio para su
+  `Incidencia`: si la diferencia sigue siendo distinta de cero se actualiza en el lugar
+  (spots/diferencia/monto) SIN tocar `resolucion` (si CxC/CxP ya la resolvió, esa
+  resolución se conserva aunque cambien los números); si la diferencia desaparece al
+  corregir, la `Incidencia` que había quedado se borra.
+- **Auditoría de "Diferencia en material" más precisa al reabrir:** el "anterior" que se
+  audita ahora compara contra la ÚLTIMA versión real ya capturada (si existe), no contra
+  la programada — evita que re-guardar sin cambiar nada de material genere una entrada de
+  bitácora falsa en una segunda pasada.
+- **Frontend (`OrdenEstacionDetailPanel.tsx`):** en `reales_conciliados`, "✎ Editar
+  Reales" aparece junto a "Ver verificación →" mientras `oc.estatus_orden` no esté en
+  `FROZEN_STATES`; desaparece (queda solo "Ver verificación →", como antes) una vez que
+  la OC se cierra. Reutiliza el mismo `RealesForm`/`avanzarAReales` que la primera
+  captura — no hubo que tocar nada más de esa ruta.
+- **Reducer de estado global (`OrdenesContext.tsx`):** `AGREGAR_INCIDENCIAS` solo
+  filtraba duplicados por `id` y se quedaba con la versión vieja — invisible mientras
+  reabrir no era posible, pero ahora sí importa: al reabrir, una Incidencia actualizada
+  llega con el MISMO `id` y antes se descartaba. Pasa a ser un upsert por `id` (la
+  entrante gana), para que la pantalla "Incidencias" no se quede mostrando números
+  viejos dentro de la misma sesión.
+
+**Verificado:** backend — 4 pruebas nuevas en `test_f1_05_ordenes_escritura.py`
+(reabrir y reavanzar sin duplicar Verificacion/Incidencia; conserva la `resolucion` ya
+dada; quita la Incidencia si la diferencia desaparece; 409 si la OC ya está cerrada) +
+suite completa en verde + `ruff` limpio. Frontend — 3 pruebas nuevas en
+`OrdenEstacionDetailPanel.test.tsx` (aparece con OC abierta, desaparece con
+`orden_cerrada`/`cobrada`) + las 19 de ese archivo en verde + `eslint`/`tsc --noEmit`
+limpios (mismas 2 fallas preexistentes de siempre en archivos no tocados).
+
+**Corrección sobre ADR-307 — mover la fecha de un día de Reales a una ya ocupada
+truena 500:** al probar "Editar Reales" (recién habilitado arriba), el usuario reportó
+un 500 genérico ("Ocurrió un error interno...") al editar la fecha de un día. Causa
+real: `avanzar_reales` ya permite mover `fecha_transmision_real` (petición previa del
+mismo 1812) pero nunca validó que la fecha nueva no colisionara con OTRO día de la
+misma OE en el mismo horario — `uq_orden_estacion_dia_oe_fecha_hora` rechazaba el
+`UPDATE` como `IntegrityError` sin pasar antes por el manejador de `DomainError` (que sí
+da un mensaje legible, como ya hace el candado gemelo de `dias_nuevos` unas líneas más
+abajo en el mismo método). Se agrega la misma validación "ya existe un día con esa
+fecha+hora" ANTES de mutar `dia.fecha_transmision`, con 400 y mensaje claro. El
+historial de cambios ("Material transmitido…") que el usuario vio incompleto no era un
+hueco de auditoría aparte: la bitácora de `fecha_transmision_real` ya existía desde
+antes, simplemente nunca llegaba a registrarse porque la transacción completa se
+revertía al tronar el `UPDATE`.
+
+**Verificado:** 2 pruebas nuevas en `test_f1_05_ordenes_escritura.py` (choque de
+fecha+hora da 400 y no deja nada a medias — ninguna `Verificacion` generada, la OE
+sigue en `asignada`; sin choque, se mueve la fecha, se audita y la bitácora queda con
+`campo="fecha_transmision_real"`) + suite completa en verde + `ruff` limpio.
+
+**Aclaración (mismo día, el usuario no veía el día que supuestamente chocaba):** el
+mensaje original ("cambia también el horario o elige otra fecha") era engañoso. La
+columna "Horario" de un día YA EXISTENTE en "Capturar Reales" (sin layout cargado) es
+solo la hora REAL capturada para el badge visual "fuera de horario" (ADR-247) — NUNCA se
+manda al backend (`realesToApi` solo manda `fecha_transmision_real`, no hora) ni cambia
+`OrdenEstacionDia.hora_inicio`. El choque se evalúa, correctamente, contra el horario
+PROGRAMADO del día (el que de verdad persiste), no contra lo que el usuario alcanza a
+escribir en esa casilla — de ahí que "no lo viera": estaba comparando con un día
+"invisible" en su cabeza (el horario mostrado ya editado) en vez del programado real.
+Se corrige el mensaje para nombrar el horario programado exacto y dejar claro que
+"Capturar Reales" no lo mueve, solo la fecha — sin prometer una solución que no existe.
+El usuario confirmó que, por ahora, el campo "Horario" se queda tal cual (solo visual) —
+no se agrega soporte para moverlo de verdad.
+
+**Complemento (mismo día): "cambio de fecha" en la columna Resultado.** Al mover solo la
+fecha (sin tocar spots/horario/material), la columna "Resultado" quedaba en blanco —
+`modificado` ya detectaba el cambio (vía `distinto()`), pero ninguna de las 3 marcas
+existentes (+N bonif./N desc./fuera de horario) aplicaba. Se agrega `difFecha` (mismo
+criterio que `difMaterial`, comparando `fila.fecha` contra `programado.fecha`) y su badge
+"cambio de fecha", en los 2 bloques de la tabla (sin layout / con layout cargado).
+
+**Verificado:** prueba nueva en `RealesForm.test.tsx` — edita la fecha de un día vía el
+botón "Editar" + `DateInput` (acepta ISO directo "aaaa-mm-dd" sin máscara, pensado para
+pruebas automatizadas) y confirma que aparece "cambio de fecha" en vez de "sin cambio" —
+25 pruebas en verde en ese archivo; `eslint`/`tsc --noEmit` limpios.
+
+### ADR-308 — Pendientes 1812: el horario de un día ya existente en "Capturar Reales" ahora sí se guarda
+
+**Contexto:** al revisar el PDF #3 impreso, el usuario notó que (1) la columna VERSION
+no reflejaba un cambio de material que sí había capturado, y (2) la columna HORA
+mostraba todos los segundos en "00" aunque había editado el horario con segundos. Se
+investigaron ambos por separado:
+
+1. **VERSION no reflejaba el material real (bug real, ya corregido arriba en este
+   mismo ADR-307 antes de este bloque):** PDF #3 reusaba `_nombre_material` —pensado
+   para PDF #2, que solo conoce el material PROGRAMADO (`OrdenEstacionDia.
+   orden_estacion_audio_id`)— en vez de `Verificacion.orden_estacion_audio_id_real`.
+   Se agrega `_nombre_material_real(dia, verificacion, audios)`, que prioriza la
+   versión real capturada y cae al programado si no se capturó una distinta — mismo
+   criterio que ya usa el frontend (`nombreAudio` en `RealesForm.tsx`).
+2. **HORA siempre en "00" de segundos — NO era un bug del PDF:** se confirmó (ver el
+   bloque anterior de este mismo ADR) que el campo "Horario" de un día YA EXISTENTE en
+   "Capturar Reales" nunca se mandaba al backend — solo alimentaba el badge visual
+   "fuera de horario". Ahí se le preguntó al usuario si quería que se guardara de
+   verdad y dijo que sí, con el mismo mecanismo que ya tiene mover la fecha.
+
+**Cambio de alcance (aprobado por el usuario):** se agrega `hora_transmision_real: time
+| None` a `OrdenEstacionDiaRealIn` — mismo patrón que `fecha_transmision_real`:
+`None` = sin cambio, se audita en `LogCambioParametro` (`campo="hora_transmision_real"`,
+nueva etiqueta "Horario de transmisión" en `CAMPO_LABEL` del frontend), y valida que la
+combinación final fecha+horario no choque con otro día de la misma OE
+(`uq_orden_estacion_dia_oe_fecha_hora`). El bloque que antes solo validaba
+`fecha_transmision_real` se reescribe para validar fecha Y horario JUNTOS, con la
+combinación FINAL (si uno de los dos no cambió, se usa el valor que ya tenía el día) —
+mover ambos en la misma captura es válido aunque cada uno por separado "chocara" con el
+otro (p.ej. mover un día al día del otro spot Y cambiarle el horario a uno libre ahí).
+Al cambiar el horario, se actualizan `hora_inicio` Y `hora_fin` al mismo valor (ADR-196:
+en Reales cada renglón es un solo punto en el tiempo, no un rango — mismo criterio que
+ya asume el override local del frontend). Frontend: `realesToApi` ahora manda
+`hora_transmision_real: row.hora_inicio` (antes se descartaba silenciosamente).
+
+**Verificado:** 4 pruebas nuevas en `test_f1_05_ordenes_escritura.py` (choque de
+horario da 400 sin dejar nada a medias; se persiste y audita sin choque; mover fecha Y
+horario juntos a una combinación libre que individualmente "chocaría"); 1 prueba nueva
+en `test_f1_06_ordenes_pdf.py` (segundos capturados vía edición de Reales, no solo
+desde la creación de la OE, sí se reflejan en el PDF) + 1 prueba del bug de VERSION
+(material real distinto del programado sí aparece, el programado no) + suite completa
+en verde + `ruff` limpio. Frontend — `eslint`/`tsc --noEmit` limpios en los archivos
+tocados (mismos 2 errores preexistentes de siempre); 44 pruebas en verde
+(`RealesForm.test.tsx`/`OrdenEstacionDetailPanel.test.tsx`).
+
+### ADR-310 — Al reabrir "Capturar Reales", los segundos ya guardados se perdían (volvían a ":00")
+
+**Contexto:** tras ADR-308 (persistir de verdad el horario editado), el usuario reportó
+que capturar un horario con segundos (p.ej. "13:23:04") se guardaba bien la PRIMERA vez,
+pero al volver a abrir ese mismo día para editarlo otra vez, el campo ya aparecía en
+"13:23:00" — los segundos reales desaparecían.
+
+**Causa:** `fromApi.ts` tenía una función `soloHoraMinuto()` que recortaba
+`hora_inicio`/`hora_fin` a "HH:MM" en TODAS las lecturas de `OrdenEstacion`
+(`periodo_transmision`, `horarios_programados`, `horarios_reales`) y también en
+`layoutRealNuevoFromApi`. Esto era inofensivo antes de ADR-308 (nada persistía segundos
+reales todavía para un día ya existente, así que no había nada que perder); desde
+ADR-308 el backend sí guarda y devuelve segundos reales, pero este adaptador los seguía
+tirando a la basura ANTES de que llegaran a la pantalla — de ahí que la edición
+siguiente ya no tuviera de dónde leerlos.
+
+**Fix:** se quita `soloHoraMinuto()` por completo — las 4 lecturas pasan
+`d.hora_inicio`/`d.hora_fin` tal cual los manda el backend ("HH:MM:SS" completo).
+`conSegundos()` en `RealesForm.tsx` (ya existente desde ADR-306) sigue cubriendo el
+único caso legado que de verdad puede traer solo "HH:MM" (un horario capturado antes de
+que existiera esta captura con segundos).
+
+**Verificado:** archivo de pruebas nuevo `fromApi.test.ts` (2 pruebas: `periodo_transmision`
+y `horarios_reales` conservan "HH:MM:SS" sin recortar) + 2 aserciones existentes en
+`RealesForm.test.tsx` actualizadas (esperaban el recorte, que era justo el bug) +
+suite completa del módulo `ordenes` en verde (291 pruebas) + `eslint`/`tsc --noEmit`
+limpios.
+
+### ADR-311 — Cargar un layout cuando ya hay reales capturados pide confirmación antes de reemplazarlos
+
+**Contexto:** desde ADR-307, "Capturar Reales" se puede reabrir sobre una OE ya cerrada.
+El usuario pidió que, en ese caso, cargar OTRO layout avise antes de pisar lo ya
+capturado — en la primera captura (nada que perder todavía) debe seguir subiendo
+directo, sin preguntar nada.
+
+**Investigación antes de tocar código:** se confirmó que el endpoint de carga
+(`agregar_layout_real`) es solo de PARSEO/VISTA PREVIA — no toca `Verificacion` ni
+`OrdenEstacionDia`, solo devuelve `aplicados`/`nuevos`/`errores` para que el frontend
+reconstruya la tabla local (`onLayoutAplicado`); lo que de verdad reemplaza la base de
+datos es "Guardar" (`avanzar_reales`, ya con upsert desde ADR-307). El "borra todo lo
+que generó el sistema y carga lo que trae el layout" YA estaba implementado desde
+ADR-147/ADR-157 (un día que no viene en el archivo se manda con spots=0, nunca
+desaparece silencioso) — lo único que faltaba era la confirmación antes de disparar esa
+reconstrucción cuando ya había algo capturado que perder.
+
+**Fix:** `CargaLayoutReales.tsx` recibe un nuevo prop `yaHayRealesCapturados`
+(`oe.estatus === "reales_conciliados"`, calculado en `RealesForm.tsx`). Si es `true`, el
+archivo elegido NO se sube de inmediato — se guarda en espera y aparece un
+`ConfirmDialog` (componente ya existente, reusado) con el texto exacto pedido por el
+usuario; "Sí" sube el archivo (mismo camino de siempre), "No" no hace nada (limpia el
+input para poder reintentar). Si `yaHayRealesCapturados` es `false` (primera captura),
+sube directo, sin modal — comportamiento sin cambios.
+
+**Verificado:** 4 pruebas nuevas en `RealesForm.test.tsx` (primera captura sube directo;
+reabierta pide confirmación antes de subir; "Sí" sube; "No" no sube nada) — 29 pruebas
+en verde en ese archivo; `eslint`/`tsc --noEmit` limpios.
+
+### ADR-312 — "Material a Transmitir": el orden de #1/#2 no respetaba el orden de subida al elegir varios archivos juntos
+
+**Contexto:** probando el ciclo F1 completo (plan de pruebas de ADR-311), el usuario
+subió `Material1.mp3` y `Material2.mp3` juntos (Ctrl/Shift-clic en un solo diálogo del
+sistema operativo, en ese orden) y el sistema asignó **"#1" a `Material2.mp3`** — el
+material que de verdad se transmite por default en cada spot/día (ADR-187, "spot 1 →
+#1...") y el que "Capturar Reales" usa como default (`orden=0`) quedó invertido.
+
+**Causa:** `MaterialATransmitir.tsx` (edición) y `OrdenEstacionForm.tsx` (alta, carga a
+staging) ya subían los archivos **secuencialmente** (no en paralelo, `for...of` con
+`await`) para preservar el orden — pero ambos iteraban directo sobre el `FileList` que
+entrega el `<input type="file" multiple>`. El orden de ESE `FileList`, cuando se eligen
+varios archivos en un mismo diálogo del sistema operativo, **no está garantizado por
+ningún estándar** — es un orden interno del diálogo (puede depender del orden de clics,
+de creación de archivo, o de otros criterios), distinto entre sistemas operativos y no
+reproducible de forma confiable por el usuario.
+
+**Fix:** en ambos componentes, antes de subir, se ordenan los archivos elegidos por
+**nombre** (orden "natural": `localeCompare` con `numeric: true`, para que "Material2"
+quede antes que "Material10") — el resultado es predecible y el usuario lo controla
+nombrando sus archivos, en vez de depender de un orden de clics no reproducible. Subir
+un archivo a la vez (dos veces "Elegir archivos") no cambia — ya funcionaba bien, porque
+ahí no hay ningún `FileList` de más de un elemento que reordenar.
+
+**Verificado:** 2 pruebas nuevas — `MaterialATransmitir.test.tsx` (nuevo archivo) y una
+prueba agregada a `OrdenEstacionForm.test.tsx` — ambas eligen "Material2.mp3" antes que
+"Material1.mp3" en el `FileList` simulado y confirman que la subida (y por lo tanto el
+"#1"/"#2") respeta el orden alfabético, no el orden del `FileList`; `eslint`/
+`tsc --noEmit` limpios.
+
+### ADR-313 — El DEFAULT de material por spot/día deja de repartirse por posición (revierte el default de ADR-187)
+
+**Contexto:** con el fix de ADR-312 ya probado en vivo (orden #1/#2 correcto en
+"Material a Transmitir"), el usuario reportó que "Capturar Reales" **seguía** alternando
+`Material1.mp3`/`Material2.mp3` entre los spots de un mismo día (07:00 → Material1,
+14:30 → Material2, repitiendo) y pidió lo contrario: *"que deje por default el ordenado
+y ya si quieren editarlo que lo hagan"*. Esto era exactamente el comportamiento que
+ADR-187 había dejado documentado como "confirmado con el usuario" (reparto cíclico por
+posición: spot 1 → material 1, spot 2 → material 2…) — al ser una reversión de un diseño
+ya confirmado, se usó `AskUserQuestion` con 2 ejemplos (vista previa de ambas opciones
+para un día de 2 spots/2 materiales) antes de tocar código; el usuario eligió, sin
+ambigüedad, **"Siempre el #1 por default"**.
+
+**Alcance de la reversión — importante:** solo cambia el valor con el que nace CADA fila
+nueva ANTES de que el usuario la toque. NO cambia el reparto cíclico cuando el usuario
+elige EXPLÍCITAMENTE 2+ materiales desde el multi-select de "Material a Transmitir" en la
+grid (`aplicarSeleccionMateriales`/`actualizarRango` en `PeriodoTransmisionGrid.tsx`) —
+ese reparto cíclico sigue vigente tal cual, porque ahí sí hay una elección deliberada del
+usuario sobre varios spots, no un default sin tocar.
+
+**Fix (3 puntos, todos la misma regla: `audios[0].id`, nunca un reparto cíclico):**
+- `CalendarioPeriodoTransmision.tsx` (`generar()`, "Generar días desde calendario"):
+  `idsAudio` deja de llamar a `asignarPorPosicion(...)` y pasa a ser
+  `Array.from({ length: spots }, () => audios?.[0]?.id ?? null)`.
+- `PeriodoTransmisionGrid.tsx` (`agregarFila()`, "+ Agregar día"): deja de calcular
+  `posicion` dentro del día y usa directo `audios[0].id`.
+- `PeriodoTransmisionGrid.tsx` (`materialesConVistaPrevia()`, vista de solo lectura antes
+  de guardar): deja de llamar a `asignarPorPosicion(...)` sobre TODOS los materiales y
+  regresa `[audios[0].id]`.
+
+`asignarPorPosicion` (el helper cíclico) no se tocó — sigue existiendo y lo sigue
+consumiendo exclusivamente el camino de selección EXPLÍCITA arriba descrito.
+
+**Textos de UI actualizados** (sin cambio de comportamiento, solo que ya no describían lo
+que el sistema hace): el subtítulo de "Material a Transmitir" en `MaterialATransmitir.tsx`
+y en la sección de creación de `OrdenEstacionForm.tsx` pasan de describir el reparto por
+posición a "Todo spot nace con el #1 (el primero que subas) por default — cámbialo por
+spot/día... si necesitas otro."
+
+**Verificado:** 3 pruebas nuevas de regresión, cada una sobre el punto del fix que cubre
+(todas con 2 audios subidos y 2 spots, para que posición-vs-siempre-#1 produzcan
+resultados distintos y la prueba sea real):
+`CalendarioPeriodoTransmision.test.tsx` (genera por calendario),
+`PeriodoTransmisionGrid.render.test.tsx` (dos pruebas: vista previa sin guardar y
+"+ Agregar día") — las 87 pruebas de los 4 archivos afectados
+(`CalendarioPeriodoTransmision`, `PeriodoTransmisionGrid.render`, `OrdenEstacionForm`,
+`MaterialATransmitir`) pasan, incluidas las que ya mencionaban ADR-187 por nombre (sus
+escenarios resultaron coincidir con el nuevo default porque usaban 1 solo spot o un
+override explícito, así que no necesitaron cambiarse). `eslint`/`tsc --noEmit` limpios
+en los archivos tocados (los errores preexistentes de `tsc` en `OrdenClienteForm.tsx`/
+`fixtures.ts`/`fromApi.test.ts` son de la rama de "Tarifa de Cliente por Estación" en
+curso, no de este fix).

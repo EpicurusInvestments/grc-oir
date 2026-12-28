@@ -18,7 +18,6 @@ import { useFacturaDeOrden } from "@/modules/facturacion/hooks";
 import { nombreDeAdjuntoRef, verAdjuntoOrden } from "../../adapters/adjuntosApi";
 import { EstadoOIBadge } from "../../components/EstadoBadge";
 import { CommissionSnapshotBlock } from "../../components/CommissionSnapshotBlock";
-import { SpotBalanceBar } from "../../components/SpotBalanceBar";
 import { Timeline } from "../../components/Timeline";
 import { FROZEN_STATES, STATUS_LABELS, rootState } from "../../constants";
 import { fmtFecha, fmtFolio, fmtMonto, fmtRangoFechas, oGuion } from "../../format";
@@ -34,7 +33,7 @@ import {
   categorias,
 } from "../../state/catalogosCache";
 import type { HistorialComision } from "../../state/OrdenesContext";
-import { balanceSpotsOC, oesDeOC, oiImporte, oiPeriodoTexto, totalesOC } from "../../state/selectors";
+import { oesDeOC, oiImporte, oiPeriodoTexto, totalesOC, totalesPorEstacion } from "../../state/selectors";
 import type { OrdenCliente, OrdenEstacion, Incidencia } from "../../types";
 
 /** Mismo patrón que `CAMPO_LABEL` en `ContratoDetailPanel.tsx` (F0): nombres de campo
@@ -94,8 +93,8 @@ export function OrdenClienteDetailPanel({
   const categoria = oc.categoria_id ? categorias.find((c) => c.id === oc.categoria_id) : null;
 
   const oes = oesDeOC(ordenesEstacion, oc.id);
-  const { total, spotsFacturables } = totalesOC(oc);
-  const balance = balanceSpotsOC(oc, oes);
+  const { total } = totalesOC(oc);
+  const porEstacion = totalesPorEstacion(oes);
 
   const congelado = FROZEN_STATES.includes(oc.estatus_orden);
   const incidenciasDeLaOC = incidencias.filter((i) => oes.some((oe) => oe.id === i.orden_interna_id));
@@ -174,17 +173,70 @@ export function OrdenClienteDetailPanel({
           </div>
         )}
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 8 }}>
-          <Metric label={"Total de\nspots"} value={String(oc.total_spots)} />
-          <Metric label="Spots bonificables" value={String(oc.cantidad_spots_bonificables)} tono="var(--red-text)" />
-          <Metric label="Spots facturables" value={String(spotsFacturables)} />
-        </div>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 6 }}>
-          <Metric label="Precio unitario" value={fmtMonto(oc.precio_unitario)} />
-          <Metric label="Total c/IVA" value={fmtMonto(total)} tono="var(--purple-text)" />
-        </div>
-
-        <SpotBalanceBar balance={balance} />
+        {/* Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): la tarifa
+            ya no es una sola para toda la orden — cada OrdenEstacion tiene la suya, así
+            que el desglose económico se muestra como una tabla por emisora en vez de los
+            recuadros de totales + "Distribución de spots por estación" de antes. */}
+        <div className="sec">Desglose económico por emisora</div>
+        {porEstacion.filas.length === 0 ? (
+          <div className="fv muted" style={{ fontSize: 12, marginBottom: 8 }}>
+            Sin Órdenes de Transmisión todavía — no hay tarifa de venta que mostrar.
+          </div>
+        ) : (
+          <div style={{ overflowX: "auto", marginBottom: 10 }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11 }}>
+              <thead>
+                <tr style={{ color: "var(--text3)", textTransform: "uppercase", letterSpacing: "0.03em" }}>
+                  <th style={{ textAlign: "left", padding: "4px 6px" }}>Emisora</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Spots</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Bonif.</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Fac.</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Precio</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Total S/IVA</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Total C/IVA</th>
+                </tr>
+              </thead>
+              <tbody style={{ fontFamily: "var(--mono)" }}>
+                {porEstacion.filas.map((fila) => {
+                  const estacion = findEstacion(fila.oe.estacion_id);
+                  return (
+                    <tr key={fila.oe.id} style={{ borderTop: "1px solid var(--border)" }}>
+                      {/* Pendientes 1812 (petición del usuario, 2026-12-27): "Emisora"
+                          solo siglas — sin caer al nombre completo de la estación, que
+                          desalinea la columna cuando una tiene siglas y otra no. */}
+                      <td style={{ padding: "5px 6px", fontFamily: "inherit" }}>
+                        {estacion?.siglas ?? "—"}
+                      </td>
+                      <td style={{ textAlign: "right", padding: "5px 6px" }}>{fila.totalSpots}</td>
+                      <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--red-text)" }}>
+                        {fila.spotsBonificables}
+                      </td>
+                      <td style={{ textAlign: "right", padding: "5px 6px" }}>{fila.spotsFacturables}</td>
+                      <td style={{ textAlign: "right", padding: "5px 6px" }}>{fmtMonto(fila.precioUnitario)}</td>
+                      <td style={{ textAlign: "right", padding: "5px 6px" }}>{fmtMonto(fila.totalSinIva)}</td>
+                      <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--purple-text)" }}>
+                        {fmtMonto(fila.totalConIva)}
+                      </td>
+                    </tr>
+                  );
+                })}
+                <tr style={{ borderTop: "2px solid var(--border)", fontWeight: 600 }}>
+                  <td style={{ padding: "5px 6px", fontFamily: "inherit" }}>TOTALES</td>
+                  <td style={{ textAlign: "right", padding: "5px 6px" }}>{porEstacion.totales.totalSpots}</td>
+                  <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--red-text)" }}>
+                    {porEstacion.totales.spotsBonificables}
+                  </td>
+                  <td style={{ textAlign: "right", padding: "5px 6px" }}>{porEstacion.totales.spotsFacturables}</td>
+                  <td style={{ textAlign: "right", padding: "5px 6px" }} />
+                  <td style={{ textAlign: "right", padding: "5px 6px" }}>{fmtMonto(porEstacion.totales.totalSinIva)}</td>
+                  <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--purple-text)" }}>
+                    {fmtMonto(porEstacion.totales.totalConIva)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        )}
 
         <div className="sec">Datos comerciales</div>
         <div className="r2">
@@ -232,14 +284,6 @@ export function OrdenClienteDetailPanel({
           </span>
           {oc.afiliado_factura_directo_al_cliente && <span className="badge b-red">Afiliado factura directo al cliente</span>}
         </div>
-        {(oc.observaciones_predefinidas || oc.observaciones_libres) && (
-          <div className="fv muted" style={{ fontSize: 12 }}>
-            {oGuion(oc.observaciones_predefinidas)}
-            {oc.observaciones_predefinidas && oc.observaciones_libres ? " · " : ""}
-            {oGuion(oc.observaciones_libres)}
-          </div>
-        )}
-
         <CommissionSnapshotBlock oc={oc} total={total} />
 
         {/* Mismo patrón que "Historial de cambios" en ContratoDetailPanel.tsx (F0): el
@@ -426,27 +470,6 @@ function AdjuntoOrdenDescargaLink({ refAdjunto }: { refAdjunto: string }) {
         ⬇ {nombreDeAdjuntoRef(refAdjunto)}
       </button>
       {error && <div className="fe">{error}</div>}
-    </div>
-  );
-}
-
-function Metric({ label, value, tono }: { label: string; value: string; tono?: string }) {
-  return (
-    <div style={{ background: "var(--surface2)", borderRadius: "var(--r)", padding: "10px 12px" }}>
-      <div
-        style={{
-          fontSize: 10,
-          color: "var(--text3)",
-          marginBottom: 3,
-          letterSpacing: "0.03em",
-          textTransform: "uppercase",
-          fontWeight: 600,
-          whiteSpace: "pre-line",
-        }}
-      >
-        {label}
-      </div>
-      <div style={{ fontSize: 17, fontWeight: 600, fontFamily: "var(--mono)", color: tono ?? "var(--text)" }}>{value}</div>
     </div>
   );
 }

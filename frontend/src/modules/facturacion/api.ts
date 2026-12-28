@@ -29,6 +29,7 @@ import type {
   FacturaAgenciaUpdate,
   FacturaCliente,
   FacturaClienteCreate,
+  FacturaClienteUpdate,
   FacturaVendedor,
   FacturaVendedorCreate,
   FacturaVendedorOrden,
@@ -62,10 +63,24 @@ export const facturaClienteApi = {
     const { data } = await apiClient.post<FacturaCliente>(`${BASE}/clientes`, payload);
     return data;
   },
+  /** Hoy solo la usa el check "Timbrar vía EGRID" (petición del usuario, 2026-12-13) —
+   *  ver nota en `FacturaClienteUpdate`. */
+  async actualizar(id: string, payload: FacturaClienteUpdate) {
+    const { data } = await apiClient.put<FacturaCliente>(`${BASE}/clientes/${id}`, payload);
+    return data;
+  },
   async enviarATimbrado(id: string) {
     const { data } = await apiClient.post<FacturaCliente>(
       `${BASE}/clientes/${id}/enviar-a-timbrado`,
     );
+    return data;
+  },
+  /** Botón "Timbrar" (petición del usuario, 2026-12-05): reemplaza, de cara al
+   *  usuario, tanto "Archivo plano" como "Marcar enviada a timbrado" — el sistema le
+   *  manda los datos directo a EGRID en vez de solo preparar un archivo para subir a
+   *  mano. 409 si EGRID rechaza el envío (el mensaje trae el motivo exacto). */
+  async timbrarViaEgrid(id: string) {
+    const { data } = await apiClient.post<FacturaCliente>(`${BASE}/clientes/${id}/timbrar-egrid`);
     return data;
   },
   async timbrar(id: string, payload: TimbrarInput) {

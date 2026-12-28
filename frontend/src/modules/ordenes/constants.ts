@@ -68,12 +68,6 @@ export const EXTENSIONES_PELIGROSAS_FORMATO_REAL_CLIENTE = [
  * front es solo UX; el backend revalida siempre. */
 export const FORMATO_REAL_CLIENTE_MAX_BYTES = 20 * 1024 * 1024;
 
-export const OBS_PREDEFINIDAS = [
-  "Sujeto a disponibilidad de horarios prime",
-  "No combinable con otros descuentos",
-  "Tarifa especial por campaña anual",
-] as const;
-
 /* ─────────────────────────────────────────────────────────────────────────────
  * Modelo de estados v5 — jerarquía numerada de 5 raíces.
  * ───────────────────────────────────────────────────────────────────────────── */

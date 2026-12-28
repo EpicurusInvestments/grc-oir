@@ -1,8 +1,9 @@
 # docker-compose.yml — Entorno local del Sistema GRC-OIR
 #
 # ¿Qué hace este archivo?
-# Levanta el backend (FastAPI) y el frontend (React) en contenedores en tu máquina,
-# con "hot-reload": editas el código en tu editor y el contenedor recarga solo.
+# Levanta el backend (FastAPI), el frontend (React) y el worker del scheduler de
+# jobs (ver `backend/app/jobs/`) en contenedores en tu máquina, con "hot-reload":
+# editas el código en tu editor y el contenedor recarga solo.
 # La base de datos NO corre aquí: usamos la instancia de AWS RDS SQL Server,
 # cuyo endpoint y credenciales se leen del archivo .env (copia .env.example -> .env).
 #
@@ -26,6 +27,21 @@ services:
       - ./backend:/app
     # --reload reinicia el servidor al detectar cambios (solo para desarrollo)
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Scheduler de jobs (timbrado real vía EGRID, petición del usuario 2026-12-05):
+  # corre los jobs de consulta de estatus (timbrado/cancelación) en un loop simple,
+  # SOLO para desarrollo local. En producción, un scheduler externo (EventBridge/ECS,
+  # fuera de alcance de esta rama) invoca `python -m app.jobs.run <nombre_job>`
+  # directo, sin este contenedor.
+  worker:
+    build: ./backend
+    container_name: grcoir-worker
+    env_file: .env
+    volumes:
+      - ./backend:/app
+    command: python -m app.jobs.run_scheduler
+    depends_on:
+      - backend
 
   frontend:
     build: ./frontend

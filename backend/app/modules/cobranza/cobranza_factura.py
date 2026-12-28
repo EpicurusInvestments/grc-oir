@@ -91,11 +91,13 @@ from app.core.db import Base, datetime2, fecha_sql, get_db, texto_largo
 from app.core.errors import ConflictError, DomainError, NotFoundError
 from app.core.security import CurrentUser, requiere_permiso
 from app.integrations.almacenamiento.documentos import leer_adjunto
+from app.integrations.egrid import get_timbrado_egrid
 from app.shared.base_repository import BaseRepository
 from app.shared.base_service import BaseService
 from app.shared.schemas import ListParams, Page
 
 if TYPE_CHECKING:
+    from app.integrations.timbrado.port import DatosTimbrado
     from app.modules.facturacion.factura_cliente import FacturaCliente
 
 CENTAVOS = Decimal("0.01")
@@ -370,6 +372,19 @@ class ComplementoPago(Base):
     estatus_complemento_pago: Mapped[str] = mapped_column(
         Unicode(30), default=EstatusComplementoPago.PREPARADO.value
     )
+    # Timbrado real vía EGRID (petición del usuario, 2026-12-16, mismo patrón que
+    # FacturaCliente.facturado_en_sistema_externo/ADR-302): check por complemento —
+    # prendido (default), "Timbrar" lo manda directo a EGRID; apagado, vuelve el flujo
+    # manual de siempre (archivo plano + captura a mano del folio). A diferencia de
+    # FacturaCliente, aquí SÍ es una columna nueva: no existe ningún campo previo con
+    # significado compatible que reusar (`PagoCliente.pagado_en_sistema_externo` ya
+    # significa otra cosa y ya excluye el Complemento por completo cuando está
+    # prendido). Editable solo mientras `preparado` (`ComplementoPagoUpdate`).
+    timbrado_via_egrid: Mapped[bool] = mapped_column(default=True)
+    # Mismo criterio que FacturaCliente.ultimo_error_timbrado: el `motivo` exacto que
+    # EGRID regresó la última vez que rechazó un envío, para mostrárselo al usuario tal
+    # cual. `None` mientras no haya habido ningún rechazo.
+    ultimo_error_timbrado: Mapped[str | None] = mapped_column(Unicode(500), default=None)
     # NULL hasta timbrar; los llena la transición a `timbrado`.
     folio_fiscal_sat: Mapped[str | None] = mapped_column(Unicode(50), default=None)
     fecha_timbrado: Mapped[date | None] = mapped_column(fecha_sql(), default=None)
@@ -611,6 +626,11 @@ class PagoGrupoRead(BaseModel):
     monto_pago: Decimal
     #: Facturas DISTINTAS cubiertas (no cuenta el "huérfano" sin asignar).
     cantidad_facturas: int
+    #: Números de factura DISTINTOS cubiertos por el pago (petición del usuario,
+    #: 2026-12-10): antes la columna "Factura" de "Pagos recibidos" solo mostraba
+    #: "N facturas", sin decir cuáles. Orden alfabético, para que sea estable entre
+    #: una carga y otra (no depende del orden en que SQL regrese las filas).
+    numeros_factura: list[str]
     estatus_pago: EstatusPago
 
 
@@ -676,11 +696,23 @@ class ComplementoPagoRead(BaseModel):
     complemento_pago_id: uuid.UUID
     pago_cliente_id: uuid.UUID
     estatus_complemento_pago: str
+    timbrado_via_egrid: bool = True
+    ultimo_error_timbrado: str | None = None
     folio_fiscal_sat: str | None = None
     fecha_timbrado: date | None = None
     serie_timbrado: str | None = None
     xml_path: str | None = None
     pdf_path: str | None = None
+
+
+class ComplementoPagoUpdate(BaseModel):
+    """Único campo capturable hoy (petición del usuario, 2026-12-16, mismo criterio
+    que `FacturaClienteUpdate.facturado_en_sistema_externo`): el check de EGRID/manual,
+    solo mientras `preparado` — el servicio lo valida en `actualizar()`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timbrado_via_egrid: bool | None = None
 
 
 class TimbrarComplementoPagoIn(BaseModel):
@@ -1417,6 +1449,8 @@ class PagoClienteService:
         factura aplicada (ver `PagoGrupoRead`). Sin paginar, como el historial que
         reemplaza (límite informal de 100 que ya comparte el resto del módulo) — se
         revisita si el volumen lo exige."""
+        from app.modules.facturacion.factura_cliente import FacturaCliente
+
         grupo_id = func.coalesce(PagoCliente.pago_multiple_id, PagoCliente.pago_cliente_id)
         filas = self._repo.db.execute(
             select(
@@ -1433,6 +1467,26 @@ class PagoClienteService:
             .having(func.count(func.distinct(PagoCliente.cobranza_id)) > 0)
             .order_by(func.min(PagoCliente.fecha_pago_cliente).desc())
         ).all()
+
+        # Petición del usuario (2026-12-10): los números de factura cubiertos por cada
+        # grupo, para la columna "Factura" y el filtro de búsqueda. UNA sola consulta
+        # aparte (nunca fila por fila/N+1, mismo criterio que el resto del proyecto) —
+        # no se puede meter en la consulta de arriba sin un STRING_AGG/GROUP_CONCAT que
+        # no es portable entre SQLite (dev) y SQL Server (RDS), así que se arma en
+        # Python a partir de las filas (factura, grupo) distintas.
+        filas_factura = self._repo.db.execute(
+            select(grupo_id.label("grupo_id"), FacturaCliente.numero_factura)
+            .join(CobranzaFactura, CobranzaFactura.cobranza_id == PagoCliente.cobranza_id)
+            .join(FacturaCliente, FacturaCliente.factura_id == CobranzaFactura.factura_id)
+            .where(PagoCliente.cobranza_id.is_not(None))
+            .distinct()
+        ).all()
+        numeros_por_grupo: dict[Any, list[str]] = {}
+        for fila_factura in filas_factura:
+            numeros_por_grupo.setdefault(fila_factura.grupo_id, []).append(
+                fila_factura.numero_factura
+            )
+
         return [
             PagoGrupoRead(
                 pago_cliente_id=f.pago_cliente_id,
@@ -1441,6 +1495,7 @@ class PagoClienteService:
                 referencia_pago=f.referencia_pago,
                 monto_pago=Decimal(f.monto_pago).quantize(CENTAVOS),
                 cantidad_facturas=f.cantidad_facturas,
+                numeros_factura=sorted(numeros_por_grupo.get(f.grupo_id, [])),
                 estatus_pago=f.estatus_pago,
             )
             for f in filas
@@ -1860,6 +1915,30 @@ class ComplementoPagoService:
         db.refresh(obj)
         return ComplementoPagoRead.model_validate(obj)
 
+    def actualizar(
+        self, pago_id: uuid.UUID, data: ComplementoPagoUpdate, usuario: CurrentUser
+    ) -> ComplementoPagoRead:
+        """Edición del check de EGRID/manual (petición del usuario, 2026-12-16, mismo
+        criterio que `FacturaClienteService.update()`): solo mientras `preparado`."""
+        obj = self._get_por_pago(pago_id)
+        if obj is None:
+            raise NotFoundError("Este pago todavía no tiene un Complemento de Pago preparado.")
+        if (
+            data.timbrado_via_egrid is not None
+            and obj.estatus_complemento_pago != EstatusComplementoPago.PREPARADO.value
+        ):
+            raise ConflictError(
+                "El tipo de timbrado (EGRID o manual) solo se puede cambiar mientras el "
+                "Complemento de Pago está 'preparado'.",
+                detalles={"estatus_complemento_pago": obj.estatus_complemento_pago},
+            )
+        payload = data.model_dump(exclude_unset=True)
+        for campo, valor in payload.items():
+            setattr(obj, campo, valor)
+        self._repo.db.commit()
+        self._repo.db.refresh(obj)
+        return ComplementoPagoRead.model_validate(obj)
+
     def archivo_plano(self, pago_id: uuid.UUID) -> tuple[bytes, str, list[str]]:
         """Genera el archivo de EJEMPLO/PRUEBA del Complemento de Pago (petición del
         usuario, 2026-12-02): todavía no hay un ejemplo real del PAC para el layout de
@@ -2090,6 +2169,168 @@ class ComplementoPagoService:
             self._repo.db.refresh(obj)
         return ComplementoPagoRead.model_validate(obj)
 
+    def identificador_egrid(self, pago_id: uuid.UUID) -> tuple[str, str]:
+        """`(folio_interno, rfc_emisor)` del Complemento de Pago para EGRID — mismo
+        identificador que `archivo_plano()` usa como "número de pago", reutilizado aquí
+        como `folioInterno` de `sending`/`searching`. Lo usan tanto `_datos_timbrado_
+        egrid()` como el job `consultar_estatus_timbrado_complemento_pago.py` (que solo
+        necesita estos 2 datos para `consultar()`, sin armar el `DatosTimbrado` completo)."""
+        from app.modules.catalogos.empresa_facturadora import EmpresaFacturadora
+
+        grupo = self._resolver_grupo(pago_id)
+        documentos_resueltos = self._documentos_relacionados_resueltos(grupo)
+        if not documentos_resueltos:
+            raise ConflictError(
+                "Este pago no es elegible para un Complemento de Pago: no cubre "
+                "ninguna factura PPD (sin contar facturas en sistema externo)."
+            )
+        representante = self._repo.db.get(PagoCliente, self._representante(pago_id))
+        assert representante is not None  # _resolver_grupo ya lo validó
+        primera_factura = documentos_resueltos[0][0]
+        emisor = self._repo.db.get(EmpresaFacturadora, primera_factura.empresa_facturadora_id)
+        folio_interno = (
+            representante.referencia_pago
+            or representante.numero_pago
+            or str(representante.pago_cliente_id)
+        )
+        return folio_interno, (emisor.rfc_empresa if emisor else "")
+
+    def _datos_timbrado_egrid(self, pago_id: uuid.UUID) -> DatosTimbrado:
+        """Arma el `DatosTimbrado` (el mismo dataclass de Factura/NC) para mandar el
+        Complemento de Pago a EGRID — decisión EXPLÍCITA del usuario (2026-12-16): usar
+        el mismo JSON de Factura/NC para el Complemento de Pago, aunque un CFDI de Pago
+        real del SAT trae un nodo `Pagos` que esto no reproduce; se ajusta si EGRID lo
+        rechaza (ver ADR-302, sección "Corrección posterior 2026-12-16").
+
+        Reutiliza ÍNTEGRA la resolución de emisor/receptor/domicilio/régimen de la
+        PRIMERA factura relacionada (`FacturaClienteService._datos_timbrado()`, mismo
+        criterio que ya usa `archivo_plano()`/`validar_xml()` de este servicio) y
+        sobrescribe solo lo propio del pago."""
+        import dataclasses
+
+        from app.integrations.timbrado.port import RenglonDetalle
+        from app.modules.facturacion.factura_cliente import (
+            FacturaCliente,
+            FacturaClienteRepository,
+            FacturaClienteService,
+        )
+
+        grupo = self._resolver_grupo(pago_id)
+        documentos_resueltos = self._documentos_relacionados_resueltos(grupo)
+        if not documentos_resueltos:
+            raise ConflictError(
+                "Este pago no es elegible para un Complemento de Pago: no cubre "
+                "ninguna factura PPD (sin contar facturas en sistema externo)."
+            )
+        representante = self._repo.db.get(PagoCliente, self._representante(pago_id))
+        assert representante is not None  # _resolver_grupo ya lo validó
+        primera_factura = documentos_resueltos[0][0]
+
+        datos_factura = FacturaClienteService(
+            FacturaClienteRepository(self._repo.db, FacturaCliente)
+        )._datos_timbrado(primera_factura)
+
+        folio_interno, _ = self.identificador_egrid(pago_id)
+        monto_total = sum(
+            (d.importe_pagado for _, d in documentos_resueltos), Decimal("0")
+        ).quantize(CENTAVOS)
+        renglones = tuple(
+            RenglonDetalle(
+                concepto=f"Pago factura {d.numero_factura}, parcialidad {d.numero_parcialidad}",
+                cantidad=1,
+                precio_unitario=d.importe_pagado,
+                importe=d.importe_pagado,
+            )
+            for _, d in documentos_resueltos
+        )
+        folios_relacionados = tuple(
+            d.folio_fiscal_sat for _, d in documentos_resueltos if d.folio_fiscal_sat
+        )
+
+        return dataclasses.replace(
+            datos_factura,
+            numero_factura=folio_interno,
+            fecha_emision=datetime.combine(
+                representante.fecha_pago_cliente, datetime.now().time()
+            ),
+            fecha_factura=representante.fecha_pago_cliente,
+            periodo_inicio=representante.fecha_pago_cliente,
+            periodo_fin=representante.fecha_pago_cliente,
+            descripcion="Complemento de pago de: "
+            + ", ".join(d.numero_factura for _, d in documentos_resueltos),
+            observaciones=None,
+            # Un CFDI de Pago no desglosa IVA propio — el monto es el total pagado.
+            subtotal=monto_total,
+            iva=Decimal("0.00"),
+            total=monto_total,
+            moneda=primera_factura.moneda_sat or "MXN",
+            renglones=renglones,
+            orden_folio=None,
+            orden_numero_cliente=None,
+            orden_producto=None,
+            porcentaje_comision_agencia=None,
+            importe_comision_agencia=None,
+            metodo_pago_clave="PPD",
+            forma_pago_clave=representante.forma_pago_clave,
+            folios_fiscales_relacionados=folios_relacionados,
+            tipo_comprobante="P",
+            tipo_relacion_sat=None,
+            # Regla real del SAT para un Complemento de Pago (ya validada en
+            # `validar_xml()` de este mismo servicio) — no es una suposición.
+            uso_cfdi="CP01",
+            no_resueltos=(),
+        )
+
+    def timbrar_via_egrid(self, pago_id: uuid.UUID, usuario: CurrentUser) -> ComplementoPagoRead:
+        """Botón "Timbrar" del Complemento de Pago — mismo mecanismo que
+        `FacturaClienteService.timbrar_via_egrid()`: si EGRID acepta el envío, pasa a
+        `enviado_a_timbrado` (el folio real lo trae después el job del scheduler,
+        `consultar_estatus_timbrado_complemento_pago.py`, que llama a `timbrar()` tal
+        cual). Si EGRID rechaza, se queda en `preparado` con el motivo en
+        `ultimo_error_timbrado`."""
+        obj = self._get_por_pago(pago_id)
+        if obj is None:
+            raise NotFoundError("Este pago todavía no tiene un Complemento de Pago preparado.")
+        if obj.estatus_complemento_pago != EstatusComplementoPago.PREPARADO.value:
+            # Idempotente, mismo criterio que la Factura.
+            return ComplementoPagoRead.model_validate(obj)
+        if not obj.timbrado_via_egrid:
+            raise ConflictError(
+                "Este Complemento de Pago está marcado para timbrado manual — usa "
+                "'Archivo Plano' y 'Marcar enviada a timbrado', o activa el check para "
+                "usar EGRID.",
+            )
+
+        datos = self._datos_timbrado_egrid(pago_id)
+        resultado = get_timbrado_egrid().enviar(datos)
+        if not resultado.ok:
+            from app.core.integraciones_log import registrar_error_integracion
+            from app.modules.usuarios.lookup import resolver_usuario_id
+
+            obj.ultimo_error_timbrado = resultado.motivo
+            registrar_error_integracion(
+                db=self._repo.db,
+                operacion="enviar",
+                entidad_tipo="complemento_pago",
+                entidad_id=obj.complemento_pago_id,
+                documento=self.identificador_egrid(pago_id)[0],
+                mensaje=resultado.motivo or "Rechazado por EGRID, sin más detalle.",
+                origen="interactivo",
+                usuario_id=resolver_usuario_id(self._repo.db, usuario.username),
+            )
+            self._repo.db.commit()
+            self._repo.db.refresh(obj)
+            raise ConflictError(
+                f"EGRID rechazó el envío a timbrado: {resultado.motivo}",
+                detalles={"motivo": resultado.motivo},
+            )
+
+        obj.ultimo_error_timbrado = None
+        obj.estatus_complemento_pago = EstatusComplementoPago.ENVIADO_A_TIMBRADO.value
+        self._repo.db.commit()
+        self._repo.db.refresh(obj)
+        return ComplementoPagoRead.model_validate(obj)
+
     def timbrar(
         self, pago_id: uuid.UUID, input_: TimbrarComplementoPagoIn, usuario: CurrentUser
     ) -> ComplementoPagoRead:
@@ -2105,6 +2346,10 @@ class ComplementoPagoService:
             if input_.pdf_path is not None:
                 obj.pdf_path = input_.pdf_path
             obj.estatus_complemento_pago = EstatusComplementoPago.TIMBRADO.value
+            # Mismo bug/fix que `FacturaClienteService.timbrar()` (petición del
+            # usuario, 2026-12-20): un rechazo previo no debe quedar visible para
+            # siempre una vez que el timbrado se confirma.
+            obj.ultimo_error_timbrado = None
             self._repo.db.commit()
             self._repo.db.refresh(obj)
         return ComplementoPagoRead.model_validate(obj)
@@ -2298,6 +2543,34 @@ def crear_complemento_pago(
 ) -> ComplementoPagoRead:
     """409 si el pago no es elegible, o si ya tiene uno preparado."""
     return svc.crear(pago_id, usuario)
+
+
+@router_pagos_cliente_por_id.put(
+    "/{pago_id}/complemento-pago", response_model=ComplementoPagoRead
+)
+def actualizar_complemento_pago(
+    pago_id: uuid.UUID,
+    payload: ComplementoPagoUpdate,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    """Hoy solo el check de EGRID/manual (petición del usuario, 2026-12-16). 409 si se
+    intenta cambiar fuera de 'preparado'."""
+    return svc.actualizar(pago_id, payload, usuario)
+
+
+@router_pagos_cliente_por_id.post(
+    "/{pago_id}/complemento-pago/timbrar-egrid", response_model=ComplementoPagoRead
+)
+def timbrar_complemento_pago_via_egrid(
+    pago_id: uuid.UUID,
+    usuario: CurrentUser = Depends(requiere_permiso("cobranza:editar")),
+    svc: ComplementoPagoService = Depends(get_complemento_pago_service),
+) -> ComplementoPagoRead:
+    """Manda el Complemento de Pago directo a EGRID (petición del usuario, 2026-12-16,
+    mismo mecanismo que `POST /facturacion/clientes/{id}/timbrar-egrid`). 409 si el
+    check de EGRID está apagado, o si EGRID rechaza el envío."""
+    return svc.timbrar_via_egrid(pago_id, usuario)
 
 
 @router_pagos_cliente_por_id.get("/{pago_id}/complemento-pago/archivo-plano")

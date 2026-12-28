@@ -561,6 +561,12 @@ def test_timbrar_nota_credito_que_cubre_el_total_dispara_la_cascada_completa(
 def test_cancelar_nota_credito_revierte_el_pago_sintetico(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una NC ya
+    timbrada queda `pendiente_cancelado_pac` hasta que el job confirme con EGRID (el
+    mock lo hace a la 2a consulta) — la cascada (reversión del pago sintético) se
+    dispara hasta entonces, no al momento del POST."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, _ = _crear_y_timbrar_factura(client, db, cat)
     nc = _crear_nc(client, cat, factura_id, monto="2000.00").json()
     _timbrar_nc(client, nc["factura_id"])
@@ -571,8 +577,10 @@ def test_cancelar_nota_credito_revierte_el_pago_sintetico(
         headers=_hdr("facturacion"),
     )
     assert r.status_code == 200, r.text
-    assert r.json()["estado_facturacion"] == "cancelada"
+    assert r.json()["estado_facturacion"] == "pendiente_cancelado_pac"
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     pago = db.query(PagoCliente).filter(
         PagoCliente.factura_egreso_id == uuid.UUID(nc["factura_id"])
@@ -719,6 +727,10 @@ def test_timbrar_nc_sobre_factura_ya_cobrada_crea_requisicion_devolucion(
 def test_cancelar_nc_que_genero_devolucion_la_cancela_en_cascada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID: cancelar una NC ya timbrada queda `pendiente_cancelado_
+    pac` — la cascada se completa hasta que el job confirme (ver el test de arriba)."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, _ = _crear_y_timbrar_factura(client, db, cat)
     _pagar_total(client, db, cat, factura_id, "11600.00")
     nc = _crear_nc(client, cat, factura_id, monto="2000.00").json()
@@ -731,6 +743,8 @@ def test_cancelar_nc_que_genero_devolucion_la_cancela_en_cascada(
     )
     assert r.status_code == 200, r.text
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     devolucion = db.query(Requisicion).filter(
         Requisicion.factura_cliente_id == uuid.UUID(nc["factura_id"])
@@ -742,6 +756,10 @@ def test_cancelar_nc_que_genero_devolucion_la_cancela_en_cascada(
 def test_cancelar_nc_no_toca_devolucion_ya_pagada(
     client: TestClient, db: Session, cat: dict[str, uuid.UUID]
 ) -> None:
+    """Timbrado real vía EGRID: cancelar una NC ya timbrada queda `pendiente_cancelado_
+    pac` — la cascada se completa hasta que el job confirme (ver los tests de arriba)."""
+    from app.jobs import consultar_estatus_cancelacion
+
     factura_id, _ = _crear_y_timbrar_factura(client, db, cat)
     _pagar_total(client, db, cat, factura_id, "11600.00")
     nc = _crear_nc(client, cat, factura_id, monto="2000.00").json()
@@ -767,6 +785,8 @@ def test_cancelar_nc_no_toca_devolucion_ya_pagada(
     )
     assert r.status_code == 200, r.text
 
+    consultar_estatus_cancelacion.ejecutar(db)
+    consultar_estatus_cancelacion.ejecutar(db)
     db.expire_all()
     devolucion_despues = db.query(Requisicion).filter(
         Requisicion.requisicion_id == devolucion.requisicion_id

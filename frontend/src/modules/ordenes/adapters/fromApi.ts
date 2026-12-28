@@ -11,6 +11,7 @@ import type {
   LayoutRealNuevo,
   LogEnvioCorreo,
   OrdenCliente,
+  OrdenClienteDocumento,
   OrdenEstacion,
   OrdenEstacionAudio,
   OrdenEstacionEvidencia,
@@ -27,6 +28,7 @@ import type {
   LayoutRealNuevoApiDTO,
   LogEnvioCorreoApiDTO,
   OrdenClienteApiDTO,
+  OrdenClienteDocumentoApiDTO,
   OrdenEstacionApiDTO,
   OrdenEstacionAudioApiDTO,
   OrdenEstacionDiaApiDTO,
@@ -37,11 +39,6 @@ import type {
   VerificacionApiDTO,
 } from "./ordenesApiDTO";
 
-/** "HH:MM:SS" (backend, `datetime.time` de Python) → "HH:MM" (v5, como ya lo capturan
- * los mocks/formularios de esta demo). */
-function soloHoraMinuto(hora: string): string {
-  return hora.slice(0, 5);
-}
 
 export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
   const documentosFaltantes: ("odc_cerrada" | "carta_conciliacion")[] = [];
@@ -71,7 +68,11 @@ export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
     duracion_spot: dto.duracion_spot,
     total_spots: dto.total_spots,
     cantidad_spots_bonificables: dto.cantidad_spots_bonificables,
+    subtotal_spots_bonificables: Number(dto.subtotal_spots_bonificables),
     precio_unitario: Number(dto.precio_unitario),
+    subtotal: Number(dto.subtotal),
+    iva: Number(dto.iva),
+    total: Number(dto.total),
     porcentaje_comision_vendedor_principal_snap:
       dto.porcentaje_comision_vendedor_principal_snap != null
         ? Number(dto.porcentaje_comision_vendedor_principal_snap)
@@ -84,8 +85,7 @@ export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
       dto.porcentaje_comision_agencia_snap != null
         ? Number(dto.porcentaje_comision_agencia_snap)
         : null,
-    observaciones_predefinidas: dto.observaciones_predefinidas ?? "",
-    observaciones_libres: dto.observaciones_libres ?? "",
+    notas_facturacion: dto.notas_facturacion ?? "",
     estatus_orden: estatusOCDesdeApi(dto.estatus_orden),
     estatus_pago_afiliado: dto.estatus_pago_afiliado as OrdenCliente["estatus_pago_afiliado"],
     estatus_pago_agencia: dto.estatus_pago_agencia as OrdenCliente["estatus_pago_agencia"],
@@ -95,6 +95,7 @@ export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
     odc_cerrada_ref: dto.odc_cerrada_ref,
     carta_conciliacion_ref: dto.carta_conciliacion_ref,
     documentos_cierre_faltantes: documentosFaltantes,
+    facturacion_por_conducto_agencia: dto.facturacion_por_conducto_agencia,
     // El backend liga `created_by` a un Usuario real (UUID), no al username legible del
     // vendedor que usa la demo — se muestra el UUID hasta que F5 resuelva usuarios.
     created_by: dto.created_by,
@@ -102,6 +103,15 @@ export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
     fecha_cierre: dto.fecha_cierre,
     updated_at: dto.updated_at ? dto.updated_at.slice(0, 10) : null,
     oe_count: dto.oe_count,
+  };
+}
+
+export function ordenClienteDocumentoFromApi(
+  dto: OrdenClienteDocumentoApiDTO,
+): OrdenClienteDocumento {
+  return {
+    id: dto.orden_cliente_documento_id,
+    nombre_archivo: dto.nombre_archivo,
   };
 }
 
@@ -116,8 +126,14 @@ export function ordenEstacionFromApi(
 
   const periodo_transmision: PeriodoTransmisionRow[] = diasOrdenados.map((d) => ({
     fecha: d.fecha_transmision,
-    hora_inicio: soloHoraMinuto(d.hora_inicio),
-    hora_termino: soloHoraMinuto(d.hora_fin),
+    // Pendientes 1812 (corrige un bug real, petición del usuario): antes se recortaba a
+    // "HH:MM" aquí — desde que "Capturar Reales" persiste de verdad `hora_inicio` con
+    // segundos reales (ADR-308), ese recorte los destruía en cada recarga (se editaban
+    // con segundos, pero al volver a abrir el día ya aparecían en :00). El backend ya
+    // manda "HH:MM:SS" tal cual; `conSegundos()` en el frontend completa los pocos
+    // valores legados que todavía no los traen.
+    hora_inicio: d.hora_inicio,
+    hora_termino: d.hora_fin,
     spots_diarios: d.spots_asignados,
     orden_estacion_dia_id: d.orden_estacion_dia_id,
     orden_estacion_audio_id: d.orden_estacion_audio_id,
@@ -134,8 +150,8 @@ export function ordenEstacionFromApi(
     .filter((d) => d.spots_programados != null && d.spots_programados !== d.spots_asignados)
     .map((d) => ({
       fecha: d.fecha_transmision,
-      hora_inicio: soloHoraMinuto(d.hora_inicio),
-      hora_termino: soloHoraMinuto(d.hora_fin),
+      hora_inicio: d.hora_inicio,
+      hora_termino: d.hora_fin,
       spots_diarios: d.spots_programados as number,
       orden_estacion_dia_id: d.orden_estacion_dia_id,
     }));
@@ -146,13 +162,21 @@ export function ordenEstacionFromApi(
     const verificacion = verificacionPorDia.get(d.orden_estacion_dia_id);
     if (!verificacion) continue;
     const programadoEfectivo = d.spots_programados ?? d.spots_asignados;
-    if (verificacion.spots_verificados !== programadoEfectivo) {
+    // Pendientes 1812: además de spots distintos, una "Versión del material" real
+    // capturada (aunque coincida con la programada) también cuenta como override —
+    // si no, `RealesForm` no tendría de dónde leerla para precargar el selector.
+    if (
+      verificacion.spots_verificados !== programadoEfectivo ||
+      verificacion.orden_estacion_audio_id_real != null
+    ) {
       horarios_reales.push({
         fecha: d.fecha_transmision,
-        hora_inicio: soloHoraMinuto(d.hora_inicio),
-        hora_termino: soloHoraMinuto(d.hora_fin),
+        hora_inicio: d.hora_inicio,
+        hora_termino: d.hora_fin,
         spots_diarios: verificacion.spots_verificados,
         orden_estacion_dia_id: d.orden_estacion_dia_id,
+        orden_estacion_audio_id: d.orden_estacion_audio_id,
+        orden_estacion_audio_id_real: verificacion.orden_estacion_audio_id_real,
       });
     }
   }
@@ -169,6 +193,11 @@ export function ordenEstacionFromApi(
     precio_spot: Number(dto.precio_spot),
     cantidad_spots_bonificables: dto.cantidad_spots_bonificables,
     porcentaje_participacion_oir: Number(dto.porcentaje_participacion_oir),
+    precio_unitario_cliente: Number(dto.precio_unitario_cliente),
+    cantidad_spots_bonificables_cliente: dto.cantidad_spots_bonificables_cliente,
+    subtotal_venta: Number(dto.subtotal_venta),
+    iva_venta: Number(dto.iva_venta),
+    total_venta: Number(dto.total_venta),
     periodo_transmision,
     horarios_programados: horarios_programados.length > 0 ? horarios_programados : undefined,
     horarios_reales: horarios_reales.length > 0 ? horarios_reales : undefined,
@@ -236,7 +265,9 @@ export function layoutRealErrorFromApi(dto: LayoutRealErrorApiDTO): LayoutRealEr
 export function layoutRealNuevoFromApi(dto: LayoutRealNuevoApiDTO): LayoutRealNuevo {
   return {
     fecha: dto.fecha_transmision,
-    hora: soloHoraMinuto(dto.hora_inicio),
+    // Pendientes 1812: mismo criterio que `periodo_transmision` — ya no se recorta a
+    // "HH:MM" (un CSV de layout también puede traer segundos reales).
+    hora: dto.hora_inicio,
     spots: dto.spots,
   };
 }

@@ -698,6 +698,43 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
   cubierta) — ver `app/integrations/timbrado/lector_cfdi_pago.py` y
   `ComplementoPagoService.validar_xml()`. Solo informa (banner verde/ámbar en el
   formulario): nunca bloquea registrar el timbrado, el PAC ya timbró.
+- **Timbrado real vía EGRID (petición del usuario, 2026-12-16)** — mismo check por
+  documento que ya tiene `FacturaCliente` (`ComplementoPago.timbrado_via_egrid`,
+  default `True`, editable solo en `preparado` vía `PUT .../complemento-pago`).
+  Prendido: botón "Timbrar" → `POST .../complemento-pago/timbrar-egrid` → EGRID.
+  Apagado: vuelven "Archivo Plano (ejemplo)" + "Marcar enviada a timbrado →", el folio
+  se captura a mano. El job `consultar_estatus_timbrado_complemento_pago.py`
+  (`docs/modulos/jobs.md`) confirma el folio y llama a `timbrar()` tal cual.
+  **Decisión explícita del usuario**: el JSON que se le manda a EGRID es el MISMO de
+  Factura/NC (`DatosTimbrado`/`a_json_egrid()`), aunque no existe documentación de
+  EGRID para el nodo `Pagos` real de un CFDI tipo "Pago" — se ajusta cuando llegue esa
+  documentación. Detalle completo en ADR-302, sección "Corrección posterior
+  2026-12-16 — timbrado real vía EGRID se extiende al Complemento de Pago"
+  (`docs/arquitectura.md`). Fuera de alcance: cancelación asíncrona — el Complemento de
+  Pago no tiene hoy ningún flujo de cancelación que extender.
+- **EGRID caído no truena la app (petición del usuario, 2026-12-16)** — mismo fix que
+  Factura/NC: `adapter_real.py` atrapa cualquier excepción de transporte de `httpx`
+  (no solo timeout/sin conexión) y valida que una respuesta 2xx de verdad traiga JSON
+  antes de leerla. `timbrar_via_egrid()` del Complemento ya dejaba el documento en
+  `preparado` con `ultimo_error_timbrado` y un 409 limpio — lo que faltaba era que
+  `enviar()` siempre llegara a regresar `ok=False` en vez de propagar una excepción.
+  Detalle en ADR-302, sección "Corrección posterior 2026-12-16 — que una caída de
+  EGRID nunca tumbe la aplicación".
+
+**ADR-303 (petición del usuario, con captura, 2026-12-10) — la columna "Factura" de
+"Pagos recibidos" pinta los números reales, y el buscador también los cubre:** desde
+ADR-271 (pago GLOBAL agrupado, una fila por pago) esa columna solo mostraba "N
+facturas" — se perdió la info que sí tenía ADR-233/241 (números de factura en el
+filtro) porque un pago agrupado puede cubrir varias. Se resuelve agregando
+`PagoGrupoRead.numeros_factura: list[str]` (orden alfabético, solo DISTINTOS, sin
+contar el huérfano sin asignar — mismo criterio que `cantidad_facturas`) en
+`PagoClienteService.listar_agrupado()`: una consulta aparte (factura, grupo), sin
+N+1, porque agregarlos como string en el SQL (`STRING_AGG`/`GROUP_CONCAT`) no es
+portable entre SQLite (dev) y SQL Server (RDS) — se arma el join en Python. La
+columna "Factura" ahora pinta esos números separados por coma (con `title` para el
+texto completo si no cabe); el filtro de búsqueda en memoria de `PagosClientePage.tsx`
+ahora SÍ compara contra ellos — el comentario que decía "ya no... factura" (ADR-271)
+queda obsoleto, se corrigió.
 
 ## Pendientes (no bloquean el arranque de F3)
 
@@ -716,6 +753,9 @@ completo en `docs/arquitectura.md` (ADR-301); resumen operativo:
 - Migración `46c08d0e4213` (ADR-301, Complemento de Pago — 1 tabla nueva,
   `complemento_pago`, ninguna existente tocada) NO aplicada a RDS todavía — misma
   pendiente de confirmación que cualquier migración.
+- Migración `bf9295914a07` (ADR-302, timbrado vía EGRID del Complemento de Pago —
+  agrega `timbrado_via_egrid`/`ultimo_error_timbrado` a `complemento_pago`) NO aplicada
+  a RDS todavía — misma pendiente de confirmación.
 - **Layout real del archivo plano del Complemento de Pago** (ver sección arriba): falta
   un ejemplo real de producción del PAC para un CFDI de tipo "Pago" — hoy se descarga un
   EJEMPLO/PRUEBA en su lugar. Mientras tanto, el resto del flujo se opera registrando el

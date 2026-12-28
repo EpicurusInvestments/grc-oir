@@ -20,7 +20,9 @@ vi.mock("../api", () => ({
   facturaClienteApi: {
     list: (params: unknown) => listMock(params),
     create: vi.fn(),
+    actualizar: vi.fn(),
     enviarATimbrado: vi.fn(),
+    timbrarViaEgrid: vi.fn(),
     timbrar: vi.fn(),
     entregar: vi.fn(),
     cancelar: vi.fn(),
@@ -87,6 +89,8 @@ const base: FacturaCliente = {
   empresa_facturadora: "OIR Comercial",
   folio_orden: "OC-2026-0041",
   facturas_relacionadas_ids: [],
+  ultimo_error_timbrado: null,
+  ultimo_error_cancelacion: null,
 };
 
 function renderCon(factura: FacturaCliente, onIrAListasParaFacturar: () => void = vi.fn()) {
@@ -210,12 +214,43 @@ describe("FacturasClientePage", () => {
     expect(screen.queryByText("Facturas relacionadas")).not.toBeInTheDocument();
   });
 
-  it("en 'preparada' ofrece enviar a timbrado, pero NO registrar timbrado", async () => {
+  it("en 'preparada' ofrece Timbrar (vía EGRID), pero NO registrar timbrado", async () => {
     renderCon(base);
     (await screen.findByText("A-1041")).click();
-    await waitFor(() => expect(screen.getByText("Marcar enviada a timbrado →")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("Timbrar")).toBeInTheDocument());
     expect(screen.queryByText("Registrar respuesta del timbrado →")).not.toBeInTheDocument();
     expect(screen.queryByText("Marcar entregada")).not.toBeInTheDocument();
+  });
+
+  // Check "Facturado en sistema externo" (petición del usuario, 2026-12-13, reusando
+  // este campo ya existente desde 2026-12-15): reintroduce el flujo manual al lado del
+  // automático. Semántica: PRENDIDO = manual.
+  it("en 'preparada' con 'Facturado en sistema externo' prendido ofrece el flujo manual, no 'Timbrar'", async () => {
+    renderCon({ ...base, facturado_en_sistema_externo: true });
+    (await screen.findByText("A-1041")).click();
+    expect(await screen.findByText("Marcar enviada a timbrado →")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Archivo plano/ })).toBeInTheDocument();
+    expect(screen.queryByText("Timbrar")).not.toBeInTheDocument();
+  });
+
+  it("el check 'Facturado en sistema externo' manda el nuevo valor a actualizar()", async () => {
+    const { facturaClienteApi } = await import("../api");
+    vi.mocked(facturaClienteApi.actualizar).mockResolvedValue({
+      ...base,
+      facturado_en_sistema_externo: true,
+    });
+    renderCon(base);
+    (await screen.findByText("A-1041")).click();
+    const check = await screen.findByLabelText(/Facturado en sistema externo/);
+    fireEvent.click(check);
+
+    await waitFor(() =>
+      expect(facturaClienteApi.actualizar).toHaveBeenCalledWith("f-1", {
+        facturado_en_sistema_externo: true,
+      }),
+    );
+    // Al confirmar, cambia a los botones del flujo manual.
+    expect(await screen.findByText("Marcar enviada a timbrado →")).toBeInTheDocument();
   });
 
   it("en 'enviada_a_timbrado' ofrece registrar el timbrado", async () => {
@@ -254,16 +289,21 @@ describe("FacturasClientePage", () => {
     expect(await screen.findByText("Marcar entregada →")).toBeInTheDocument();
   });
 
-  // ADR-248 (petición del usuario, "NEW FEATURE"): checkbox "Facturado en sistema
-  // externo" — solo identifica la factura, no cambia nada más del flujo.
-  it("ADR-248: marcar 'Facturado en sistema externo' lo manda en el payload al registrar el timbrado", async () => {
+  // ADR-248 (petición del usuario, "NEW FEATURE"): el checkbox "Facturado en sistema
+  // externo" se movió al detalle de la factura, mientras `preparada` (petición del
+  // usuario, 2026-12-15) — "Registrar respuesta del timbrado" ya no lo captura.
+  it("'Registrar respuesta del timbrado' ya no ofrece el checkbox 'Facturado en sistema externo'", async () => {
+    renderCon({ ...base, estado_facturacion: "enviada_a_timbrado" });
+    (await screen.findByText("A-1041")).click();
+    (await screen.findByText("Registrar respuesta del timbrado →")).click();
+
+    expect(await screen.findByText("Registrar timbrado")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Facturado en sistema externo/)).not.toBeInTheDocument();
+  });
+
+  it("al registrar el timbrado, el payload ya no incluye 'facturado_en_sistema_externo'", async () => {
     const { facturaClienteApi } = await import("../api");
-    vi.mocked(facturaClienteApi.timbrar).mockResolvedValue({
-      ...base,
-      estado_facturacion: "timbrada",
-      folio_fiscal_sat: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
-      facturado_en_sistema_externo: true,
-    });
+    vi.mocked(facturaClienteApi.timbrar).mockResolvedValue({ ...base, estado_facturacion: "timbrada" });
     const { container } = renderCon({ ...base, estado_facturacion: "enviada_a_timbrado" });
     (await screen.findByText("A-1041")).click();
     (await screen.findByText("Registrar respuesta del timbrado →")).click();
@@ -273,46 +313,24 @@ describe("FacturasClientePage", () => {
       'input[placeholder="A1B2C3D4-E5F6-7890-ABCD-EF1234567890"]',
     ) as HTMLInputElement;
     fireEvent.change(folioInput, { target: { value: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890" } });
-    fireEvent.click(screen.getByLabelText(/Facturado en sistema externo/));
     screen.getByText("Registrar timbrado").click();
 
-    await waitFor(() =>
-      expect(facturaClienteApi.timbrar).toHaveBeenCalledWith(
-        "f-1",
-        expect.objectContaining({ facturado_en_sistema_externo: true }),
-      ),
-    );
+    await waitFor(() => expect(facturaClienteApi.timbrar).toHaveBeenCalled());
+    const payload = vi.mocked(facturaClienteApi.timbrar).mock.calls[0][1];
+    expect(payload).not.toHaveProperty("facturado_en_sistema_externo");
   });
 
-  it("ADR-248: sin marcar el checkbox, se manda 'facturado_en_sistema_externo: false'", async () => {
-    const { facturaClienteApi } = await import("../api");
-    vi.mocked(facturaClienteApi.timbrar).mockResolvedValue({ ...base, estado_facturacion: "timbrada" });
-    renderCon({ ...base, estado_facturacion: "enviada_a_timbrado" });
-    (await screen.findByText("A-1041")).click();
-    (await screen.findByText("Registrar respuesta del timbrado →")).click();
-
-    const folioInput = (await screen.findByPlaceholderText(
-      "A1B2C3D4-E5F6-7890-ABCD-EF1234567890",
-    )) as HTMLInputElement;
-    fireEvent.change(folioInput, { target: { value: "A1B2C3D4-E5F6-7890-ABCD-EF1234567890" } });
-    screen.getByText("Registrar timbrado").click();
-
-    await waitFor(() =>
-      expect(facturaClienteApi.timbrar).toHaveBeenCalledWith(
-        "f-1",
-        expect.objectContaining({ facturado_en_sistema_externo: false }),
-      ),
-    );
-  });
-
+  // `estado_facturacion: "timbrada"` a propósito en estas 2 pruebas: en "preparada" el
+  // checkbox (más abajo) también se llama "Facturado en sistema externo" y colisionaría
+  // con el texto del badge.
   it("ADR-248: una factura con facturado_en_sistema_externo muestra el badge en el detalle", async () => {
-    renderCon({ ...base, facturado_en_sistema_externo: true });
+    renderCon({ ...base, estado_facturacion: "timbrada", facturado_en_sistema_externo: true });
     (await screen.findByText("A-1041")).click();
     expect(await screen.findByText("Facturado en sistema externo")).toBeInTheDocument();
   });
 
   it("ADR-248: sin el flag, el detalle no muestra el badge", async () => {
-    renderCon({ ...base, facturado_en_sistema_externo: false });
+    renderCon({ ...base, estado_facturacion: "timbrada", facturado_en_sistema_externo: false });
     (await screen.findByText("A-1041")).click();
     await screen.findByText("Órdenes relacionadas");
     expect(screen.queryByText("Facturado en sistema externo")).toBeNull();
@@ -487,7 +505,9 @@ describe("FacturasClientePage", () => {
       "Detalle.ClaveProdServ",
       "AGREGADOS.UsoCFDI",
     ]);
-    renderCon(base);
+    // "Archivo plano" ya no se ofrece en "preparada" (el botón "Timbrar" la reemplaza,
+    // ADR nuevo 2026-12-05) — se conserva en estados posteriores como respaldo/consulta.
+    renderCon({ ...base, estado_facturacion: "timbrada" });
     (await screen.findByText("A-1041")).click();
     (await screen.findByText(/Archivo plano/)).click();
 
@@ -518,7 +538,7 @@ describe("FacturasClientePage", () => {
   it("si el archivo está completo lo dice, sin alarmar", async () => {
     const { facturaClienteApi } = await import("../api");
     vi.mocked(facturaClienteApi.descargarArchivoPlano).mockResolvedValue([]);
-    renderCon(base);
+    renderCon({ ...base, estado_facturacion: "timbrada" });
     (await screen.findByText("A-1041")).click();
     (await screen.findByText(/Archivo plano/)).click();
 
@@ -530,7 +550,7 @@ describe("FacturasClientePage", () => {
     async () => {
       const { facturaClienteApi } = await import("../api");
       vi.mocked(facturaClienteApi.descargarArchivoPlano).mockResolvedValue([]);
-      renderCon(base);
+      renderCon({ ...base, estado_facturacion: "timbrada" });
       (await screen.findByText("A-1041")).click();
       (await screen.findByText(/Archivo plano/)).click();
       expect(await screen.findByText(/Archivo generado y completo/)).toBeInTheDocument();
@@ -685,9 +705,7 @@ describe("Notas de Crédito", () => {
   it('"+ Nota de crédito" NO aparece antes de timbrar (estado "preparada")', async () => {
     renderCon({ ...base, estado_facturacion: "preparada" });
     (await screen.findByText("A-1041")).click();
-    await waitFor(() =>
-      expect(screen.getByText("Marcar enviada a timbrado →")).toBeInTheDocument(),
-    );
+    await waitFor(() => expect(screen.getByText("Timbrar")).toBeInTheDocument());
     expect(screen.queryByText("+ Nota de crédito")).not.toBeInTheDocument();
   });
 

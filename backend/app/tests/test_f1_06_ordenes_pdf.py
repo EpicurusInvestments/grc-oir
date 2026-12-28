@@ -231,6 +231,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion="2 spots no transmitidos por corte",
         dias=[
             OrdenEstacionDiaCreate(
@@ -688,8 +689,164 @@ def test_pdf_reales_ya_no_tiene_columna_spots_por_renglon(
         VENTAS,
     )
     texto = " ".join(_texto_pdf(generar_pdf_reales(db, oe.orden_estacion_id)).split()).upper()
-    assert "FECHA HORA DESCRIPCION EMISORA" in texto
+    # Pendientes 1812 (petición del usuario, 2026-12-23): se agregó "VERSION" (columna
+    # "la nueva columna versión que agregaste") entre DESCRIPCION y EMISORA.
+    assert "FECHA HORA DESCRIPCION VERSION EMISORA" in texto
     assert "FECHA HORA SPOTS DESCRIPCION" not in texto
+
+
+# Pendientes 1812 (petición del usuario, 2026-12-23, con captura): "que se vean
+# reflejados los segundos" — la columna HORA de este PDF (único uso de `_hora_24h`)
+# mostraba "%H:%M" aunque la OE sí tuviera segundos capturados (p.ej. vía "Capturar
+# Reales", que usa `step="1"`).
+def test_pdf_reales_muestra_segundos_en_hora(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    fecha = date.today() + timedelta(days=32)
+    dias = [
+        OrdenEstacionDiaCreate(
+            fecha_transmision=fecha,
+            hora_inicio=time(7, 0, 5),
+            hora_fin=time(10, 0),
+            spots_asignados=1,
+        ),
+    ]
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id, dias=dias), VENTAS)
+    dia_id = oe_svc.dias(oe.orden_estacion_id)[0].orden_estacion_dia_id
+    oe_svc.avanzar_programados(oe.orden_estacion_id, OrdenEstacionProgramadosIn(), VENTAS)
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[OrdenEstacionDiaRealIn(orden_estacion_dia_id=dia_id, spots_verificados=1)],
+        ),
+        VENTAS,
+    )
+    texto = _texto_pdf(generar_pdf_reales(db, oe.orden_estacion_id))
+    assert "07:00:05" in texto
+
+
+def test_pdf_reales_muestra_segundos_capturados_al_editar_el_horario(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    """Corrige un bug real (petición del usuario, con captura del PDF): a diferencia de
+    la prueba anterior (segundos capturados desde la CREACIÓN de la OE), aquí se editan
+    al capturar Reales (`hora_transmision_real`) — antes ese campo ni siquiera llegaba
+    al backend, así que el PDF seguía mostrando el horario programado original."""
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    dia_id = oe_svc.dias(oe.orden_estacion_id)[0].orden_estacion_dia_id
+    oe_svc.avanzar_programados(oe.orden_estacion_id, OrdenEstacionProgramadosIn(), VENTAS)
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=dia_id,
+                    spots_verificados=10,
+                    hora_transmision_real=time(7, 1, 30),
+                )
+            ],
+        ),
+        VENTAS,
+    )
+    texto = _texto_pdf(generar_pdf_reales(db, oe.orden_estacion_id))
+    assert "07:01:30" in texto
+
+
+# Pendientes 1812 (petición del usuario, 2026-12-23): "la nueva columna versión que
+# agregaste" — "Versión del material" (`OrdenEstacionDia.orden_estacion_audio_id`) no
+# se reflejaba en este PDF. Mismo patrón que
+# `test_pdf_programados_se_genera_con_audios_y_override_por_dia`.
+def test_pdf_reales_muestra_la_version_del_material_asignada_al_dia(
+    db: Session, oe_svc: OrdenEstacionService, oe_asignada, tmp_path
+) -> None:
+    from app.integrations.almacenamiento.adapter_local import AlmacenamientoLocal
+
+    class _ArchivoFalso:
+        def __init__(self, filename: str, contenido: bytes) -> None:
+            self.filename = filename
+            self.file = io.BytesIO(contenido)
+
+    _, oe = oe_asignada
+    almacenamiento = AlmacenamientoLocal(tmp_path)
+    contenido = b"ID3" + b"\x00" * 40
+    version_dos = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("version_dos.mp3", contenido), VENTAS, almacenamiento
+    )
+    dia_id = oe_svc.dias(oe.orden_estacion_id)[0].orden_estacion_dia_id
+    oe_svc.asignar_audio_dia(
+        oe.orden_estacion_id,
+        dia_id,
+        OrdenEstacionDiaAudioIn(orden_estacion_audio_id=version_dos.orden_estacion_audio_id),
+        VENTAS,
+    )
+    oe_svc.avanzar_programados(oe.orden_estacion_id, OrdenEstacionProgramadosIn(), VENTAS)
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[OrdenEstacionDiaRealIn(orden_estacion_dia_id=dia_id, spots_verificados=4)],
+        ),
+        VENTAS,
+    )
+    texto = _texto_pdf(generar_pdf_reales(db, oe.orden_estacion_id))
+    assert "version_dos.mp3" in texto
+
+
+def test_pdf_reales_muestra_la_version_real_no_la_programada_si_difieren(
+    db: Session, oe_svc: OrdenEstacionService, oe_asignada, tmp_path
+) -> None:
+    """Corrige un bug real (petición del usuario, con captura del PDF): la columna
+    VERSION reusaba `_nombre_material` (pensado para PDF #2, que solo conoce lo
+    programado) — un material capturado como "real" al avanzar/reabrir Reales, distinto
+    del programado, nunca se veía reflejado aquí."""
+    from app.integrations.almacenamiento.adapter_local import AlmacenamientoLocal
+
+    class _ArchivoFalso:
+        def __init__(self, filename: str, contenido: bytes) -> None:
+            self.filename = filename
+            self.file = io.BytesIO(contenido)
+
+    _, oe = oe_asignada
+    almacenamiento = AlmacenamientoLocal(tmp_path)
+    contenido = b"ID3" + b"\x00" * 40
+    programada = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("programada.mp3", contenido), VENTAS, almacenamiento
+    )
+    real = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("real.mp3", contenido), VENTAS, almacenamiento
+    )
+    dia_id = oe_svc.dias(oe.orden_estacion_id)[0].orden_estacion_dia_id
+    oe_svc.asignar_audio_dia(
+        oe.orden_estacion_id,
+        dia_id,
+        OrdenEstacionDiaAudioIn(orden_estacion_audio_id=programada.orden_estacion_audio_id),
+        VENTAS,
+    )
+    oe_svc.avanzar_programados(oe.orden_estacion_id, OrdenEstacionProgramadosIn(), VENTAS)
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=dia_id,
+                    spots_verificados=4,
+                    orden_estacion_audio_id_real=real.orden_estacion_audio_id,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    texto = _texto_pdf(generar_pdf_reales(db, oe.orden_estacion_id))
+    assert "real.mp3" in texto
+    assert "programada.mp3" not in texto
 
 
 # ── ADR-196 (corrige un bug real, petición del usuario): Servicio y Programados vuelven
@@ -794,44 +951,13 @@ def test_pdf_programados_agrupa_por_fecha_y_lista_los_materiales_distintos_separ
     assert "uno.mp3, dos.mp3" in texto
 
 
-# ── Bug corregido (petición del usuario, con captura): cada PDF trae el comentario que
-# le corresponde — Servicio el de la OrdenCliente, Programados el de la OrdenEstacion,
-# Reales ninguno — y se quitan los textos fijos que se mostraban por default sin reporte
-# adjunto en Programados/Reales ("no sirven") ──────────────────────────────────────────
-def test_pdf_servicio_muestra_el_comentario_de_la_orden_de_servicio_no_el_de_la_estacion(
-    db: Session, oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService,
-    cat: dict[str, uuid.UUID],
-) -> None:
-    oc = oc_svc.create(
-        _oc_payload(
-            cat,
-            observaciones_predefinidas="Urgente",
-            observaciones_libres="Confirmar con el cliente antes de transmitir",
-        ),
-        VENTAS,
-    )
-    oe = oe_svc.create(
-        _oe_payload(cat, oc.orden_id, observaciones_estacion="Comentario propio de la estación"),
-        VENTAS,
-    )
-
-    texto = _texto_pdf(generar_pdf_servicio(db, oe.orden_estacion_id))
-
-    assert "Urgente" in texto
-    assert "Confirmar con el cliente antes de transmitir" in texto
-    assert "Comentario propio de la estación" not in texto
-
-
-def test_pdf_servicio_sin_comentario_de_la_oc_muestra_guion(
-    db: Session, oc_svc: OrdenClienteService, oe_svc: OrdenEstacionService,
-    cat: dict[str, uuid.UUID],
-) -> None:
-    oc = oc_svc.create(_oc_payload(cat), VENTAS)
-    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
-
-    texto = _texto_pdf(generar_pdf_servicio(db, oe.orden_estacion_id))
-
-    assert "Observaciones:" in texto
+# Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): el PDF de Servicio
+# ya NO muestra "Observaciones" (el campo de OrdenCliente que alimentaba ese bloque se
+# eliminó/renombró a "Notas a Facturación", que ahora vive en el Cierre, no en este PDF)
+# — por eso se quitan las 2 pruebas que cubrían ese bloque
+# (`test_pdf_servicio_muestra_el_comentario_de_la_orden_de_servicio_no_el_de_la_estacion`
+# y `test_pdf_servicio_sin_comentario_de_la_oc_muestra_guion`). El comentario propio de
+# OrdenEstacion sigue sin alcance de este PDF (solo aparece en Programados).
 
 
 def test_pdf_programados_muestra_el_comentario_de_la_orden_de_transmision(

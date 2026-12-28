@@ -71,10 +71,8 @@ import {
 import { ordenEstacionAudioFromApi } from "../../adapters/fromApi";
 import { asignarPorPosicion, CalendarioPeriodoTransmision } from "../../components/CalendarioPeriodoTransmision";
 import { PeriodoTransmisionGrid, problemasDeFila } from "../../components/PeriodoTransmisionGrid";
-import { SpotBalanceBar } from "../../components/SpotBalanceBar";
 import { AUDIO_ORDEN_MAX_BYTES, EXTENSIONES_PELIGROSAS_FORMATO_REAL } from "../../constants";
 import { descripcionEstacion, fmtFolio, fmtMonto, fmtPct } from "../../format";
-import { useOesDeLaOC } from "../../hooks";
 import {
   esActivo,
   findAfiliado,
@@ -85,7 +83,6 @@ import {
   tarifaReferencia,
 } from "../../state/catalogosCache";
 import { useOrdenes } from "../../state/OrdenesContext";
-import { oiTotalSpots, type BalanceSpotsOC } from "../../state/selectors";
 import type {
   OrdenCliente,
   OrdenEstacion,
@@ -192,6 +189,15 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
   // bonificables) lo OCULTA, aunque el precio siga divergiendo numéricamente.
   const [tarifaEsUltimoCampoTocado, setTarifaEsUltimoCampoTocado] = useState(false);
   const [spotsBonificables, setSpotsBonificables] = useState(origen ? String(origen.cantidad_spots_bonificables) : "0");
+  // Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): tarifa de VENTA
+  // (lo que se le cobra al cliente) — antes vivía una sola vez en toda la Orden de
+  // Servicio, ahora se captura aquí, por estación, igual que la de costo de arriba.
+  const [precioUnitarioCliente, setPrecioUnitarioCliente] = useState(
+    origen ? String(origen.precio_unitario_cliente) : "",
+  );
+  const [spotsBonificablesCliente, setSpotsBonificablesCliente] = useState(
+    origen ? String(origen.cantidad_spots_bonificables_cliente) : "0",
+  );
   const [observaciones, setObservaciones] = useState(origen?.observaciones_estacion ?? "");
   // ADR-210: al clonar, las filas se copian SIN `orden_estacion_dia_id` (no existen
   // todavía — son días NUEVOS), SIN `orden_estacion_audio_id` (el audio de la OE
@@ -319,13 +325,21 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
   // pueden elegir varios archivos de un jalón en vez de uno por uno; se suben EN ORDEN
   // (no en paralelo) porque ese orden define la posición de cada spot (ADR-187). Un
   // archivo inválido o que falla no detiene a los demás.
+  //
+  // Pendientes 1812 (corrige un bug real, petición del usuario con captura): mismo
+  // fix que `MaterialATransmitir.tsx` — el `FileList` de una selección múltiple
+  // (Ctrl/Shift-clic) no respeta el orden de clics; se ordenan por nombre antes de
+  // subir para que el #1/#2... sea predecible.
   const onElegirAudioStaging = async (archivos: FileList | null) => {
     setErrorAudioStaging(null);
     if (!archivos || archivos.length === 0) return;
+    const ordenados = Array.from(archivos).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+    );
     const errores: string[] = [];
     setSubiendoAudioStaging(true);
     try {
-      for (const archivo of Array.from(archivos)) {
+      for (const archivo of ordenados) {
         // ADR-266 (petición del usuario, con captura): ya NO es lista blanca de audio —
         // mismo criterio que `MaterialATransmitir.tsx` (acepta cualquier formato salvo
         // ejecutables/scripts; el backend revalida siempre).
@@ -523,48 +537,34 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
     if ((Number(precioSpot) || 0) !== tarifaSugerida.tarifa_neta) setTarifaEsUltimoCampoTocado(true);
   }, [clonarDesde, tarifaSugerida, precioSpot]);
 
-  // Al editar, la propia OE ya está entre las OE hermanas de la OC con su periodo VIEJO —
-  // sin excluirla aquí, el balance en vivo la contaría dos veces (una vez como "ya
-  // asignado", otra vez como `totalEstaOI` con el periodo nuevo que se está editando).
-  // Mismo criterio que usa el backend real (`hermanas_ids` excluye la propia OE al
-  // validar el balance). ADR-285: ya no viene de `state.ordenesEstacion` (el arreglo
-  // completo del sistema) — se pide acotado a esta OC (`useOesDeLaOC`).
-  const oesDeLaOCQuery = useOesDeLaOC(oc?.id);
-  const otrasOEDeLaOC = useMemo(
-    () => (oesDeLaOCQuery.data ?? []).filter((o) => o.id !== oe?.id),
-    [oesDeLaOCQuery.data, oe?.id],
-  );
-  // ADR-104: un día cancelado libera su cupo — no cuenta para el balance ni el importe,
-  // mismo criterio que `oiTotalSpots` (selectors.ts) para las OE hermanas de abajo.
+  // Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): ya no hay un
+  // balance de spots contra `OrdenCliente.total_spots` que mostrar (ya no es un
+  // presupuesto capturado, es un rollup — ver `orden_cliente.py`/`selectors.ts`). Se
+  // quita la sección "Distribución de spots por estación" de este formulario.
+  // ADR-104: un día cancelado libera su cupo — no cuenta para el importe.
   const totalEstaOI = periodo.reduce((s, p) => (p.cancelada ? s : s + (p.spots_diarios || 0)), 0);
-  // Balance "en vivo": no se puede reusar `balanceSpotsOC` tal cual porque esta OI todavía
-  // no existe como `OrdenEstacion` real — se arma a mano con la misma fórmula.
-  const balance: BalanceSpotsOC | null = oc
-    ? (() => {
-        const spotsYaAsignados = otrasOEDeLaOC.reduce((s, oe) => s + oiTotalSpots(oe), 0);
-        const totalOC = oc.total_spots || 0;
-        const asignados = spotsYaAsignados + totalEstaOI;
-        const porAsignar = totalOC - asignados;
-        return {
-          totalOC,
-          asignados,
-          porAsignar,
-          pctAsignado: totalOC > 0 ? Math.min(100, (asignados / totalOC) * 100) : 0,
-          sobreAsignado: asignados > totalOC,
-        };
-      })()
-    : null;
 
   const precio = Number(precioSpot) || 0;
   const bonificablesRaw = Number(spotsBonificables) || 0;
   const bonificablesExcede = bonificablesRaw > totalEstaOI;
-  // ADR-068: los bonificables reducen el Importe, no los spots asignados (esos siguen
-  // contando para el balance de la OC, arriba).
+  // ADR-068: los bonificables reducen el Importe, no los spots asignados.
   const spotsFacturables = Math.max(totalEstaOI - bonificablesRaw, 0);
   const importe = spotsFacturables * precio;
-  // ADR-222 (petición del usuario, revierte ADR-101): la tarifa de la estación YA NO
-  // puede superar la tarifa cliente — ver el error más abajo que bloquea "Guardar".
-  const pctOIR = oc && oc.precio_unitario > 0 ? ((oc.precio_unitario - precio) / oc.precio_unitario) * 100 : 0;
+
+  // Lado VENTA (al cliente) — misma fórmula que el costo de arriba, con la tarifa propia
+  // de esta estación.
+  const precioVenta = Number(precioUnitarioCliente) || 0;
+  const bonificablesClienteRaw = Number(spotsBonificablesCliente) || 0;
+  const bonificablesClienteExcede = bonificablesClienteRaw > totalEstaOI;
+  const spotsFacturablesCliente = Math.max(totalEstaOI - bonificablesClienteRaw, 0);
+  const subtotalVenta = spotsFacturablesCliente * precioVenta;
+  const montoUtilidad = subtotalVenta - importe;
+  const pctUtilidad = subtotalVenta > 0 ? (montoUtilidad / subtotalVenta) * 100 : 0;
+
+  // ADR-222 (petición del usuario, revierte ADR-101): la tarifa de costo YA NO puede
+  // superar la tarifa de VENTA de esta misma estación (antes comparaba contra
+  // `OrdenCliente.precio_unitario`, una sola tarifa para toda la orden) — ver el error
+  // más abajo que bloquea "Guardar".
 
   // ADR-102: solo se exige motivo cuando el precio final se APARTA de la tarifa
   // sugerida — coincidir con ella (o no tener ninguna tarifa capturada) no audita nada.
@@ -593,6 +593,7 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
   // ninguna duración real en el catálogo (p.ej. Mención) puede quedarse sin capturar,
   // sin bloquear el resto de la Orden de Transmisión.
   if (oc && (!precioSpot.trim() || precio <= 0)) errores.push("Captura una tarifa por spot mayor a 0.");
+  if (oc && (!precioUnitarioCliente.trim() || precioVenta <= 0)) errores.push("Captura una tarifa de venta mayor a 0.");
   if (requiereMotivoTarifa && !motivoCambioTarifa.trim()) {
     errores.push("El precio no coincide con la tarifa sugerida del catálogo: captura el motivo del cambio.");
   }
@@ -604,16 +605,18 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
     const problemas = oc ? problemasDeFila(p, { inicio: oc.fecha_inicio_campania, fin: oc.fecha_fin_campania }) : [];
     if (problemas.length > 0) errores.push(`Día ${i + 1}: ${problemas[0]}`);
   });
-  if (balance && balance.sobreAsignado) errores.push(`Excede el total de la OC por ${Math.abs(balance.porAsignar)} spots.`);
   if (bonificablesExcede) errores.push(`Los spots bonificables (${bonificablesRaw}) no pueden exceder los spots asignados de esta OI (${totalEstaOI}).`);
-  // ADR-222 (petición del usuario, revierte ADR-101): la tarifa por spot NO puede exceder
-  // la tarifa de la orden de servicio — antes se permitía (margen OIR negativo) y una
-  // tarifa desproporcionada terminaba tronando en el backend con un "Network Error" poco
-  // claro (bug reportado 2026-10-30). Se valida aquí también para avisar ANTES de guardar,
-  // con el mismo criterio que `_validar_tarifa_no_excede_oc` en `orden_estacion.py`.
-  if (oc && precio > oc.precio_unitario) {
+  if (bonificablesClienteExcede) errores.push(`Los spots bonificables al cliente (${bonificablesClienteRaw}) no pueden exceder los spots asignados de esta OI (${totalEstaOI}).`);
+  // ADR-222 (petición del usuario, revierte ADR-101): la tarifa de COSTO ya NO puede
+  // exceder la tarifa de VENTA de esta misma estación (antes comparaba contra
+  // `OrdenCliente.precio_unitario`, una sola tarifa para toda la orden) — antes se
+  // permitía (margen OIR negativo) y una tarifa desproporcionada terminaba tronando en
+  // el backend con un "Network Error" poco claro (bug reportado 2026-10-30). Se valida
+  // aquí también para avisar ANTES de guardar, mismo criterio que
+  // `_validar_costo_no_excede_venta` en `orden_estacion.py`.
+  if (oc && precioVenta > 0 && precio > precioVenta) {
     errores.push(
-      `La tarifa por spot ($${precio.toLocaleString("es-MX")}) no puede exceder la tarifa de la orden de servicio ($${oc.precio_unitario.toLocaleString("es-MX")}).`
+      `La tarifa de costo ($${precio.toLocaleString("es-MX")}) no puede exceder la tarifa de venta de esta estación ($${precioVenta.toLocaleString("es-MX")}).`
     );
   }
 
@@ -630,7 +633,17 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
     // PRIMERA selección (de "Selecciona…" a una estación) no debe limpiar nada, porque
     // ahí es cuando ADR-173 precarga Producto/Duración desde la OC de origen — limpiar
     // en ese momento los borraría antes de que el usuario los viera.
-    if (estacionId) {
+    //
+    // Bug corregido (petición del usuario, 2026-12-21): en el flujo CLONADO
+    // (`clonarDesde`), `estacionId` YA llega poblado desde el montaje (ADR-210) — con la
+    // condición original (`if (estacionId)` a secas) esto se disparaba desde el PRIMER
+    // cambio de estación que hiciera el usuario, perdiendo Producto/Duración/Tarifa
+    // clonados sin que nada los volviera a llenar. Al clonar, cambiar de estación debe
+    // CONSERVARLOS: la tarifa sugerida del catálogo (`tarifaSugerida`, más arriba) ya se
+    // recalcula sola en cuanto cambia `estacionId` (sigue dependiendo de Estación+
+    // Producto+Duración) y actualiza `precioSpot` automáticamente si hay una sugerencia
+    // distinta para la estación nueva — no hace falta limpiar nada a mano aquí.
+    if (estacionId && !clonarDesde) {
       setProductoTarifa("");
       setDuracionSpot("");
       setPrecioSpot("");
@@ -648,6 +661,8 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
       duracion_spot: duracionSpot || undefined,
       precio_spot: precio,
       cantidad_spots_bonificables: bonificablesRaw,
+      precio_unitario_cliente: precioVenta,
+      cantidad_spots_bonificables_cliente: bonificablesClienteRaw,
       periodo_transmision: periodo,
       observaciones_estacion: observaciones.trim(),
       motivo_cambio_tarifa: requiereMotivoTarifa ? motivoCambioTarifa.trim() : undefined,
@@ -830,6 +845,40 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
                   </div>
                 )}
 
+                {/* Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): 2
+                    secciones separadas — Venta (lo que se le cobra al cliente) y Costo
+                    (lo que se le paga a la emisora/afiliado), cada una con su propia
+                    tarifa y sus propios spots bonificables. */}
+                <div className="form-card-title" style={{ marginTop: 14, fontSize: 13 }}>
+                  Venta (cliente)
+                </div>
+                <div className="r2">
+                  <div>
+                    <div className="fl fl-required">Tarifa venta (MXN)</div>
+                    <MoneyInput
+                      style={{ maxWidth: 200 }}
+                      value={precioUnitarioCliente}
+                      onChange={setPrecioUnitarioCliente}
+                    />
+                  </div>
+                  <div>
+                    <div className="fl">Spots bonificables al cliente</div>
+                    <input
+                      className="fi"
+                      style={{ maxWidth: 200, fontFamily: "var(--mono)" }}
+                      inputMode="numeric"
+                      value={spotsBonificablesCliente}
+                      onChange={(e) => setSpotsBonificablesCliente(e.target.value.replace(/\D/g, ""))}
+                    />
+                    {bonificablesClienteExcede && (
+                      <div className="fe">No puede exceder los spots asignados de esta OI.</div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="form-card-title" style={{ marginTop: 14, fontSize: 13 }}>
+                  Costo (emisora)
+                </div>
                 <div className="r2" style={{ marginTop: 10 }}>
                   <div>
                     {/* ADR-169 (petición del usuario): basta con elegir el Producto —
@@ -920,11 +969,10 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
                 <div className="form-card">
                   <div className="form-card-title fl-required">Material a Transmitir</div>
                   <div className="form-card-sub">
-                    Elige uno o más audios (mp3/wav/ogg, máx. 15 MB) — se suben de inmediato. Cada spot de un
-                    día recibe su material por este mismo orden de captura (spot 1 → #1, spot 2 → #2…,
-                    repitiendo si hay menos materiales que spots); editable por fecha desde "Material a
-                    Transmitir" en la tabla de abajo. Es obligatorio: se necesita al menos un material subido
-                    para habilitar el calendario.
+                    Elige uno o más audios (mp3/wav/ogg, máx. 15 MB) — se suben de inmediato. Todo spot nace
+                    con el #1 (el primero que subas) por default; cámbialo por spot/día desde "Material a
+                    Transmitir" en la tabla de abajo si necesitas otro. Es obligatorio: se necesita al menos un
+                    material subido para habilitar el calendario.
                   </div>
                   {cargandoAudiosClon && (
                     <div className="fv muted" style={{ fontSize: 12, marginBottom: 8 }}>
@@ -1004,10 +1052,22 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
         <div>
           {oc && (
             <>
-              {balance && <SpotBalanceBar balance={balance} />}
               <div className="info-panel">
-                <div className="info-panel-title">Cálculos en vivo</div>
-                <div className="fl">Spots en esta OI</div>
+                <div className="info-panel-title">Cálculos Venta</div>
+                <div className="fl">Spots</div>
+                <div className="fv mono">{totalEstaOI}</div>
+                <div className="fl">Spots bonificables al cliente</div>
+                <div className="fv mono" style={{ color: "var(--red-text)" }}>{bonificablesClienteRaw}</div>
+                <div className="fl">Spots facturables</div>
+                <div className="fv mono">{spotsFacturablesCliente}</div>
+                <div className="fl">Importe</div>
+                <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
+                  {fmtMonto(subtotalVenta)}
+                </div>
+              </div>
+              <div className="info-panel">
+                <div className="info-panel-title">Cálculos Costo</div>
+                <div className="fl">Spots</div>
                 <div className="fv mono">{totalEstaOI}</div>
                 <div className="fl">Spots bonificables del afiliado</div>
                 <div className="fv mono" style={{ color: "var(--red-text)" }}>{bonificablesRaw}</div>
@@ -1017,10 +1077,22 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
                 <div className="fv mono" style={{ fontSize: 16, fontWeight: 600 }}>
                   {fmtMonto(importe)}
                 </div>
-                <div className="fl">% participación OIR</div>
-                <div className="fv mono">{fmtPct(pctOIR)}</div>
+              </div>
+              <div className="info-panel">
+                <div className="info-panel-title">Utilidad</div>
+                <div className="fl">% de utilidad</div>
+                <div className="fv mono">{fmtPct(pctUtilidad)}</div>
                 <div className="fv muted" style={{ marginTop: -6, fontSize: 11 }}>
-                  (tarifa cliente − tarifa estación) / tarifa cliente
+                  (venta − costo) / venta
+                </div>
+                <div className="fl" style={{ marginTop: 6 }}>
+                  Monto de utilidad
+                </div>
+                <div
+                  className="fv mono"
+                  style={{ fontSize: 16, fontWeight: 600, color: montoUtilidad < 0 ? "var(--red-text)" : "var(--purple-text)" }}
+                >
+                  {fmtMonto(montoUtilidad)}
                 </div>
               </div>
               {errores.length > 0 && (

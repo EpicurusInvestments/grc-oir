@@ -50,13 +50,19 @@
  * siempre), así que "Capturar reales", el layout CSV y el backend NO cambian en nada.
  *
  * ADR-187 (petición del usuario) — ya NO hay un solo "material default" para todos los
- * días: cada SPOT recibe su propio material por POSICIÓN, en el orden en que se subieron
- * ("spot 1 → material 1, spot 2 → material 2…"), repitiendo cíclicamente si hay menos
- * materiales que spots ese día (confirmado con el usuario). Si hay MÁS materiales que
- * spots, los sobrantes simplemente no se usan ESE día (`asignarPorPosicion`, abajo). Esto
- * se resuelve aquí mismo, al generar — cada fila nueva nace con su `orden_estacion_audio_id`
- * ya puesto (ya no queda en blanco esperando un fallback). Ver `PeriodoTransmisionGrid.tsx`
- * para la columna "Material a Transmitir" (ahora un multi-select).
+ * días: cada fila nueva nace con su `orden_estacion_audio_id` ya puesto (ya no queda en
+ * blanco esperando un fallback). Ver `PeriodoTransmisionGrid.tsx` para la columna
+ * "Material a Transmitir" (multi-select EXPLÍCITO — ahí sí sigue repartiendo
+ * cíclicamente lo que el usuario elija entre varios spots, `asignarPorPosicion` abajo).
+ *
+ * **Pendientes 1812 (petición del usuario, 2026-12-27) — corrige el DEFAULT de
+ * ADR-187:** antes, el valor con el que CADA fila nacía (antes de que el usuario tocara
+ * nada) repartía los materiales por posición del spot dentro del día ("spot 1 →
+ * material 1, spot 2 → material 2…", cíclico). Probado en vivo, el usuario pidió lo
+ * contrario: toda fila nueva nace con el PRIMER material (#1, `orden=0`) por default, sin
+ * importar su posición ni cuántos materiales haya — el reparto cíclico entre varios
+ * materiales queda reservado para cuando el usuario los elige a propósito desde el
+ * multi-select de la grid (`aplicarSeleccionMateriales`/`actualizarRango`, sin cambios).
  *
  * ADR-188 (petición del usuario) — el calendario YA NO bloquea elegir una fecha que ya
  * tiene filas: antes, una fecha con registros salía deshabilitada en el DayPicker y
@@ -220,9 +226,17 @@ export function CalendarioPeriodoTransmision({
     if (rangoInvalido || spots <= 0) return;
     const fechas = fechasElegidas.map(formatoFechaLocal).sort();
     const rangos = repartirHoras(horaInicio, horaFin, spots);
-    // ADR-187: cada fecha reparte sus propios materiales por posición, empezando de
-    // nuevo en cada una (spot 1 de CADA fecha → material 1, etc.).
-    const idsAudio = asignarPorPosicion((audios ?? []).map((a) => a.id), spots);
+    // Pendientes 1812 (petición del usuario, 2026-12-27): ADR-187 repartía los
+    // materiales por POSICIÓN del spot ("spot 1 → material 1, spot 2 → material 2…,
+    // repitiendo") — el usuario probó ese comportamiento en vivo y pidió lo contrario:
+    // TODOS los spots nacen con el primer material (#1, `orden=0`) por default, sin
+    // importar su posición ni cuántos materiales haya subidos; el usuario cambia a mano
+    // los spots que sí deban llevar otro material desde el multi-select de la grid (esa
+    // selección EXPLÍCITA sigue repartiéndose cíclica entre lo que el usuario elija —
+    // `aplicarSeleccionMateriales`/`actualizarRango` en `PeriodoTransmisionGrid.tsx` no
+    // cambian, solo el valor por default al generar).
+    const primerAudioId = audios?.[0]?.id ?? null;
+    const idsAudio: (string | null)[] = Array.from({ length: spots }, () => primerAudioId);
     // ADR-188: una fecha puede repetirse (ya tener filas) — sus horarios nuevos no deben
     // chocar con los `hora_inicio` ya ocupados de esa misma fecha (mismo criterio que
     // "+ Agregar día", ADR-134): se corren +1 minuto hasta encontrar uno libre.

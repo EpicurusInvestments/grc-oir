@@ -1,0 +1,223 @@
+{
+  "info": {
+    "name": "EGRID Mock Server (ADR-302 + VM, petición del usuario 2026-12-09)",
+    "description": "Colección para CREAR UN MOCK SERVER en Postman (no para correr manualmente): cada request trae una respuesta de ejemplo guardada, que Postman sirve cuando nuestro propio backend (adapter_real.py) le pega por HTTP de verdad al dar clic en \"Timbrar\" en la pantalla, o cuando corre un job del scheduler.\n\nCómo crear el Mock Server:\n1. Importa esta colección en Postman (preferible la app de escritorio).\n2. Clic derecho sobre la colección → \"Mock collection\" (o el ícono de engranaje → \"Create a mock server\").\n3. Postman te da una URL pública tipo https://xxxxxxxx.mock.pstmn.io — esa es la que configuras en el backend (ver más abajo), NO localhost.\n4. En el backend (.env o variables de entorno del proceso):\n     EGRID_MODO=real\n     EGRID_TOKEN=token-de-prueba-cualquier-cosa\n     EGRID_BASE_URL_FACTURACION=<la URL del Mock Server>\n     EGRID_BASE_URL_CANCELACION=<la MISMA URL del Mock Server>\n   (los 2 hosts reales son distintos — apiqa.egridhub.com vs api.egridhub.com — pero el Mock Server de Postman no distingue host, solo método+ruta, así que apuntar ambas variables al mismo Mock Server funciona sin problema).\n5. Reinicia el backend para que tome el cambio.\n\nOrden sugerido de prueba (petición del usuario, 2026-12-09): primero las 3 operaciones NO destructivas (sending, searching, Recepción de documentos/VM) — ninguna necesita tocar nada manualmente en Postman, cada una tiene UNA sola respuesta guardada. Cancelación (items 4 y 5) se deja para el final: SÍ necesita un paso manual entre la 1a y 2a corrida del job de cancelación (ver nota en esos items), porque el Mock Server de Postman sirve siempre la MISMA respuesta guardada por endpoint — no sabe por sí solo \"la 1a vez contesta A, la 2a contesta B\" como sí lo hacía nuestro mock interno de Python.\n\nIMPORTANTE — hallazgo de esta sesión (2026-12-09): el endpoint \"Recepción de documentos CFDI\" (ApiGetDataVM/api/GetInfo) está documentado por EGRID para consultar por RANGO DE FECHAS y trae campos de 'proveedor' (rfcProveedor, ordenCompra) — pinta para el módulo de Facturas de proveedor, no para recuperar el CFDI que NOSOTROS mandamos a timbrar. Se usa aquí adaptado (mandando 'uuid' en vez de fechas) SOLO para fines de prueba, mientras se confirma con EGRID si el contrato real también funciona así.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "url", "value": "https://apiqa.egridhub.com" }
+  ],
+  "auth": { "type": "noauth" },
+  "item": [
+    {
+      "name": "1. Envío de Facturas (sending/SendFileDB)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Authorization", "value": "Bearer token-de-prueba" }],
+        "body": {
+          "mode": "formdata",
+          "formdata": [{ "key": "file", "type": "file", "src": [] }]
+        },
+        "url": {
+          "raw": "{{url}}/sending/api/SendFileDB",
+          "host": ["{{url}}"],
+          "path": ["sending", "api", "SendFileDB"]
+        }
+      },
+      "response": [
+        {
+          "name": "200 — Aceptado",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer token-de-prueba" }],
+            "body": { "mode": "formdata", "formdata": [{ "key": "file", "type": "file", "src": [] }] },
+            "url": { "raw": "{{url}}/sending/api/SendFileDB", "host": ["{{url}}"], "path": ["sending", "api", "SendFileDB"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"estatus\": \"OK\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "2. Consulta de Facturas (searching/GetInfoCFDI)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer token-de-prueba" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"folioInterno\": \"FSOIR-99\",\n  \"rfcEmisor\": \"OTE900101AB1\"\n}"
+        },
+        "url": {
+          "raw": "{{url}}/searching/api/GetInfoCFDI",
+          "host": ["{{url}}"],
+          "path": ["searching", "api", "GetInfoCFDI"]
+        }
+      },
+      "response": [
+        {
+          "name": "200 — Encontrado (OK)",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"folioInterno\": \"FSOIR-99\",\n  \"rfcEmisor\": \"OTE900101AB1\"\n}" },
+            "url": { "raw": "{{url}}/searching/api/GetInfoCFDI", "host": ["{{url}}"], "path": ["searching", "api", "GetInfoCFDI"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"rfcReceptor\": \"ANU900101AB1\",\n  \"estatus\": \"OK\",\n  \"msgError\": \"\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "3. Recepcion de documentos CFDI (VM, adaptado por UUID)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer token-de-prueba" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"ObtenerPDF\": \"true\",\n  \"ObtenerXML\": \"true\"\n}"
+        },
+        "url": {
+          "raw": "{{url}}/ApiGetDataVM/api/GetInfo",
+          "host": ["{{url}}"],
+          "path": ["ApiGetDataVM", "api", "GetInfo"]
+        },
+        "description": "Adaptado (petición del usuario, 2026-12-09): el cuerpo documentado por EGRID es FechaDe/FechaHasta; aquí se manda 'uuid' en su lugar, solo para pruebas, mientras se confirma el contrato real con EGRID."
+      },
+      "response": [
+        {
+          "name": "200 — Documento encontrado, con XML y PDF",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"ObtenerPDF\": \"true\",\n  \"ObtenerXML\": \"true\"\n}" },
+            "url": { "raw": "{{url}}/ApiGetDataVM/api/GetInfo", "host": ["{{url}}"], "path": ["ApiGetDataVM", "api", "GetInfo"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"serie\": \"FSOIR\",\n  \"folio\": \"99\",\n  \"rfcProveedor\": \"OTE900101AB1\",\n  \"razonSocialProveedor\": \"RADIO MEXICO SA DE CV\",\n  \"total\": \"1160.00\",\n  \"ordenCompra\": \"\",\n  \"tipoDoc\": \"FACTURA\",\n  \"estatus\": \"Documento Valido\",\n  \"msgError\": \"\",\n  \"xmlBase64\": \"PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCEtLSBDRkRJIGRlIEVKRU1QTE8gcGFyYSBlbCBNb2NrIFNlcnZlciBkZSBQb3N0bWFuIChFR1JJRCwgQURSLTMwMikgLSBzaW4gdmFsb3IgZmlzY2FsLiAtLT4KPGNmZGk6Q29tcHJvYmFudGUgeG1sbnM6Y2ZkaT0iaHR0cDovL3d3dy5zYXQuZ29iLm14L2NmZC80IgogICAgVmVyc2lvbj0iNC4wIiBTZXJpZT0iRlNPSVIiIEZvbGlvPSI5OSIgRmVjaGE9IjIwMjYtMTItMDlUMTI6MDA6MDAiCiAgICBTdWJUb3RhbD0iMTAwMC4wMCIgVG90YWw9IjExNjAuMDAiIFRpcG9EZUNvbXByb2JhbnRlPSJJIiBNZXRvZG9QYWdvPSJQVUUiCiAgICBGb3JtYVBhZ289Ijk5IiBMdWdhckV4cGVkaWNpb249IjA2NjAwIgogICAgU2VsbG89IkVKRU1QTE9fTU9DS19QT1NUTUFOPT0iIE5vQ2VydGlmaWNhZG89IjAwMDAwMDAwMDAwMDAwMDAwMDAwIgogICAgQ2VydGlmaWNhZG89IkVKRU1QTE9fTU9DS19QT1NUTUFOPT0iPgogIDxjZmRpOkVtaXNvciBSZmM9Ik9URTkwMDEwMUFCMSIgTm9tYnJlPSJSQURJTyBNRVhJQ08gU0EgREUgQ1YiIFJlZ2ltZW5GaXNjYWw9IjYwMSIvPgogIDxjZmRpOlJlY2VwdG9yIFJmYz0iQU5VOTAwMTAxQUIxIiBOb21icmU9IkFOVU5DSUFOVEUgREUgUFJVRUJBIiBEb21pY2lsaW9GaXNjYWxSZWNlcHRvcj0iMDY2MDAiIFJlZ2ltZW5GaXNjYWxSZWNlcHRvcj0iNjAxIiBVc29DRkRJPSJHMDMiLz4KICA8Y2ZkaTpDb21wbGVtZW50bz4KICAgIDx0ZmQ6VGltYnJlRmlzY2FsRGlnaXRhbCB4bWxuczp0ZmQ9Imh0dHA6Ly93d3cuc2F0LmdvYi5teC9UaW1icmVGaXNjYWxEaWdpdGFsIgogICAgICAgIFZlcnNpb249IjEuMSIgVVVJRD0iOUM4RDMzQzktRkY3Mi00QzM2LThFQTYtMTVGNTFGOTdGMDAwIgogICAgICAgIEZlY2hhVGltYnJhZG89IjIwMjYtMTItMDlUMTI6MDA6MDUiIFJmY1Byb3ZDZXJ0aWY9IkVHUjAxMDEwMVhYMSIKICAgICAgICBTZWxsb0NGRD0iRUpFTVBMT19NT0NLX1BPU1RNQU49PSIgTm9DZXJ0aWZpY2Fkb1NBVD0iMDAwMDAwMDAwMDAwMDAwMDAwMDAiCiAgICAgICAgU2VsbG9TQVQ9IkVKRU1QTE9fTU9DS19QT1NUTUFOPT0iLz4KICA8L2NmZGk6Q29tcGxlbWVudG8+CjwvY2ZkaTpDb21wcm9iYW50ZT4K\",\n  \"pdfBase64\": \"JVBERi0xLjQKJeLjz9MKMSAwIG9iajw8L1R5cGUvQ2F0YWxvZy9QYWdlcyAyIDAgUj4+ZW5kb2JqCjIgMCBvYmo8PC9UeXBlL1BhZ2VzL0tpZHNbMyAwIFJdL0NvdW50IDE+PmVuZG9iagozIDAgb2JqPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9NZWRpYUJveFswIDAgMjAwIDEwMF0+PmVuZG9iagp0cmFpbGVyPDwvUm9vdCAxIDAgUj4+CiUlRU9G\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "4. Cancelar CFDI (canceling/CancelarCFDI)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer token-de-prueba" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}"
+        },
+        "url": {
+          "raw": "{{url}}/canceling/api/CancelarCFDI",
+          "host": ["{{url}}"],
+          "path": ["canceling", "api", "CancelarCFDI"]
+        },
+        "description": "Para probar la cancelación completa (al final, según lo acordado): deja esta respuesta activa en la 1a corrida (211 - en proceso); luego, en Postman, marca la respuesta '202' como la activa (botón '...' junto a la respuesta → 'Set as example' o selecciónala y guarda) antes de volver a correr el job, para simular que EGRID ya confirmó."
+      },
+      "response": [
+        {
+          "name": "211 — Enviado a cancelar (en proceso)",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}" },
+            "url": { "raw": "{{url}}/canceling/api/CancelarCFDI", "host": ["{{url}}"], "path": ["canceling", "api", "CancelarCFDI"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"clave\": \"211\",\n  \"descripcion\": \"Comprobante enviado a cancelar exitosamente.\",\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\"\n}"
+        },
+        {
+          "name": "202 — Previamente cancelado",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}" },
+            "url": { "raw": "{{url}}/canceling/api/CancelarCFDI", "host": ["{{url}}"], "path": ["canceling", "api", "CancelarCFDI"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"clave\": \"202\",\n  \"descripcion\": \"Comprobante cancelado previamente.\",\n  \"uuid\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\"\n}"
+        }
+      ]
+    },
+    {
+      "name": "5. Obtener Estatus de cancelacion (canceling/ObtenerEstatus)",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer token-de-prueba" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}"
+        },
+        "url": {
+          "raw": "{{url}}/canceling/api/ObtenerEstatus",
+          "host": ["{{url}}"],
+          "path": ["canceling", "api", "ObtenerEstatus"]
+        },
+        "description": "Mismo truco que el endpoint 4: deja 'En proceso' activa para la 1a corrida del job `consultar_estatus_cancelacion`, cambia a 'Cancelado' antes de la 2a."
+      },
+      "response": [
+        {
+          "name": "Vigente — En proceso",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}" },
+            "url": { "raw": "{{url}}/canceling/api/ObtenerEstatus", "host": ["{{url}}"], "path": ["canceling", "api", "ObtenerEstatus"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"codigoEstatusSAT\": \"S - Comprobante obtenido satisfactoriamente.\",\n  \"esCancelableSAT\": \"Cancelable sin aceptación\",\n  \"estadoSAT\": \"Vigente\",\n  \"estatusCancelacionSAT\": \"En proceso\",\n  \"validacionEfosSAT\": \"200\"\n}"
+        },
+        {
+          "name": "Cancelado",
+          "originalRequest": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"RFC_Emisor\": \"OTE900101AB1\",\n  \"RFC_Receptor\": \"ANU900101AB1\",\n  \"Total_CFDI\": \"1160.00\",\n  \"UUID\": \"9C8D33C9-FF72-4C36-8EA6-15F51F97F000\",\n  \"UUID_NEW\": \"\",\n  \"TIPO_DE_CANCELACION\": \"02\"\n}" },
+            "url": { "raw": "{{url}}/canceling/api/ObtenerEstatus", "host": ["{{url}}"], "path": ["canceling", "api", "ObtenerEstatus"] }
+          },
+          "status": "OK",
+          "code": 200,
+          "_postman_previewlanguage": "json",
+          "header": [{ "key": "Content-Type", "value": "application/json" }],
+          "cookie": [],
+          "body": "{\n  \"codigoEstatusSAT\": \"S - Comprobante obtenido satisfactoriamente.\",\n  \"esCancelableSAT\": \"No Cancelable\",\n  \"estadoSAT\": \"Cancelado\",\n  \"estatusCancelacionSAT\": null,\n  \"validacionEfosSAT\": \"200\"\n}"
+        }
+      ]
+    }
+  ]
+}

@@ -5,7 +5,7 @@
 
 import { FieldTag } from "@/shared/ui";
 
-import { FROZEN_STATES } from "../constants";
+import { FROZEN_STATES, IVA_RATE } from "../constants";
 import { fmtMonto, fmtPct } from "../format";
 import { findAgencia, findVendedor } from "../state/catalogosCache";
 import { esComisionOverride } from "../state/selectors";
@@ -15,6 +15,9 @@ interface FilaComision {
   etiqueta: string;
   snap: number | null;
   defaultCatalogo: number;
+  /** S/IVA — `OrdenCliente.total (C/IVA) * % snap / 100`, igual que
+   *  `_calcular_comision` del backend (`factura_vendedor.py`/`factura_agencia.py`): la
+   *  comisión misma todavía no lleva su propio IVA aquí, se le agrega al facturarla. */
   monto: number | null;
 }
 
@@ -76,7 +79,8 @@ export function CommissionSnapshotBlock({ oc, total }: { oc: OrdenCliente; total
               <th style={{ textAlign: "left", padding: "2px 0", fontWeight: 600 }}>Beneficiario</th>
               <th style={{ textAlign: "right", padding: "2px 0", fontWeight: 600 }}>% Snap</th>
               <th style={{ textAlign: "right", padding: "2px 0", fontWeight: 600 }}>Default cat.</th>
-              <th style={{ textAlign: "right", padding: "2px 0", fontWeight: 600 }}>Monto</th>
+              <th style={{ textAlign: "right", padding: "2px 0", fontWeight: 600 }}>Monto S/IVA</th>
+              <th style={{ textAlign: "right", padding: "2px 0", fontWeight: 600 }}>Monto con IVA</th>
             </tr>
           </thead>
           <tbody>
@@ -103,6 +107,9 @@ export function CommissionSnapshotBlock({ oc, total }: { oc: OrdenCliente; total
                   <td style={{ padding: "3px 0", textAlign: "right", fontFamily: "var(--mono)", color: "var(--purple-text)" }}>
                     {f.monto != null ? fmtMonto(f.monto) : "—"}
                   </td>
+                  <td style={{ padding: "3px 0", textAlign: "right", fontFamily: "var(--mono)", color: "var(--purple-text)" }}>
+                    {f.monto != null ? fmtMonto(f.monto * (1 + IVA_RATE)) : "—"}
+                  </td>
                 </tr>
               );
             })}
@@ -112,6 +119,9 @@ export function CommissionSnapshotBlock({ oc, total }: { oc: OrdenCliente; total
               </td>
               <td style={{ padding: "5px 0", textAlign: "right", fontFamily: "var(--mono)", fontWeight: 700, color: "var(--purple-text)" }}>
                 {fmtMonto(filas.reduce((suma, f) => suma + (f.monto ?? 0), 0))}
+              </td>
+              <td style={{ padding: "5px 0", textAlign: "right", fontFamily: "var(--mono)", fontWeight: 700, color: "var(--purple-text)" }}>
+                {fmtMonto(filas.reduce((suma, f) => suma + (f.monto ?? 0), 0) * (1 + IVA_RATE))}
               </td>
             </tr>
           </tbody>

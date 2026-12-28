@@ -31,6 +31,26 @@ from app.tests._demo import (
 
 
 @pytest.fixture(autouse=True)
+def _reset_egrid_mock():  # type: ignore[no-untyped-def]
+    """`TimbradoExportEgridMock` simula el estatus asíncrono de EGRID con 2 dict a
+    nivel de MÓDULO, respaldados en un archivo (ver su docstring: el archivo existe
+    para que el estado sobreviva entre invocaciones SEPARADAS del CLI de jobs — un
+    bug real, detectado al correr `python -m app.jobs.run` de verdad en vez de solo
+    bajo pytest: cada corrida es un proceso nuevo, y sin el archivo la cancelación
+    nunca avanzaba de "en proceso" a "cancelado"). Varias pruebas reutilizan el MISMO
+    `folio_fiscal_sat` fijo (p.ej. "A1B2C3D4-..." en los fixtures de F2) — sin este
+    reset (memoria Y archivo), una prueba anterior que ya canceló ese folio deja al
+    mock pensando que "ya se había pedido", y la siguiente prueba recibe la clave 202
+    en vez de la 211 (bug real, detectado al correr la suite completa: dependía del
+    orden de las pruebas)."""
+    from app.integrations.egrid import adapter_mock
+
+    adapter_mock._resetear_estado()
+    yield
+    adapter_mock._resetear_estado()
+
+
+@pytest.fixture(autouse=True)
 def _auth_por_headers(monkeypatch):  # type: ignore[no-untyped-def]
     """Proveedor de autenticación por defecto en las pruebas: `dev_headers`.
 
@@ -42,6 +62,15 @@ def _auth_por_headers(monkeypatch):  # type: ignore[no-untyped-def]
     """
     monkeypatch.setattr(config.settings, "auth_provider", "dev_headers")
     monkeypatch.setattr(config.settings, "app_env", "development")
+    # Bug real (detectado al probar manualmente vía Postman Mock Server, 2026-12-09):
+    # `Settings` lee el `.env` real del repo, y alguien pudo haber dejado
+    # `EGRID_MODO=real` ahí para probar el adaptador real a mano. Sin este override,
+    # la suite completa saldría por RED DE VERDAD en cada prueba de EGRID — lento, y
+    # con resultados falsos, porque un Mock Server externo no reproduce el estado
+    # "1a vez en proceso, 2a vez confirmado" que varias pruebas dan por hecho (eso sí
+    # lo simula `TimbradoExportEgridMock`). Las pruebas de EGRID NUNCA deben depender
+    # de lo que haya en el `.env` de la máquina de quien las corre.
+    monkeypatch.setattr(config.settings, "egrid_modo", "mock")
 
 
 @pytest.fixture

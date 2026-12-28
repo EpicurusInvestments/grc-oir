@@ -743,83 +743,22 @@ describe("Congelamiento (FROZEN_STATES) — 1.5", () => {
     expect(fieldByLabelText<HTMLInputElement>(container, "% comisión agencia").disabled).toBe(true);
   });
 
-  it("fix: una OC congelada deshabilita el RESTO del formulario también, no solo las comisiones (antes 'Total de spots' quedaba editable)", () => {
+  it("fix: una OC congelada deshabilita el RESTO del formulario también, no solo las comisiones", () => {
     const { container } = renderForm({ isEdit: true, estatusActual: "orden_cerrada" });
-    expect(fieldByLabelText<HTMLInputElement>(container, "Total de spots").disabled).toBe(true);
     expect(fieldByLabelText<HTMLInputElement>(container, "No. de orden del cliente").disabled).toBe(true);
     expect(fieldByLabelText<HTMLInputElement>(container, "Anunciante").disabled).toBe(true);
   });
 });
 
-describe("Aviso de tarifa cuando la OC ya tiene OE creadas", () => {
-  it("con OE ya creadas, avisa que las existentes quedan con la tarifa anterior", () => {
-    renderForm({ isEdit: true, estatusActual: "orden_interna", defaultValues: makeOCInput(), oeCount: 2 });
-    expect(
-      screen.getByText(/Esta orden ya tiene 2 Órdenes de Transmisión creadas con la tarifa anterior/),
-    ).toBeInTheDocument();
-  });
+// Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita el
+// describe "Aviso de tarifa cuando la OC ya tiene OE creadas" — la tarifa ya no se
+// captura/edita en este formulario (prop `oeCount` eliminada de `OrdenClienteForm`).
 
-  it("con una sola OE, usa singular en vez de '1 órdenes'", () => {
-    renderForm({ isEdit: true, estatusActual: "orden_interna", defaultValues: makeOCInput(), oeCount: 1 });
-    expect(
-      screen.getByText(/Esta orden ya tiene 1 Orden de Transmisión creada con la tarifa anterior/),
-    ).toBeInTheDocument();
-  });
-
-  it("sin OE creadas, no muestra ningún aviso", () => {
-    renderForm({ isEdit: true, estatusActual: "orden_interna", defaultValues: makeOCInput(), oeCount: 0 });
-    expect(screen.queryByText(/tarifa anterior/)).toBeNull();
-  });
-
-  it("al crear (no editar) tampoco muestra el aviso, aunque venga un oeCount", () => {
-    renderForm({ oeCount: 3 });
-    expect(screen.queryByText(/tarifa anterior/)).toBeNull();
-  });
-
-  it("con la OC congelada, no muestra el aviso: el formulario ya es de solo lectura", () => {
-    renderForm({ isEdit: true, estatusActual: "orden_cerrada", defaultValues: makeOCInput(), oeCount: 2 });
-    expect(screen.queryByText(/tarifa anterior/)).toBeNull();
-  });
-});
-
-describe("Spots bonificables (ADR-067)", () => {
-  it("calcula el desglose facturable en vivo: 25 spots a $1,000, 10 bonificables → 15 facturables", () => {
-    const { container } = renderForm();
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Total de spots"), { target: { value: "25" } });
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables"), { target: { value: "10" } });
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Precio unitario (MXN, por spot)"), {
-      target: { value: "1000" },
-    });
-
-    // Las 5 tarjetas del bloque "Calculado": subtotal bruto, bonificables, facturable, IVA, total.
-    expect(screen.getAllByText("$25,000.00").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("$10,000.00").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("$15,000.00").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("$2,400.00").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("$17,400.00").length).toBeGreaterThan(0);
-  });
-
-  it("sin capturar spots bonificables, el desglose facturable coincide con el subtotal bruto (default 0)", () => {
-    const { container } = renderForm();
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Total de spots"), { target: { value: "100" } });
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Precio unitario (MXN, por spot)"), {
-      target: { value: "1000" },
-    });
-
-    expect(screen.getAllByText("$100,000.00").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("$0.00").length).toBeGreaterThan(0);
-  });
-
-  it("rechaza spots bonificables mayores al total de spots y no llama a onGuardar", async () => {
-    const { container, onGuardar } = renderForm();
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Total de spots"), { target: { value: "10" } });
-    fireEvent.change(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables"), { target: { value: "11" } });
-    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
-
-    expect(await screen.findByText("No puede exceder el total de spots.")).toBeInTheDocument();
-    expect(onGuardar).not.toHaveBeenCalled();
-  });
-});
+// Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita el
+// describe "Spots bonificables (ADR-067)" — "Total de spots"/"Spots bonificables"/
+// "Precio unitario" ya no se capturan en este formulario (ahora viven en
+// `OrdenEstacionForm.tsx`, por estación; ver sus propias pruebas de bonificables de
+// venta/costo).
 
 describe("Validación: fecha de inicio de campaña no puede ser pasada", () => {
   it("al crear, una fecha de inicio pasada muestra error y no llama a onGuardar", async () => {
@@ -1010,31 +949,14 @@ describe("Producto/Duración desde el catálogo Producto Duración — ADR-167/1
     expect(fieldByLabelText<HTMLSelectElement>(container, "Duración").value).toBe("");
   });
 
-  it("ADR-168: sin elegir Producto, Total de spots/Spots bonificables/Precio unitario quedan deshabilitados y no se puede guardar", async () => {
+  it("ADR-168: sin elegir Producto, no se puede guardar", async () => {
     const { container, onGuardar } = renderForm({ defaultValues: { ...makeOCInput(), producto_tarifa: null } });
     await waitFor(() =>
       expect(within(fieldByLabelText<HTMLSelectElement>(container, "Producto Catálogo")).getByText("Spot")).toBeInTheDocument(),
     );
 
-    expect(fieldByLabelText<HTMLInputElement>(container, "Total de spots")).toBeDisabled();
-    expect(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables")).toBeDisabled();
-    expect(fieldByLabelText<HTMLInputElement>(container, "Precio unitario")).toBeDisabled();
-
     fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
     expect(await screen.findByText("Selecciona un producto.")).toBeInTheDocument();
     expect(onGuardar).not.toHaveBeenCalled();
-  });
-
-  it("ADR-168: al elegir un producto, Total de spots/Spots bonificables/Precio unitario se habilitan", async () => {
-    const { container } = renderForm({ defaultValues: { ...makeOCInput(), producto_tarifa: null } });
-    await waitFor(() =>
-      expect(within(fieldByLabelText<HTMLSelectElement>(container, "Producto Catálogo")).getByText("Spot")).toBeInTheDocument(),
-    );
-
-    fireEvent.change(fieldByLabelText<HTMLSelectElement>(container, "Producto Catálogo"), { target: { value: "Spot" } });
-
-    expect(fieldByLabelText<HTMLInputElement>(container, "Total de spots")).toBeEnabled();
-    expect(fieldByLabelText<HTMLInputElement>(container, "Spots bonificables")).toBeEnabled();
-    expect(fieldByLabelText<HTMLInputElement>(container, "Precio unitario")).toBeEnabled();
   });
 });

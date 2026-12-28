@@ -4,19 +4,17 @@
  * cada pantalla.
  */
 
-import { IVA_RATE } from "../constants";
 import { fmtFecha } from "../format";
 import { findAnunciante } from "./catalogosCache";
 import type { Incidencia, OrdenCliente, OrdenEstacion, PeriodoTransmisionRow, VerificacionDerivada, VerificacionDiaRow } from "../types";
 
 export interface TotalesOC {
-  /** = spotsFacturables × precio_unitario. Es el valor que persiste el backend en
-   *  `OrdenCliente.subtotal` (ADR-067: ya no es total_spots × precio_unitario). */
+  /** Rollup de `OrdenEstacion.subtotal_venta` (backend, `recalcular_rollup_oc`). */
   subtotal: number;
-  /** = cantidad_spots_bonificables × precio_unitario (persiste en `subtotal_spots_bonificables`). */
+  /** Rollup de `OrdenEstacion.subtotal_venta` de los bonificables al cliente. */
   subtotalBonificables: number;
-  /** = subtotal + subtotalBonificables = total_spots × precio_unitario. Solo informativo
-   *  (no se persiste): el desglose "antes de bonificar" que pide la pantalla. */
+  /** = subtotal + subtotalBonificables. Solo informativo (no se persiste): el desglose
+   *  "antes de bonificar" que pide la pantalla. */
   subtotalBruto: number;
   /** = total_spots − cantidad_spots_bonificables. */
   spotsFacturables: number;
@@ -24,24 +22,23 @@ export interface TotalesOC {
   total: number;
 }
 
-/** spotsFacturables = total_spots − cantidad_spots_bonificables; subtotal = spotsFacturables ×
- * precio_unitario; iva = subtotal × IVA_RATE; total = subtotal + iva (ADR-067: el IVA y el
- * total se calculan sobre lo FACTURABLE, no sobre el total de spots). SIEMPRE derivado —
- * nunca se persiste ni se captura a mano. */
+/** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `OrdenCliente` ya
+ * no captura tarifa/spots — `subtotal`/`iva`/`total`/`subtotal_spots_bonificables` son un
+ * ROLLUP que calcula y persiste el backend (`recalcular_rollup_oc`) sumando las
+ * `OrdenEstacion` no canceladas. Esta función SOLO lee esos valores tal cual — ya no
+ * recalcula nada a partir de `precio_unitario` (congelado en 0, ver types.ts). */
 export function totalesOC(oc: OrdenCliente): TotalesOC {
-  const precio = oc.precio_unitario || 0;
-  const bonificables = Math.min(oc.cantidad_spots_bonificables || 0, oc.total_spots || 0);
-  const spotsFacturables = (oc.total_spots || 0) - bonificables;
-  const subtotalBonificables = bonificables * precio;
-  const subtotal = spotsFacturables * precio;
-  const iva = subtotal * IVA_RATE;
+  const subtotal = oc.subtotal || 0;
+  const subtotalBonificables = oc.subtotal_spots_bonificables || 0;
+  const iva = oc.iva || 0;
+  const spotsFacturables = Math.max((oc.total_spots || 0) - (oc.cantidad_spots_bonificables || 0), 0);
   return {
     subtotal,
     subtotalBonificables,
     subtotalBruto: subtotal + subtotalBonificables,
     spotsFacturables,
     iva,
-    total: subtotal + iva,
+    total: oc.total || 0,
   };
 }
 
@@ -60,6 +57,67 @@ export function oiSpotsFacturables(oe: OrdenEstacion): number {
 
 export function oiImporte(oe: OrdenEstacion): number {
   return oiSpotsFacturables(oe) * (oe.precio_spot || 0);
+}
+
+/** = oiTotalSpots − cantidad_spots_bonificables_cliente. Lado VENTA (ver `oiSpotsFacturables`
+ * para el lado COSTO) — Tarifa de Cliente por Estación, petición del usuario 2026-12-21. */
+export function oiSpotsFacturablesCliente(oe: OrdenEstacion): number {
+  return Math.max(oiTotalSpots(oe) - (oe.cantidad_spots_bonificables_cliente || 0), 0);
+}
+
+export interface UtilidadOE {
+  /** = subtotal_venta − importe_estacion (ambos SIN IVA: el IVA es un pass-through, no
+   *  utilidad). */
+  montoUtilidad: number;
+  /** = montoUtilidad / subtotal_venta. `0` si subtotal_venta es 0 (nada que dividir). */
+  pctUtilidad: number;
+}
+
+export function utilidadOE(oe: OrdenEstacion): UtilidadOE {
+  const venta = oe.subtotal_venta || 0;
+  const costo = oiImporte(oe);
+  const montoUtilidad = venta - costo;
+  return { montoUtilidad, pctUtilidad: venta > 0 ? montoUtilidad / venta : 0 };
+}
+
+export interface TotalesPorEstacionRow {
+  oe: OrdenEstacion;
+  totalSpots: number;
+  spotsBonificables: number;
+  spotsFacturables: number;
+  precioUnitario: number;
+  totalSinIva: number;
+  totalConIva: number;
+}
+
+/** Tabla "por Emisora" del panel de OrdenCliente (reemplaza la vieja "Distribución de
+ * spots por estación" + los recuadros de totales, petición del usuario 2026-12-21):
+ * una fila por OE con su propia tarifa de venta, más la fila TOTALES (suma simple; el
+ * precio unitario de esa fila no aplica — cada estación puede tener uno distinto). */
+export function totalesPorEstacion(oes: OrdenEstacion[]): {
+  filas: TotalesPorEstacionRow[];
+  totales: Omit<TotalesPorEstacionRow, "oe" | "precioUnitario">;
+} {
+  const filas = oes.map((oe) => ({
+    oe,
+    totalSpots: oiTotalSpots(oe),
+    spotsBonificables: oe.cantidad_spots_bonificables_cliente || 0,
+    spotsFacturables: oiSpotsFacturablesCliente(oe),
+    precioUnitario: oe.precio_unitario_cliente || 0,
+    totalSinIva: oe.subtotal_venta || 0,
+    totalConIva: oe.total_venta || 0,
+  }));
+  const totales = filas.reduce(
+    (acc, f) => ({
+      totalSpots: acc.totalSpots + f.totalSpots,
+      spotsBonificables: acc.spotsBonificables + f.spotsBonificables,
+      spotsFacturables: acc.spotsFacturables + f.spotsFacturables,
+      totalSinIva: acc.totalSinIva + f.totalSinIva,
+      totalConIva: acc.totalConIva + f.totalConIva,
+    }),
+    { totalSpots: 0, spotsBonificables: 0, spotsFacturables: 0, totalSinIva: 0, totalConIva: 0 },
+  );
+  return { filas, totales };
 }
 
 export function oiPrimeraFecha(oe: OrdenEstacion): string {
@@ -85,22 +143,11 @@ export function oiPeriodoTexto(oe: OrdenEstacion): string {
   return f0 === fN ? `${fmtFecha(f0)} (1 día)` : `${fmtFecha(f0)} → ${fmtFecha(fN)} (${n} días)`;
 }
 
-export interface BalanceSpotsOC {
-  totalOC: number;
-  asignados: number;
-  porAsignar: number;
-  pctAsignado: number;
-  sobreAsignado: boolean;
-}
-
-/** Balance de spots de una OC contra TODAS sus OrdenEstacion (sin importar sub-estado). */
-export function balanceSpotsOC(oc: OrdenCliente, oesDeLaOC: OrdenEstacion[]): BalanceSpotsOC {
-  const asignados = oesDeLaOC.reduce((s, oe) => s + oiTotalSpots(oe), 0);
-  const totalOC = oc.total_spots || 0;
-  const porAsignar = totalOC - asignados;
-  const pctAsignado = totalOC > 0 ? Math.min(100, (asignados / totalOC) * 100) : 0;
-  return { totalOC, asignados, porAsignar, pctAsignado, sobreAsignado: asignados > totalOC };
-}
+// Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): se quita
+// `balanceSpotsOC`/`BalanceSpotsOC` — comparaba `OrdenCliente.total_spots` como
+// presupuesto CAPTURADO de la orden completa, que ya no existe (ahora es un rollup, no
+// un tope independiente). Su único uso visual era la sección "Distribución de spots por
+// estación", retirada tanto del panel de OC como del formulario de OE.
 
 /** ¿El % capturado se aparta del default del catálogo? (mismo umbral que el prototipo). */
 export function esComisionOverride(snap: number | null | undefined, defaultCatalogo: number): boolean {

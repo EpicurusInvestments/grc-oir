@@ -69,15 +69,27 @@ export function MaterialATransmitir({
   // posición de cada spot (ADR-187), así que subir en paralelo podría dejarlos en un
   // orden distinto al que el usuario los eligió. Un archivo inválido o que falla NO
   // tumba a los demás — se acumulan los errores y se siguen subiendo el resto.
+  //
+  // Pendientes 1812 (corrige un bug real, petición del usuario con captura): cuando se
+  // eligen VARIOS archivos de un jalón (Ctrl/Shift-clic en el diálogo del sistema
+  // operativo), el `FileList` que entrega el navegador NO necesariamente respeta el
+  // orden en que se clicaron — es un orden interno del propio diálogo, distinto entre
+  // sistemas operativos y hasta entre selecciones. Se ordenan por NOMBRE (orden
+  // "natural": "Material2" antes que "Material10") antes de subir, para que el #1/#2...
+  // sea predecible y el usuario lo controle nombrando sus archivos, en vez de depender
+  // de un orden de clics que no se puede reproducir de forma confiable.
   const onElegir = async (archivos: FileList | null) => {
     setError(null);
     if (!archivos || archivos.length === 0) return;
 
+    const ordenados = Array.from(archivos).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+    );
     const errores: string[] = [];
     setSubiendo(true);
     try {
       let audiosActuales = audios;
-      for (const archivo of Array.from(archivos)) {
+      for (const archivo of ordenados) {
         // ADR-266 (petición del usuario, con captura): ya NO es lista blanca de audio —
         // acepta cualquier formato salvo ejecutables/scripts (mismo criterio que
         // "Formato de Horarios Reales"). Validación en el front (UX inmediata) — el
@@ -136,8 +148,9 @@ export function MaterialATransmitir({
     <div className="form-card">
       <div className="form-card-title">Material a Transmitir</div>
       <div className="form-card-sub">
-        Audios que se van a transmitir. Cada spot de un día recibe su material por este orden de captura
-        (spot 1 → #1, spot 2 → #2…, repitiendo si hay menos materiales que spots).
+        Audios que se van a transmitir. Todo spot nace con el #1 (el primero que subas)
+        por default — cámbialo por spot/día desde "Material a Transmitir" en la tabla de
+        abajo si necesitas otro.
       </div>
 
       {audios.length === 0 && (

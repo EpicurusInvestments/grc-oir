@@ -239,6 +239,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion=None,
         dias=[
             OrdenEstacionDiaCreate(

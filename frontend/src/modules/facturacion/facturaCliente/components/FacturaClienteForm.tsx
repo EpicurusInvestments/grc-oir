@@ -122,6 +122,17 @@ function descripcionSugerida(ordenes: OrdenPorFacturar[]): string {
     .join("\n");
 }
 
+/** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): precarga
+ *  "Observaciones adicionales" con "Por conducto de <agencia>" para cada orden que
+ *  marcó el checkbox en el Cierre — editable después (el usuario puede quitarla o
+ *  ajustarla), igual que el resto de las sugerencias de este formulario. */
+function observacionesSugeridas(ordenes: OrdenPorFacturar[]): string {
+  return ordenes
+    .filter((o) => o.facturacion_por_conducto_agencia && o.agencia)
+    .map((o) => `Por conducto de ${o.agencia}`)
+    .join("\n");
+}
+
 export function FacturaClienteForm({
   orden = null,
   // Se renombra al desestructurar: `ordenes` ya es, dentro de este componente, el combo de
@@ -166,6 +177,7 @@ export function FacturaClienteForm({
       direccion_facturacion: orden?.receptor_direccion ?? "",
       uso_cfdi: orden?.receptor_uso_cfdi_default ?? "",
       descripcion_factura: descripcionSugerida(ordenesMultiples ?? (orden ? [orden] : [])),
+      observaciones_factura: observacionesSugeridas(ordenesMultiples ?? (orden ? [orden] : [])),
       fecha_factura: hoy(),
       facturas_relacionadas_ids: [],
     },
@@ -428,6 +440,14 @@ export function FacturaClienteForm({
           placeholder="Notas que aparecen en la factura…"
           {...register("observaciones_factura")}
         />
+        {/* Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): nota
+            capturada en el Cierre (F1) — se muestra, no se edita aquí. */}
+        <div className="fl">
+          Notas a Facturación <FieldTag origin="heredado" />
+        </div>
+        <div className="fv" style={{ whiteSpace: "pre-wrap" }}>
+          {orden?.notas_facturacion || <span className="muted">— Sin notas —</span>}
+        </div>
       </div>
 
       {/* ── Montos ── */}

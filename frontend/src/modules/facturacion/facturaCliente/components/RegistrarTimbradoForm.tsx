@@ -10,10 +10,11 @@
  * marca como obligatorios, pero endurecer esa regla es una decisión de negocio aparte —
  * aquí solo se habilita la carga real (antes ni siquiera existían estos 2 campos).
  *
- * ADR-248 (petición del usuario, "NEW FEATURE"): checkbox "Facturado en sistema
- * externo" — solo IDENTIFICA la factura (p.ej. cuando en realidad se facturó en OIR),
- * el resto del flujo sigue tal cual: el monto para OIR es el que ya se calculó en este
- * sistema (`total_factura`), nunca el del folio/archivo cargado aquí.
+ * ADR-248 (petición del usuario, "NEW FEATURE"): el checkbox "Facturado en sistema
+ * externo" que vivía aquí se movió al detalle de la factura (petición del usuario,
+ * 2026-12-15) — ahora se decide ANTES de timbrar, mientras la factura sigue
+ * `preparada` (reemplaza al check "Timbrar vía EGRID" del 2026-12-13, mismo lugar),
+ * no al registrar la respuesta. Este formulario ya no lo captura.
  *
  * ADR-296 (petición del usuario, aplica igual a Factura y Nota de Crédito — ambas usan
  * este mismo componente): se despliega la SERIE del propio número de factura (el
@@ -75,9 +76,6 @@ export function RegistrarTimbradoForm({
   const [serie, setSerie] = useState("");
   const [xmlPath, setXmlPath] = useState<string | null>(null);
   const [pdfPath, setPdfPath] = useState<string | null>(null);
-  // ADR-248 (petición del usuario, "NEW FEATURE"): solo identifica la factura — el
-  // resto del flujo (el monto para OIR) sigue tal cual, viene de este sistema.
-  const [facturadoExterno, setFacturadoExterno] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // ADR-296 (petición del usuario): la serie es el prefijo del propio número de
@@ -134,7 +132,6 @@ export function RegistrarTimbradoForm({
       serie_timbrado: serie.trim() || null,
       xml_path: xmlPath,
       pdf_path: pdfPath,
-      facturado_en_sistema_externo: facturadoExterno,
     });
   };
 
@@ -213,14 +210,6 @@ export function RegistrarTimbradoForm({
                 />
               </div>
             </div>
-            <label className="check-box" style={{ marginTop: 10, marginBottom: 0 }}>
-              <input
-                type="checkbox"
-                checked={facturadoExterno}
-                onChange={(e) => setFacturadoExterno(e.target.checked)}
-              />
-              <div className="check-box-title">Facturado en sistema externo</div>
-            </label>
             {error && <div className="fe">{error}</div>}
           </div>
 

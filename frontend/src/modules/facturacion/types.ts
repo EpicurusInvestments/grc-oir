@@ -10,6 +10,11 @@ export const ESTADOS_FACTURACION = [
   "enviada_a_timbrado",
   "timbrada",
   "entregada",
+  // Timbrado real vía EGRID (petición del usuario, 2026-12-05): cancelar una factura
+  // ya timbrada deja de ser instantáneo — queda aquí hasta que el scheduler confirme
+  // con EGRID que el SAT ya la canceló (o la regresa a timbrada/entregada si la
+  // rechaza). No forma parte de `FLUJO_FACTURACION`, igual que "cancelada".
+  "pendiente_cancelado_pac",
   "cobrada",
   "cancelada",
 ] as const;
@@ -29,6 +34,7 @@ export const ESTADO_FACTURACION_LABEL: Record<EstadoFacturacion, string> = {
   enviada_a_timbrado: "Enviada a timbrado",
   timbrada: "Timbrada",
   entregada: "Entregada",
+  pendiente_cancelado_pac: "Pendiente cancelado PAC",
   cobrada: "Cobrada",
   cancelada: "Cancelada",
 };
@@ -130,7 +136,13 @@ export interface FacturaCliente {
   /** ADR-248 (petición del usuario, "NEW FEATURE"): solo IDENTIFICA que esta factura en
    *  realidad se facturó en otro sistema (p.ej. OIR) — no cambia ningún cálculo: el
    *  monto para OIR sigue siendo `total_factura` de arriba, el que ya calculó este
-   *  sistema. */
+   *  sistema.
+   *
+   *  Reutilizado (petición del usuario, 2026-12-15) como el control automático/manual
+   *  del timbrado vía EGRID (reemplaza al `timbrado_via_egrid` del 2026-12-13): editable
+   *  solo mientras `preparada`. Apagado (default) → el botón "Timbrar" manda directo a
+   *  EGRID; prendido → vuelve el flujo manual de siempre ("Archivo plano" + "Marcar
+   *  enviada a timbrado"). */
   facturado_en_sistema_externo: boolean;
   created_by: string;
   created_at: string;
@@ -142,6 +154,11 @@ export interface FacturaCliente {
   /** IDs de las facturas relacionadas (ADR-062: N:N, no columna de esta tabla). Para una
    *  Nota de Crédito, trae exactamente 1: la factura de origen. */
   facturas_relacionadas_ids: string[];
+  /** Timbrado real vía EGRID (petición del usuario, 2026-12-05): el `descripcion`/
+   *  `motivo` exacto que EGRID regresó la última vez que rechazó un envío a timbrado o
+   *  una solicitud de cancelación — `null` mientras no haya habido ningún rechazo. */
+  ultimo_error_timbrado: string | null;
+  ultimo_error_cancelacion: string | null;
 }
 
 /** Notas de Crédito (petición del usuario, con captura): `FacturaCliente` con
@@ -211,15 +228,20 @@ export interface FacturaClienteCreate {
   iva_nota_credito?: string | null;
 }
 
+/** Edición de `FacturaCliente` (`PUT /clientes/{id}`) — hoy solo se usa desde la
+ *  pantalla para el check de timbrado (petición del usuario, 2026-12-13, reusa
+ *  `facturado_en_sistema_externo` desde 2026-12-15); el backend acepta más campos
+ *  (`FacturaClienteUpdate`) que aún no tienen UI de edición propia. */
+export interface FacturaClienteUpdate {
+  facturado_en_sistema_externo?: boolean;
+}
+
 export interface TimbrarInput {
   folio_fiscal_sat: string;
   fecha_timbrado: string;
   serie_timbrado?: string | null;
   xml_path?: string | null;
   pdf_path?: string | null;
-  /** ADR-248 (petición del usuario, "NEW FEATURE"): "Facturado en sistema externo" —
-   *  solo identifica la factura, no cambia el monto ni ninguna otra parte del flujo. */
-  facturado_en_sistema_externo?: boolean;
 }
 
 // ── FacturaAfiliado ───────────────────────────────────────────────────────────
@@ -580,6 +602,12 @@ export interface OrdenPorFacturar {
   /** Sugerencia de `AGREGADOS.UsoCFDI` (el formulario la precarga, editable). Solo existe
    *  si el receptor es el Anunciante directo — la Agencia no tiene esa columna. */
   receptor_uso_cfdi_default: string | null;
+  /** Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): nota capturada
+   *  en el Cierre de F1 — se muestra en "Concepto y observaciones", no editable. */
+  notas_facturacion: string | null;
+  /** Checkbox del Cierre — si viene en `true`, el formulario precarga "Por conducto de
+   *  <agencia>" en Observaciones adicionales. */
+  facturacion_por_conducto_agencia: boolean;
 }
 
 // ── Requisición embebida (ADR-282) ──────────────────────────────────────────────

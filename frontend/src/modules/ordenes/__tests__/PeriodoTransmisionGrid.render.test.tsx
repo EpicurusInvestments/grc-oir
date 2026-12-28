@@ -139,6 +139,27 @@ describe("'+ Agregar día' — no choca con el unique constraint (ADR-134)", () 
     expect(nueva.fecha).toBe("2025-06-11");
     expect(nueva.hora_inicio).toBe("08:00");
   });
+
+  it("Pendientes 1812 (petición del usuario, 2026-12-27): con 2+ audios subidos, cada '+ Agregar día' nace con el #1, no con el que le tocaría por posición (revierte el default de ADR-187)", () => {
+    const onChange = vi.fn();
+    render(
+      <PeriodoTransmisionGrid
+        rows={[
+          makeRow({ fecha: "2025-06-10", hora_inicio: "08:00", hora_termino: "08:00", orden_estacion_audio_id: "au-1" }),
+        ]}
+        onChange={onChange}
+        rangoCampania={RANGO}
+        audios={AUDIOS}
+        onAsignarAudio={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "+ Agregar día" }));
+
+    // Antes (ADR-187) la 2a fila le hubiera tocado por posición ("au-2"); ahora también "au-1".
+    const nueva = onChange.mock.calls[0][0][1];
+    expect(nueva.orden_estacion_audio_id).toBe("au-1");
+  });
 });
 
 describe("Material a Transmitir — 1 material por spot, multi-select (ADR-187, revierte ADR-107/108)", () => {
@@ -197,6 +218,23 @@ describe("Material a Transmitir — 1 material por spot, multi-select (ADR-187, 
     expect(screen.getByText("Material a Transmitir")).toBeInTheDocument();
     expect(screen.getByText("spot-verano.mp3")).toBeInTheDocument(); // único spot → 1er material, por posición
     expect(screen.queryByText("Elige material…")).toBeNull(); // no hay multi-select editable (CheckboxMultiSelect)
+  });
+
+  it("Pendientes 1812 (petición del usuario, 2026-12-27): un día SIN orden_estacion_dia_id con 2 SPOTS (no 1) también muestra siempre el primer material, no alterna entre los 2 por posición", () => {
+    render(
+      <PeriodoTransmisionGrid
+        rows={[makeRow({ orden_estacion_dia_id: undefined, spots_diarios: 2 })]}
+        onChange={vi.fn()}
+        rangoCampania={RANGO}
+        audios={AUDIOS}
+        onAsignarAudio={vi.fn()}
+      />,
+    );
+    // Antes (ADR-187) el reparto por posición hubiera mostrado los 2 ("spot-verano.mp3,
+    // spot-invierno.mp3"); ahora el default es siempre el #1, sin importar los spots.
+    expect(screen.getByText("spot-verano.mp3")).toBeInTheDocument();
+    expect(screen.queryByText("spot-invierno.mp3")).toBeNull();
+    expect(screen.queryByText(/spot-verano\.mp3, spot-invierno\.mp3/)).toBeNull();
   });
 
   it("2 spots, solo 1 con material propio: el multi-select ofrece el otro y, al elegirlo, llama a onAsignarAudio SOLO de la fila que cambió", () => {

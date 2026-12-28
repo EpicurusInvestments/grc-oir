@@ -24,10 +24,11 @@ from decimal import Decimal
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.core.audit import LogCambioParametro
 from app.core.db import Base, get_db
 from app.core.errors import DomainError, NotFoundError, register_error_handlers
 from app.core.security import Area, CurrentUser
@@ -319,6 +320,7 @@ def _oe_payload(
         producto_tarifa="spot",
         duracion_spot="30s",
         precio_spot=Decimal("800.00"),
+        precio_unitario_cliente=Decimal("1000.00"),
         observaciones_estacion=None,
         dias=[
             OrdenEstacionDiaCreate(
@@ -838,6 +840,7 @@ def _crear_oc_oe_http(client: TestClient, cat: dict[str, uuid.UUID]) -> str:
             "producto_tarifa": "spot",
             "duracion_spot": "30s",
             "precio_spot": "800.00",
+            "precio_unitario_cliente": "1000.00",
             "dias": [
                 {
                     "fecha_transmision": str(date.today() + timedelta(days=2)),
@@ -1046,6 +1049,7 @@ def test_http_crear_oe_con_material_staging_previo(
             "producto_tarifa": "spot",
             "duracion_spot": "30s",
             "precio_spot": "800.00",
+            "precio_unitario_cliente": "1000.00",
             "dias": [
                 {
                     "fecha_transmision": str(date.today() + timedelta(days=2)),
@@ -1067,3 +1071,223 @@ def test_http_crear_oe_con_material_staging_previo(
     assert len(audios) == 1
     assert audios[0]["nombre_archivo"] == "spot.mp3"
     assert audios[0]["orden"] == 0
+
+
+# ══════════════════════════════════════════════════════════════════════════════════
+# Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" en
+# Capturar Reales — qué audio de verdad se transmitió, capturado al avanzar a 2.3.
+# ══════════════════════════════════════════════════════════════════════════════════
+def test_avanzar_reales_captura_version_del_material(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+    tmp_path,
+) -> None:
+    from app.modules.ordenes.orden_estacion import (
+        OrdenEstacionDiaRealIn,
+        OrdenEstacionRealesIn,
+    )
+    from app.modules.ordenes.verificacion import Verificacion
+
+    almacenamiento = AlmacenamientoLocal(tmp_path)
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    a0 = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("original.mp3", MP3_BYTES), VENTAS, almacenamiento
+    )
+    a1 = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("alterno.wav", WAV_BYTES), VENTAS, almacenamiento
+    )
+    dia = oe_svc.dias(oe.orden_estacion_id)[0]
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                    spots_verificados=dia.spots_asignados,
+                    orden_estacion_audio_id_real=a1.orden_estacion_audio_id,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    verificacion = db.scalars(select(Verificacion)).one()
+    assert verificacion.orden_estacion_audio_id_real == a1.orden_estacion_audio_id
+    assert verificacion.orden_estacion_audio_id_real != a0.orden_estacion_audio_id
+
+
+def test_avanzar_reales_version_del_material_de_otra_oe_404(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+    tmp_path,
+) -> None:
+    from app.modules.ordenes.orden_estacion import (
+        OrdenEstacionDiaRealIn,
+        OrdenEstacionRealesIn,
+    )
+
+    almacenamiento = AlmacenamientoLocal(tmp_path)
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe1 = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    oe2 = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    audio_de_oe2 = oe_svc.agregar_audio(
+        oe2.orden_estacion_id, _ArchivoFalso("de_oe2.mp3", MP3_BYTES), VENTAS, almacenamiento
+    )
+    dia = oe_svc.dias(oe1.orden_estacion_id)[0]
+
+    with pytest.raises(NotFoundError):
+        oe_svc.avanzar_reales(
+            oe1.orden_estacion_id,
+            OrdenEstacionRealesIn(
+                dias=[
+                    OrdenEstacionDiaRealIn(
+                        orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                        spots_verificados=dia.spots_asignados,
+                        orden_estacion_audio_id_real=audio_de_oe2.orden_estacion_audio_id,
+                    )
+                ],
+            ),
+            VENTAS,
+        )
+
+
+# ══════════════════════════════════════════════════════════════════════════════════
+# Pendientes 1812 (petición del usuario, 2026-12-23): mover de fecha un día ya
+# programado al capturar Reales (antes de cerrar la OE) y auditar cambios de
+# fecha/material en `LogCambioParametro` (mismo mecanismo que `precio_spot`).
+# ══════════════════════════════════════════════════════════════════════════════════
+def _logs_oe(db: Session, campo: str) -> list[LogCambioParametro]:
+    stmt = select(LogCambioParametro).where(LogCambioParametro.campo == campo)
+    return list(db.scalars(stmt).all())
+
+
+def test_avanzar_reales_cambio_de_fecha_se_persiste_y_audita(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    from app.modules.ordenes.orden_estacion import (
+        OrdenEstacionDiaRealIn,
+        OrdenEstacionRealesIn,
+    )
+
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    dia = oe_svc.dias(oe.orden_estacion_id)[0]
+    fecha_vieja = dia.fecha_transmision
+    fecha_nueva = fecha_vieja + timedelta(days=1)
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                    spots_verificados=dia.spots_asignados,
+                    fecha_transmision_real=fecha_nueva,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    dia_orm = db.get(OrdenEstacionDia, dia.orden_estacion_dia_id)
+    assert dia_orm is not None
+    assert dia_orm.fecha_transmision == fecha_nueva
+
+    logs = _logs_oe(db, "fecha_transmision_real")
+    assert len(logs) == 1
+    assert logs[0].entidad_id == str(oe.orden_estacion_id)
+    assert logs[0].valor_anterior == str(fecha_vieja)
+    assert logs[0].valor_nuevo == str(fecha_nueva)
+    assert logs[0].usuario == VENTAS.username
+
+
+def test_avanzar_reales_fecha_fuera_de_campania_falla(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+) -> None:
+    from app.modules.ordenes.orden_estacion import (
+        OrdenEstacionDiaRealIn,
+        OrdenEstacionRealesIn,
+    )
+
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    dia = oe_svc.dias(oe.orden_estacion_id)[0]
+
+    with pytest.raises(DomainError):
+        oe_svc.avanzar_reales(
+            oe.orden_estacion_id,
+            OrdenEstacionRealesIn(
+                dias=[
+                    OrdenEstacionDiaRealIn(
+                        orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                        spots_verificados=dia.spots_asignados,
+                        fecha_transmision_real=oc.fecha_fin_campania + timedelta(days=5),
+                    )
+                ],
+            ),
+            VENTAS,
+        )
+
+
+def test_avanzar_reales_cambio_de_material_se_audita(
+    db: Session,
+    oc_svc: OrdenClienteService,
+    oe_svc: OrdenEstacionService,
+    cat: dict[str, uuid.UUID],
+    tmp_path,
+) -> None:
+    from app.modules.ordenes.orden_estacion import (
+        OrdenEstacionDiaAudioIn,
+        OrdenEstacionDiaRealIn,
+        OrdenEstacionRealesIn,
+    )
+
+    almacenamiento = AlmacenamientoLocal(tmp_path)
+    oc = oc_svc.create(_oc_payload(cat), VENTAS)
+    oe = oe_svc.create(_oe_payload(cat, oc.orden_id), VENTAS)
+    a0 = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("original.mp3", MP3_BYTES), VENTAS, almacenamiento
+    )
+    a1 = oe_svc.agregar_audio(
+        oe.orden_estacion_id, _ArchivoFalso("alterno.wav", WAV_BYTES), VENTAS, almacenamiento
+    )
+    dia = oe_svc.dias(oe.orden_estacion_id)[0]
+    # Deja explícito el audio PROGRAMADO del día (independiente del default `orden=0`)
+    # para que "anterior" en la bitácora sea inequívoco.
+    oe_svc.asignar_audio_dia(
+        oe.orden_estacion_id,
+        dia.orden_estacion_dia_id,
+        OrdenEstacionDiaAudioIn(orden_estacion_audio_id=a0.orden_estacion_audio_id),
+        VENTAS,
+    )
+
+    oe_svc.avanzar_reales(
+        oe.orden_estacion_id,
+        OrdenEstacionRealesIn(
+            dias=[
+                OrdenEstacionDiaRealIn(
+                    orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                    spots_verificados=dia.spots_asignados,
+                    orden_estacion_audio_id_real=a1.orden_estacion_audio_id,
+                )
+            ],
+        ),
+        VENTAS,
+    )
+
+    logs = _logs_oe(db, "material_transmitido_real")
+    assert len(logs) == 1
+    assert logs[0].valor_anterior == a0.nombre_archivo
+    assert logs[0].valor_nuevo == a1.nombre_archivo

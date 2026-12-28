@@ -205,6 +205,10 @@ export interface PagoGrupo {
   monto_pago: string;
   /** Facturas DISTINTAS cubiertas (no cuenta el "huérfano" sin asignar). */
   cantidad_facturas: number;
+  /** Números de factura DISTINTOS cubiertos por el pago, orden alfabético (petición
+   *  del usuario, 2026-12-10) — para pintarlos en la columna "Factura" y para que el
+   *  filtro de búsqueda los encuentre. */
+  numeros_factura: string[];
   estatus_pago: EstatusPago;
 }
 
@@ -496,11 +500,26 @@ export interface ComplementoPago {
   complemento_pago_id: string;
   pago_cliente_id: string;
   estatus_complemento_pago: EstatusComplementoPago;
+  /** Timbrado real vía EGRID (petición del usuario, 2026-12-16, mismo patrón que
+   *  FacturaCliente.facturado_en_sistema_externo/ADR-302): check por complemento,
+   *  editable solo mientras `preparado`. Prendido (default) → el botón "Timbrar" manda
+   *  directo a EGRID; apagado → vuelve el flujo manual de siempre ("Archivo Plano" +
+   *  "Marcar enviada a timbrado"). */
+  timbrado_via_egrid: boolean;
+  /** El `motivo` exacto que EGRID regresó la última vez que rechazó un envío — `null`
+   *  mientras no haya habido ningún rechazo. */
+  ultimo_error_timbrado: string | null;
   folio_fiscal_sat: string | null;
   fecha_timbrado: string | null;
   serie_timbrado: string | null;
   xml_path: string | null;
   pdf_path: string | null;
+}
+
+/** Edición de `ComplementoPago` (`PUT .../complemento-pago`) — hoy solo el check de
+ *  EGRID/manual (petición del usuario, 2026-12-16). */
+export interface ComplementoPagoUpdate {
+  timbrado_via_egrid?: boolean;
 }
 
 /** Datos que DEVUELVE el timbrador externo — el sistema no los genera. */

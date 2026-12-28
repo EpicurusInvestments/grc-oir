@@ -152,18 +152,24 @@ IVA_RATE = Decimal(str(settings.iva_rate))
 # ADR-222 (petición del usuario, REVIERTE ADR-101): "no debe exceder el monto de la orden
 # de servicio y si lo excede, a la hora de guardar no debe dejar guardarlo — que mande el
 # mensaje para que lo corrijan". ADR-101 había quitado este candado para permitir que
-# `precio_spot` superara `OrdenCliente.precio_unitario` (margen OIR negativo); el bug
-# reportado 2026-10-30 (una tarifa desproporcionada desbordaba la columna
+# `precio_spot` superara la tarifa de venta (margen OIR negativo); el bug reportado
+# 2026-10-30 (una tarifa desproporcionada desbordaba la columna
 # `porcentaje_participacion_oir`, NUMERIC(5,2), y tronaba como "Network Error" sin
 # mensaje) expuso que el negocio en realidad nunca quiso permitir esto — el candado
 # original vuelve, con un mensaje de validación claro en vez de dejarlo reventar en BD.
-def _validar_tarifa_no_excede_oc(precio_spot: Decimal, precio_unitario_oc: Decimal) -> None:
-    if precio_spot > precio_unitario_oc:
+#
+# Feature "Tarifa de Cliente por Estación" (petición del usuario, 2026-12-21): la tarifa
+# de venta (al cliente) ya no vive en `OrdenCliente.precio_unitario` — ahora cada OE
+# captura la suya propia (`precio_unitario_cliente`). El candado conserva el mismo
+# propósito de negocio (el costo a la estación no puede superar lo que se le cobra al
+# cliente por ESA MISMA estación), solo cambia de dónde lee el segundo valor.
+def _validar_costo_no_excede_venta(precio_spot: Decimal, precio_unitario_cliente: Decimal) -> None:
+    if precio_spot > precio_unitario_cliente:
         raise DomainError(
-            "La tarifa por spot no puede exceder la tarifa de la orden de servicio.",
+            "La tarifa de costo no puede exceder la tarifa de venta de esta orden estación.",
             detalles={
                 "precio_spot": str(precio_spot),
-                "precio_unitario_oc": str(precio_unitario_oc),
+                "precio_unitario_cliente": str(precio_unitario_cliente),
             },
         )
 
@@ -229,6 +235,19 @@ class OrdenEstacion(Base):
         CheckConstraint(
             "cantidad_spots_bonificables >= 0", name="ck_orden_estacion_spots_bonificables"
         ),
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): la tarifa de
+        # VENTA (al cliente) y sus bonificables, antes únicos a nivel OrdenCliente, ahora
+        # se capturan por estación — mismas reglas que ya tenían en OrdenCliente.
+        CheckConstraint(
+            "precio_unitario_cliente >= 0", name="ck_orden_estacion_precio_unitario_cliente"
+        ),
+        CheckConstraint(
+            "cantidad_spots_bonificables_cliente >= 0",
+            name="ck_orden_estacion_spots_bonificables_cliente",
+        ),
+        CheckConstraint("subtotal_venta >= 0", name="ck_orden_estacion_subtotal_venta"),
+        CheckConstraint("iva_venta >= 0", name="ck_orden_estacion_iva_venta"),
+        CheckConstraint("total_venta >= 0", name="ck_orden_estacion_total_venta"),
         CheckConstraint("importe_estacion >= 0", name="ck_orden_estacion_importe_estacion"),
         CheckConstraint("importe_emisora >= 0", name="ck_orden_estacion_importe_emisora"),
         CheckConstraint("iva_emisora >= 0", name="ck_orden_estacion_iva_emisora"),
@@ -326,6 +345,11 @@ class OrdenEstacion(Base):
     # (ADR-166) y OrdenCliente (ADR-167); si el producto no tiene duración real en el
     # catálogo, queda `None` y NO bloquea nada (mismo criterio que OrdenCliente).
     duracion_spot: Mapped[str | None] = mapped_column(Unicode(60), default=None)
+    # precio_spot = COSTO (lo que se le paga a la emisora/afiliado). NO confundir con
+    # `precio_unitario_cliente` de abajo (VENTA, lo que se le cobra al cliente) — feature
+    # "Tarifa de Cliente por Estación" (petición del usuario, 2026-12-21): antes esa
+    # tarifa de venta era una sola para toda la OrdenCliente (`precio_unitario`); ahora
+    # cada estación negocia la suya, así que se captura aquí, por OE.
     precio_spot: Mapped[Decimal] = mapped_column(Numeric(12, 2))
     # Spots bonificables de esta OI (ADR-067/ADR-068): se transmiten y cuentan para el
     # balance de spots de la OC igual que cualquier otro, pero no se cobran a la
@@ -333,6 +357,22 @@ class OrdenEstacion(Base):
     cantidad_spots_bonificables: Mapped[int] = mapped_column(default=0)
     # Calculado (spec) — agregado sobre OrdenEstacionDia, lo persiste el servicio.
     importe_estacion: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    # ── Tarifa de VENTA (al cliente) por estación — ver comentario de `precio_spot` ──
+    precio_unitario_cliente: Mapped[Decimal] = mapped_column(Numeric(12, 2))
+    # Spots bonificables AL CLIENTE de esta OE (mismo criterio que
+    # `OrdenCliente.cantidad_spots_bonificables` tenía antes de este cambio): se
+    # transmiten y asignan igual que cualquier spot, solo dejan de cobrarse al cliente.
+    # NO es el mismo concepto que `cantidad_spots_bonificables` de arriba (ese es el
+    # bonificable A LA ESTACIÓN/afiliado, ADR-068).
+    cantidad_spots_bonificables_cliente: Mapped[int] = mapped_column(default=0)
+    # Calculados: spots_facturables_cliente = spots_asignados - cantidad_spots_bonificables_cliente;
+    # subtotal_venta = spots_facturables_cliente * precio_unitario_cliente;
+    # iva_venta = subtotal_venta * IVA_RATE; total_venta = subtotal_venta + iva_venta.
+    # Persistidos por el servicio (mismo patrón que `OrdenCliente.subtotal/iva/total`
+    # tenía antes de este cambio).
+    subtotal_venta: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    iva_venta: Mapped[Decimal] = mapped_column(Numeric(14, 2))
+    total_venta: Mapped[Decimal] = mapped_column(Numeric(14, 2))
     porcentaje_participacion_oir: Mapped[Decimal] = mapped_column(Numeric(5, 2))
     # Calculados (spec): importe_oir = importe_estacion * pct_oir / 100; iva_oir = importe_oir
     # * IVA_RATE; total_oir = importe_oir + iva_oir. importe_emisora = importe_estacion -
@@ -628,6 +668,11 @@ class OrdenEstacionRead(BaseModel):
     precio_spot: Decimal
     cantidad_spots_bonificables: int
     importe_estacion: Decimal
+    precio_unitario_cliente: Decimal
+    cantidad_spots_bonificables_cliente: int
+    subtotal_venta: Decimal
+    iva_venta: Decimal
+    total_venta: Decimal
     porcentaje_participacion_oir: Decimal
     importe_oir: Decimal
     iva_oir: Decimal
@@ -649,6 +694,10 @@ class OrdenEstacionRead(BaseModel):
     @field_serializer(
         "precio_spot",
         "importe_estacion",
+        "precio_unitario_cliente",
+        "subtotal_venta",
+        "iva_venta",
+        "total_venta",
         "porcentaje_participacion_oir",
         "importe_oir",
         "iva_oir",
@@ -876,6 +925,12 @@ class OrdenEstacionCreate(BaseModel):
     # ADR-068: se valida contra los spots asignados de esta OI en el servicio (esa suma
     # no se conoce a nivel de schema, depende de `dias`).
     cantidad_spots_bonificables: int = Field(default=0, ge=0)
+    # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): antes vivía una
+    # sola vez en `OrdenCliente.precio_unitario`/`cantidad_spots_bonificables` — ahora se
+    # captura por estación, mismo criterio que `precio_spot`/`cantidad_spots_bonificables`
+    # de arriba (el lado costo).
+    precio_unitario_cliente: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    cantidad_spots_bonificables_cliente: int = Field(default=0, ge=0)
     observaciones_estacion: str | None = Field(default=None, max_length=2000)
     dias: list[OrdenEstacionDiaCreate] = Field(min_length=1)
     # ADR-102: transitorio (NO es columna) — requerido SOLO si `precio_spot` no coincide
@@ -904,6 +959,10 @@ class OrdenEstacionUpdate(BaseModel):
     duracion_spot: str | None = Field(default=None, max_length=60)
     precio_spot: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
     cantidad_spots_bonificables: int | None = Field(default=None, ge=0)
+    precio_unitario_cliente: Decimal | None = Field(
+        default=None, gt=0, max_digits=12, decimal_places=2
+    )
+    cantidad_spots_bonificables_cliente: int | None = Field(default=None, ge=0)
     observaciones_estacion: str | None = Field(default=None, max_length=2000)
     dias: list[OrdenEstacionDiaCreate] | None = Field(default=None, min_length=1)
     motivo_cambio_tarifa: str | None = Field(default=None, max_length=500)
@@ -950,6 +1009,22 @@ class OrdenEstacionDiaRealIn(BaseModel):
     # motivo (varios spots/horarios por fecha).
     orden_estacion_dia_id: uuid.UUID
     spots_verificados: int = Field(ge=0)
+    # Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" — qué
+    # audio de verdad se transmitió este día (`None` = no se capturó explícitamente,
+    # se asume el mismo programado). Debe pertenecer a la misma OE (se valida en el
+    # servicio, igual que `asignar_audio_dia`).
+    orden_estacion_audio_id_real: uuid.UUID | None = Field(default=None)
+    # Pendientes 1812 (petición del usuario, 2026-12-23): permite mover de fecha un día
+    # YA programado al capturar Reales (antes de cerrar la OE) — `None` = sin cambio de
+    # fecha. Se audita en `LogCambioParametro` igual que `precio_spot` vs. la tarifa de
+    # catálogo (mismo mecanismo, ver `_auditar_precio_spot_si_difiere`), nunca silencioso.
+    fecha_transmision_real: date | None = Field(default=None)
+    # Pendientes 1812 (petición del usuario, corrige un bug real: el campo "Horario" de
+    # un día existente en "Capturar Reales" se veía editable pero NUNCA se mandaba al
+    # backend — el PDF #3 seguía mostrando el horario programado, nunca lo capturado).
+    # `None` = sin cambio de horario. Mismo criterio que `fecha_transmision_real`: audita
+    # en `LogCambioParametro`, valida que no choque con otro día de la misma OE.
+    hora_transmision_real: time | None = Field(default=None)
 
 
 class OrdenEstacionDiaNuevoIn(BaseModel):
@@ -1901,10 +1976,15 @@ class OrdenEstacionService(
                 },
             )
 
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): el % OIR se
+        # calcula contra la tarifa de venta de ESTA MISMA OE, ya no contra
+        # `oc.precio_unitario`.
         pct_oir = Decimal("0")
-        if oc.precio_unitario > 0:
+        if obj.precio_unitario_cliente > 0:
             pct_oir = (
-                (oc.precio_unitario - obj.precio_spot) / oc.precio_unitario * Decimal(100)
+                (obj.precio_unitario_cliente - obj.precio_spot)
+                / obj.precio_unitario_cliente
+                * Decimal(100)
             ).quantize(Decimal("0.1"))
         spots_facturables = nuevos - obj.cantidad_spots_bonificables
         importe_estacion = (Decimal(spots_facturables) * obj.precio_spot).quantize(CENTAVOS)
@@ -1912,6 +1992,14 @@ class OrdenEstacionService(
         iva_oir = (importe_oir * IVA_RATE).quantize(CENTAVOS)
         importe_emisora = importe_estacion - importe_oir
         iva_emisora = (importe_emisora * IVA_RATE).quantize(CENTAVOS)
+
+        # Lado VENTA: cancelar un día también libera cupo del lado cliente.
+        spots_facturables_cliente = nuevos - obj.cantidad_spots_bonificables_cliente
+        subtotal_venta = (
+            Decimal(spots_facturables_cliente) * obj.precio_unitario_cliente
+        ).quantize(CENTAVOS)
+        iva_venta = (subtotal_venta * IVA_RATE).quantize(CENTAVOS)
+        total_venta = subtotal_venta + iva_venta
 
         obj.importe_estacion = importe_estacion
         obj.porcentaje_participacion_oir = pct_oir
@@ -1921,6 +2009,13 @@ class OrdenEstacionService(
         obj.importe_emisora = importe_emisora
         obj.iva_emisora = iva_emisora
         obj.total_emisora = importe_emisora + iva_emisora
+        obj.subtotal_venta = subtotal_venta
+        obj.iva_venta = iva_venta
+        obj.total_venta = total_venta
+
+        from app.modules.ordenes.orden_cliente import recalcular_rollup_oc
+
+        recalcular_rollup_oc(db, oc.orden_id)
 
         db.commit()
         db.refresh(obj)
@@ -2045,34 +2140,18 @@ class OrdenEstacionService(
                     detalles={"audio_staging_ref": dia.audio_staging_ref},
                 )
 
+        # `hermanas_ids` se sigue necesitando para la letra del folio (más abajo), aunque
+        # ya no para un tope de spots contra `oc.total_spots` (ver comentario de abajo).
         hermanas_ids = db.scalars(
             select(OrdenEstacion.orden_estacion_id).where(OrdenEstacion.orden_id == oc.orden_id)
         ).all()
-        asignados_previos = 0
-        if hermanas_ids:
-            asignados_previos = (
-                db.scalar(
-                    select(func.coalesce(func.sum(OrdenEstacionDia.spots_asignados), 0)).where(
-                        OrdenEstacionDia.orden_estacion_id.in_(hermanas_ids),
-                        # ADR-104: un día cancelado libera su cupo — no cuenta contra el
-                        # balance de spots de la OC para futuras asignaciones.
-                        OrdenEstacionDia.cancelada == False,  # noqa: E712
-                    )
-                )
-                or 0
-            )
         nuevos = sum(d.spots_asignados for d in data.dias)
-        if asignados_previos + nuevos > oc.total_spots:
-            raise DomainError(
-                "Excede el total de spots de la orden.",
-                detalles={
-                    "total_oc": oc.total_spots,
-                    "ya_asignados": asignados_previos,
-                    "nuevos": nuevos,
-                },
-            )
-        # ADR-068: los bonificables siguen contando como asignados para el balance de
-        # arriba (spec: se transmiten igual) — solo dejan de cobrarse, más abajo.
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `OrdenCliente.
+        # total_spots` deja de ser un objetivo CAPTURADO contra el cual topar (ahora es un
+        # rollup, ver `recalcular_rollup_oc` en orden_cliente.py) — ya no hay candado de
+        # "excede el total de spots de la orden" que validar aquí.
+        # ADR-068: los bonificables cuentan como asignados (spec: se transmiten igual) —
+        # solo dejan de cobrarse, más abajo.
         if data.cantidad_spots_bonificables > nuevos:
             raise DomainError(
                 "Los spots bonificables no pueden exceder los spots asignados de esta "
@@ -2082,16 +2161,29 @@ class OrdenEstacionService(
                     "cantidad_spots_bonificables": data.cantidad_spots_bonificables,
                 },
             )
+        if data.cantidad_spots_bonificables_cliente > nuevos:
+            raise DomainError(
+                "Los spots bonificables al cliente no pueden exceder los spots "
+                "asignados de esta orden estación.",
+                detalles={
+                    "spots_asignados": nuevos,
+                    "cantidad_spots_bonificables_cliente": data.cantidad_spots_bonificables_cliente,
+                },
+            )
 
-        # ADR-222: `precio_spot` no puede exceder la tarifa de la orden de servicio.
-        _validar_tarifa_no_excede_oc(data.precio_spot, oc.precio_unitario)
+        # ADR-222: `precio_spot` (costo) no puede exceder la tarifa de venta de esta OE.
+        _validar_costo_no_excede_venta(data.precio_spot, data.precio_unitario_cliente)
 
-        # % de participación OIR: CALCULADO (ya no lo captura el formulario, ver plan de
-        # la Tanda 5) = (precio_unitario_OC − precio_spot) / precio_unitario_OC × 100.
+        # % de participación OIR: CALCULADO = (precio_unitario_cliente − precio_spot) /
+        # precio_unitario_cliente × 100. Antes se calculaba contra `OrdenCliente.
+        # precio_unitario` (una sola tarifa para toda la orden); ahora la tarifa de venta
+        # es por estación, así que se calcula contra la de ESTA MISMA OE.
         pct_oir = Decimal("0")
-        if oc.precio_unitario > 0:
+        if data.precio_unitario_cliente > 0:
             pct_oir = (
-                (oc.precio_unitario - data.precio_spot) / oc.precio_unitario * Decimal(100)
+                (data.precio_unitario_cliente - data.precio_spot)
+                / data.precio_unitario_cliente
+                * Decimal(100)
             ).quantize(Decimal("0.1"))
 
         spots_facturables = nuevos - data.cantidad_spots_bonificables
@@ -2100,6 +2192,15 @@ class OrdenEstacionService(
         iva_oir = (importe_oir * IVA_RATE).quantize(CENTAVOS)
         importe_emisora = importe_estacion - importe_oir
         iva_emisora = (importe_emisora * IVA_RATE).quantize(CENTAVOS)
+
+        # Lado VENTA (al cliente) — misma fórmula que `OrdenClienteService._calcular_montos`
+        # tenía antes de este cambio, ahora por estación.
+        spots_facturables_cliente = nuevos - data.cantidad_spots_bonificables_cliente
+        subtotal_venta = (
+            Decimal(spots_facturables_cliente) * data.precio_unitario_cliente
+        ).quantize(CENTAVOS)
+        iva_venta = (subtotal_venta * IVA_RATE).quantize(CENTAVOS)
+        total_venta = subtotal_venta + iva_venta
 
         letra = chr(65 + len(hermanas_ids))
         # ADR-237 (petición del usuario): el folio de la OE siempre deriva del folio REAL
@@ -2148,6 +2249,11 @@ class OrdenEstacionService(
             precio_spot=data.precio_spot,
             cantidad_spots_bonificables=data.cantidad_spots_bonificables,
             importe_estacion=importe_estacion,
+            precio_unitario_cliente=data.precio_unitario_cliente,
+            cantidad_spots_bonificables_cliente=data.cantidad_spots_bonificables_cliente,
+            subtotal_venta=subtotal_venta,
+            iva_venta=iva_venta,
+            total_venta=total_venta,
             porcentaje_participacion_oir=pct_oir,
             importe_oir=importe_oir,
             iva_oir=iva_oir,
@@ -2208,6 +2314,12 @@ class OrdenEstacionService(
             )
         if oc.estatus_orden == EstatusOrden.CAPTURADA.value:
             oc.estatus_orden = EstatusOrden.EN_TRANSMISION.value
+
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): `OrdenCliente`
+        # ya no captura tarifa/spots — se recalcula como rollup de sus OE no canceladas.
+        from app.modules.ordenes.orden_cliente import recalcular_rollup_oc
+
+        recalcular_rollup_oc(db, oc.orden_id)
 
         db.commit()
         db.refresh(obj)
@@ -2287,34 +2399,9 @@ class OrdenEstacionService(
                 or 0
             )
 
-        # Balance de spots de la OC: las OE HERMANAS, sin contar esta misma (que se está
-        # recalculando aparte, con `nuevos`).
-        hermanas_ids = db.scalars(
-            select(OrdenEstacion.orden_estacion_id).where(
-                OrdenEstacion.orden_id == oc.orden_id,
-                OrdenEstacion.orden_estacion_id != obj.orden_estacion_id,
-            )
-        ).all()
-        asignados_otras = 0
-        if hermanas_ids:
-            asignados_otras = (
-                db.scalar(
-                    select(func.coalesce(func.sum(OrdenEstacionDia.spots_asignados), 0)).where(
-                        OrdenEstacionDia.orden_estacion_id.in_(hermanas_ids),
-                        OrdenEstacionDia.cancelada == False,  # noqa: E712
-                    )
-                )
-                or 0
-            )
-        if asignados_otras + nuevos > oc.total_spots:
-            raise DomainError(
-                "Excede el total de spots de la orden.",
-                detalles={
-                    "total_oc": oc.total_spots,
-                    "otras_oe": asignados_otras,
-                    "nuevos": nuevos,
-                },
-            )
+        # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): ya no hay
+        # tope de spots contra `oc.total_spots` (ahora es un rollup) — ver mismo cambio
+        # en `create()`.
 
         cantidad_spots_bonificables = (
             data.cantidad_spots_bonificables
@@ -2331,13 +2418,34 @@ class OrdenEstacionService(
                 },
             )
 
-        # ADR-222: idem alta — `precio_spot` no puede exceder la tarifa de la OC.
-        _validar_tarifa_no_excede_oc(precio_spot, oc.precio_unitario)
+        precio_unitario_cliente = (
+            data.precio_unitario_cliente
+            if "precio_unitario_cliente" in campos
+            else obj.precio_unitario_cliente
+        )
+        cantidad_spots_bonificables_cliente = (
+            data.cantidad_spots_bonificables_cliente
+            if "cantidad_spots_bonificables_cliente" in campos
+            else obj.cantidad_spots_bonificables_cliente
+        )
+        if cantidad_spots_bonificables_cliente > nuevos:
+            raise DomainError(
+                "Los spots bonificables al cliente no pueden exceder los spots "
+                "asignados de esta orden estación.",
+                detalles={
+                    "spots_asignados": nuevos,
+                    "cantidad_spots_bonificables_cliente": cantidad_spots_bonificables_cliente,
+                },
+            )
+
+        # ADR-222: idem alta — `precio_spot` (costo) no puede exceder la tarifa de venta
+        # de esta misma OE.
+        _validar_costo_no_excede_venta(precio_spot, precio_unitario_cliente)
 
         pct_oir = Decimal("0")
-        if oc.precio_unitario > 0:
+        if precio_unitario_cliente > 0:
             pct_oir = (
-                (oc.precio_unitario - precio_spot) / oc.precio_unitario * Decimal(100)
+                (precio_unitario_cliente - precio_spot) / precio_unitario_cliente * Decimal(100)
             ).quantize(Decimal("0.1"))
         spots_facturables = nuevos - cantidad_spots_bonificables
         importe_estacion = (Decimal(spots_facturables) * precio_spot).quantize(CENTAVOS)
@@ -2345,6 +2453,13 @@ class OrdenEstacionService(
         iva_oir = (importe_oir * IVA_RATE).quantize(CENTAVOS)
         importe_emisora = importe_estacion - importe_oir
         iva_emisora = (importe_emisora * IVA_RATE).quantize(CENTAVOS)
+
+        spots_facturables_cliente = nuevos - cantidad_spots_bonificables_cliente
+        subtotal_venta = (
+            Decimal(spots_facturables_cliente) * precio_unitario_cliente
+        ).quantize(CENTAVOS)
+        iva_venta = (subtotal_venta * IVA_RATE).quantize(CENTAVOS)
+        total_venta = subtotal_venta + iva_venta
 
         # ADR-102: tarifa sugerida del catálogo — auditoría condicional (sin candado de
         # permiso) si el `precio_spot` efectivo no coincide. ADR-162: se le pasa también
@@ -2377,6 +2492,11 @@ class OrdenEstacionService(
         obj.precio_spot = precio_spot
         obj.cantidad_spots_bonificables = cantidad_spots_bonificables
         obj.importe_estacion = importe_estacion
+        obj.precio_unitario_cliente = precio_unitario_cliente
+        obj.cantidad_spots_bonificables_cliente = cantidad_spots_bonificables_cliente
+        obj.subtotal_venta = subtotal_venta
+        obj.iva_venta = iva_venta
+        obj.total_venta = total_venta
         obj.porcentaje_participacion_oir = pct_oir
         obj.importe_oir = importe_oir
         obj.iva_oir = iva_oir
@@ -2420,6 +2540,10 @@ class OrdenEstacionService(
                     )
                 )
 
+        from app.modules.ordenes.orden_cliente import recalcular_rollup_oc
+
+        recalcular_rollup_oc(db, oc.orden_id)
+
         db.commit()
         db.refresh(obj)
         return self._to_read(obj)
@@ -2452,17 +2576,39 @@ class OrdenEstacionService(
         # Imports diferidos: evitan los ciclos orden_estacion.py ↔ verificacion.py /
         # incidencia.py / orden_cliente.py (mismo patrón que `OrdenClienteService.cerrar`).
         from app.modules.ordenes.incidencia import Incidencia, ResolucionIncidencia, TipoIncidencia
-        from app.modules.ordenes.orden_cliente import EstatusOrden, OrdenCliente
+        from app.modules.ordenes.orden_cliente import FROZEN_STATES_OC, EstatusOrden, OrdenCliente
         from app.modules.ordenes.verificacion import Verificacion
 
         obj = self._get_or_404(orden_estacion_id)
+        db = self._repo.db
+        oc = db.get(OrdenCliente, obj.orden_id)
+        if oc is None:
+            raise NotFoundError(
+                "OrdenCliente no encontrada.", detalles={"orden_id": str(obj.orden_id)}
+            )
         # ADR-121: "Capturar Programados" (2.2) ya no es un paso manual obligatorio — los
         # datos que capturaba (spots_programados, reporte del afiliado) ya se capturan
         # desde el alta/edición de la OE. Reales ahora se puede avanzar directo desde
         # 'asignada' (flujo nuevo) — 'en_transmision' se conserva como precondición válida
         # por compatibilidad con cualquier OE que sí haya pasado por el endpoint manual
         # de siempre (`avanzar_programados`, que sigue existiendo sin cambios).
-        if obj.estatus not in (
+        #
+        # Pendientes 1812 (petición del usuario, 2026-12-23): 'cerrada' deja de ser
+        # terminal — mientras la OrdenCliente padre NO esté cerrada (`FROZEN_STATES_OC`,
+        # el mismo corte que ya usa el resto del módulo para congelar edición), se puede
+        # volver a entrar a "Capturar Reales" y reavanzar: el bucle de abajo ACTUALIZA la
+        # Verificacion/Incidencia que ya existía por día en vez de insertar una segunda
+        # (violaría `uq_verificacion_orden_estacion_dia`). Resuelve el hueco anotado en el
+        # docstring de `verificacion.py` ("¿se permite editar una Verificacion ya usada
+        # para cerrar una OE?"): sí, mientras la orden siga abierta.
+        if obj.estatus == EstatusOrdenEstacion.CERRADA.value:
+            if oc.estatus_orden in FROZEN_STATES_OC:
+                raise StateTransitionError(
+                    "La orden ya está cerrada; ya no se puede editar la captura de "
+                    "Reales de esta estación.",
+                    detalles={"estatus_orden": oc.estatus_orden},
+                )
+        elif obj.estatus not in (
             EstatusOrdenEstacion.ASIGNADA.value,
             EstatusOrdenEstacion.EN_TRANSMISION.value,
         ):
@@ -2470,11 +2616,106 @@ class OrdenEstacionService(
                 "Solo se puede avanzar a reales desde 'asignada' o 'en_transmision'.",
                 detalles={"estatus": obj.estatus},
             )
-        db = self._repo.db
         overrides = {d.orden_estacion_dia_id: d.spots_verificados for d in input_.dias}
+        # Pendientes 1812 (petición del usuario, 2026-12-21): "Versión del material" —
+        # valida que cada audio real referenciado pertenezca a esta misma OE (mismo
+        # criterio que `asignar_audio_dia`), ANTES de crear ninguna Verificacion.
+        material_real = {
+            d.orden_estacion_dia_id: d.orden_estacion_audio_id_real
+            for d in input_.dias
+            if d.orden_estacion_audio_id_real is not None
+        }
+        for audio_id in material_real.values():
+            self._get_audio_or_404(db, orden_estacion_id, audio_id)
         dias = list(self._repo.listar_dias(orden_estacion_id))
         usuario_id = resolver_usuario_id(db, usuario.username)
         hoy = date.today()
+
+        # Pendientes 1812 (petición del usuario, 2026-12-23): mover de fecha y/o de
+        # horario un día YA programado — solo aplica a días EXISTENTES (`dias` todavía
+        # no trae los `dias_nuevos`, que no tienen valor "anterior" de qué auditar). Se
+        # valida el rango de campaña (solo aplica a la fecha) igual que cualquier fecha
+        # de la orden, y cada cambio deja su propio rastro en `LogCambioParametro`
+        # (mismo mecanismo que `precio_spot`). El choque contra
+        # `uq_orden_estacion_dia_oe_fecha_hora` se valida con la combinación FINAL
+        # (fecha nueva si cambió, si no la que ya tenía + horario nuevo si cambió, si no
+        # el que ya tenía) — moverlos junto en la misma captura es válido aunque cada
+        # uno por separado chocara con el otro.
+        fecha_real = {
+            d.orden_estacion_dia_id: d.fecha_transmision_real
+            for d in input_.dias
+            if d.fecha_transmision_real is not None
+        }
+        hora_real = {
+            d.orden_estacion_dia_id: d.hora_transmision_real
+            for d in input_.dias
+            if d.hora_transmision_real is not None
+        }
+        if fecha_real or hora_real:
+            for dia in dias:
+                nueva_fecha = fecha_real.get(dia.orden_estacion_dia_id, dia.fecha_transmision)
+                nueva_hora = hora_real.get(dia.orden_estacion_dia_id, dia.hora_inicio)
+                if nueva_fecha == dia.fecha_transmision and nueva_hora == dia.hora_inicio:
+                    continue
+                if not (
+                    oc.fecha_inicio_campania <= nueva_fecha <= oc.fecha_fin_campania
+                ):
+                    raise DomainError(
+                        "La nueva fecha de un día capturado en Reales cae fuera del "
+                        "rango de campaña de la orden.",
+                        detalles={
+                            "fecha": str(nueva_fecha),
+                            "campania": [
+                                str(oc.fecha_inicio_campania),
+                                str(oc.fecha_fin_campania),
+                            ],
+                        },
+                    )
+                # Mover un día a una fecha+horario que YA ocupa otro día de esta misma
+                # OE violaría `uq_orden_estacion_dia_oe_fecha_hora` — antes tronaba como
+                # IntegrityError/500 sin validar primero (mismo criterio que ya usa el
+                # bloque de `dias_nuevos`, "ya_existe", unas líneas abajo).
+                choque = db.scalar(
+                    select(OrdenEstacionDia).where(
+                        OrdenEstacionDia.orden_estacion_id == orden_estacion_id,
+                        OrdenEstacionDia.orden_estacion_dia_id != dia.orden_estacion_dia_id,
+                        OrdenEstacionDia.fecha_transmision == nueva_fecha,
+                        OrdenEstacionDia.hora_inicio == nueva_hora,
+                    )
+                )
+                if choque is not None:
+                    raise DomainError(
+                        "Ya existe otro día en esta orden con esa fecha y horario — "
+                        "elige otra fecha u horario.",
+                        detalles={"fecha": str(nueva_fecha), "hora": str(nueva_hora)},
+                    )
+                if nueva_fecha != dia.fecha_transmision:
+                    audit.log_cambio_parametro(
+                        db=db,
+                        entidad=self.entidad,
+                        entidad_id=orden_estacion_id,
+                        campo="fecha_transmision_real",
+                        anterior=dia.fecha_transmision,
+                        nuevo=nueva_fecha,
+                        usuario=usuario,
+                    )
+                    dia.fecha_transmision = nueva_fecha
+                if nueva_hora != dia.hora_inicio:
+                    audit.log_cambio_parametro(
+                        db=db,
+                        entidad=self.entidad,
+                        entidad_id=orden_estacion_id,
+                        campo="hora_transmision_real",
+                        anterior=dia.hora_inicio,
+                        nuevo=nueva_hora,
+                        usuario=usuario,
+                    )
+                    # ADR-196: "Capturar Reales" trata cada renglón como UN solo punto en
+                    # el tiempo (ya no un rango) — mover el horario mueve ambos extremos
+                    # al mismo valor, igual que ya asume el override local del frontend
+                    # (`hora_inicio`/`hora_termino` iguales al editar esta misma fila).
+                    dia.hora_inicio = nueva_hora
+                    dia.hora_fin = nueva_hora
 
         # ADR-149/ADR-174b: crea primero los días NUEVOS del layout (si los hay) — ANTES
         # del bucle de abajo, para que ESE MISMO bucle (que genera Verificacion/
@@ -2486,24 +2727,19 @@ class OrdenEstacionService(
         # `diferencia = verificado(spots) - 0 = spots` SIEMPRE genera su `Incidencia` de
         # excedente/bonificación (confirmado con el usuario), sin ningún caso especial.
         if input_.dias_nuevos:
-            oc_para_dias_nuevos = db.get(OrdenCliente, obj.orden_id)
-            if oc_para_dias_nuevos is None:
-                raise NotFoundError(
-                    "OrdenCliente no encontrada.", detalles={"orden_id": str(obj.orden_id)}
-                )
             for dia_nuevo in input_.dias_nuevos:
                 if not (
-                    oc_para_dias_nuevos.fecha_inicio_campania
+                    oc.fecha_inicio_campania
                     <= dia_nuevo.fecha_transmision
-                    <= oc_para_dias_nuevos.fecha_fin_campania
+                    <= oc.fecha_fin_campania
                 ):
                     raise DomainError(
                         "Hay días nuevos del layout fuera del rango de campaña de la orden.",
                         detalles={
                             "fecha": str(dia_nuevo.fecha_transmision),
                             "campania": [
-                                str(oc_para_dias_nuevos.fecha_inicio_campania),
-                                str(oc_para_dias_nuevos.fecha_fin_campania),
+                                str(oc.fecha_inicio_campania),
+                                str(oc.fecha_fin_campania),
                             ],
                         },
                     )
@@ -2524,60 +2760,12 @@ class OrdenEstacionService(
                         },
                     )
 
-            # ADR-253 (corrige un bug real, petición del usuario con captura): el balance
-            # NO debe compararse contra `spots_asignados` (la cuota original) de ESTA OE,
-            # sino contra lo que de verdad va a quedar VERIFICADO en ella tras este mismo
-            # avance — `overrides` ya trae, para cada día existente, su `spots_verificados`
-            # final (incluyendo los días "faltante" que el matemo del layout bajó a 0, ver
-            # `_parsear_layout_reales_csv`/ADR-174b). Usar la cuota original aquí contaba
-            # DOS VECES esos spots: una como "ya asignados" (sin descontar el faltante) y
-            # otra al crear los días nuevos — rechazando layouts que en realidad quedan
-            # exactos o por debajo del total de la orden (el caso reportado: 10 asignados,
-            # 2 días bajan a 0 por faltante, 1 día nuevo de 1 spot → total real 9+1=10, no
-            # 10+1=11). Las OE HERMANAS no cambian en este request, así que para ellas sigue
-            # usando su cuota asignada tal cual.
-            hermanas_ids = db.scalars(
-                select(OrdenEstacion.orden_estacion_id).where(
-                    OrdenEstacion.orden_id == obj.orden_id,
-                    OrdenEstacion.orden_estacion_id != obj.orden_estacion_id,
-                )
-            ).all()
-            asignados_otras_oe = (
-                (
-                    db.scalar(
-                        select(func.coalesce(func.sum(OrdenEstacionDia.spots_asignados), 0)).where(
-                            OrdenEstacionDia.orden_estacion_id.in_(hermanas_ids),
-                            OrdenEstacionDia.cancelada == False,  # noqa: E712
-                        )
-                    )
-                    or 0
-                )
-                if hermanas_ids
-                else 0
-            )
-            verificado_esta_oe = sum(
-                overrides.get(
-                    dia.orden_estacion_dia_id,
-                    (
-                        dia.spots_programados
-                        if dia.spots_programados is not None
-                        else dia.spots_asignados
-                    ),
-                )
-                for dia in dias
-                if not dia.cancelada
-            )
-            spots_dias_nuevos = sum(d.spots for d in input_.dias_nuevos)
-            total_tras_este_avance = asignados_otras_oe + verificado_esta_oe + spots_dias_nuevos
-            if total_tras_este_avance > oc_para_dias_nuevos.total_spots:
-                raise DomainError(
-                    "Los días nuevos del layout exceden el total de spots de la orden.",
-                    detalles={
-                        "total_oc": oc_para_dias_nuevos.total_spots,
-                        "ya_asignados": asignados_otras_oe + verificado_esta_oe,
-                        "nuevos": spots_dias_nuevos,
-                    },
-                )
+            # Tarifa de Cliente por Estación (petición del usuario, 2026-12-21): este
+            # candado comparaba contra `OrdenCliente.total_spots` como presupuesto
+            # CAPTURADO de la orden completa (ADR-253) — ese presupuesto ya no existe
+            # (ahora `total_spots` es un rollup de lo que de verdad se asignó, no un
+            # tope independiente contra qué comparar), así que se retira junto con los
+            # otros candados equivalentes de `create()`/`update()`.
 
             for dia_nuevo in input_.dias_nuevos:
                 creado = OrdenEstacionDia(
@@ -2595,6 +2783,18 @@ class OrdenEstacionService(
                 overrides[creado.orden_estacion_dia_id] = dia_nuevo.spots
                 dias.append(creado)
 
+        # Pendientes 1812 (petición del usuario, 2026-12-23): reabrir una OE 'cerrada'
+        # vuelve a pasar por este mismo bucle — se cargan de una sola vez las
+        # Verificacion que ya existan por día para ACTUALIZARLAS en vez de insertar una
+        # segunda (violaría `uq_verificacion_orden_estacion_dia`).
+        dia_ids_activos = [d.orden_estacion_dia_id for d in dias if not d.cancelada]
+        verificaciones_existentes = {
+            v.orden_estacion_dia_id: v
+            for v in db.scalars(
+                select(Verificacion).where(Verificacion.orden_estacion_dia_id.in_(dia_ids_activos))
+            )
+        }
+
         for dia in dias:
             # ADR-104: un día cancelado ya tiene su propia Verificacion (creada al
             # cancelar) — `uq_verificacion_orden_estacion_dia` rechazaría una segunda.
@@ -2604,18 +2804,62 @@ class OrdenEstacionService(
                 dia.spots_programados if dia.spots_programados is not None else dia.spots_asignados
             )
             verificado = overrides.get(dia.orden_estacion_dia_id, programado_efectivo)
-            verificacion = Verificacion(
-                verificacion_id=uuid4(),
-                orden_estacion_dia_id=dia.orden_estacion_dia_id,
-                spots_verificados=verificado,
-                fecha_verificacion=hoy,
-                notas_verificacion=(
-                    input_.notas_transmision if dia.orden_estacion_dia_id in overrides else None
-                ),
-                reconciliada=True,
-                created_by=usuario_id,
+            verificacion_existente = verificaciones_existentes.get(dia.orden_estacion_dia_id)
+
+            # Pendientes 1812 (petición del usuario, 2026-12-23): "Diferencia en
+            # material" ya se mostraba en el frontend (comparando contra lo
+            # programado) — aquí queda su rastro en la bitácora, mismo mecanismo que
+            # `fecha_transmision_real` arriba. Solo se audita cuando de verdad cambia
+            # (un día sin `material_real` capturado se asume igual al programado, no
+            # es un "cambio"). Al reabrir, el "anterior" es la última VERSIÓN REAL ya
+            # capturada (si hay una) — no el programado, que ya quedó atrás en la
+            # primera captura.
+            material_base = (
+                verificacion_existente.orden_estacion_audio_id_real
+                if verificacion_existente is not None
+                and verificacion_existente.orden_estacion_audio_id_real is not None
+                else dia.orden_estacion_audio_id
             )
-            db.add(verificacion)
+            material_nuevo = material_real.get(dia.orden_estacion_dia_id)
+            if material_nuevo is not None and material_nuevo != (material_base or None):
+                audio_anterior = (
+                    db.get(OrdenEstacionAudio, material_base) if material_base else None
+                )
+                audio_nuevo = db.get(OrdenEstacionAudio, material_nuevo)
+                anterior_nombre = (
+                    audio_anterior.nombre_archivo if audio_anterior else "— Sin material —"
+                )
+                audit.log_cambio_parametro(
+                    db=db,
+                    entidad=self.entidad,
+                    entidad_id=orden_estacion_id,
+                    campo="material_transmitido_real",
+                    anterior=anterior_nombre,
+                    nuevo=audio_nuevo.nombre_archivo if audio_nuevo else "—",
+                    usuario=usuario,
+                )
+
+            notas_dia = input_.notas_transmision if dia.orden_estacion_dia_id in overrides else None
+            if verificacion_existente is not None:
+                verificacion_existente.spots_verificados = verificado
+                verificacion_existente.fecha_verificacion = hoy
+                verificacion_existente.notas_verificacion = notas_dia
+                verificacion_existente.orden_estacion_audio_id_real = material_real.get(
+                    dia.orden_estacion_dia_id
+                )
+                verificacion = verificacion_existente
+            else:
+                verificacion = Verificacion(
+                    verificacion_id=uuid4(),
+                    orden_estacion_dia_id=dia.orden_estacion_dia_id,
+                    spots_verificados=verificado,
+                    fecha_verificacion=hoy,
+                    notas_verificacion=notas_dia,
+                    reconciliada=True,
+                    orden_estacion_audio_id_real=material_real.get(dia.orden_estacion_dia_id),
+                    created_by=usuario_id,
+                )
+                db.add(verificacion)
             # Sin `relationship()` entre Verificacion e Incidencia (este módulo no las usa),
             # el unit-of-work de SQLAlchemy no conoce la dependencia entre ambas tablas y
             # puede intentar insertar la Incidencia ANTES que su Verificacion en el mismo
@@ -2624,7 +2868,38 @@ class OrdenEstacionService(
             db.flush()
 
             diferencia = verificado - programado_efectivo
-            if diferencia != 0:
+            incidencia_existente = (
+                db.scalar(
+                    select(Incidencia).where(
+                        Incidencia.verificacion_id == verificacion.verificacion_id
+                    )
+                )
+                if verificacion_existente is not None
+                else None
+            )
+            if diferencia == 0:
+                # Ya no hay diferencia que justifique una Incidencia (p.ej. se corrigió
+                # el spots_verificados al reabrir) — se quita la que había quedado.
+                if incidencia_existente is not None:
+                    db.delete(incidencia_existente)
+                continue
+            if incidencia_existente is not None:
+                # `resolucion` NO se toca: si CxC/CxP ya la resolvió, esa resolución se
+                # conserva aunque cambien los números de spots al reabrir.
+                incidencia_existente.tipo_incidencia = (
+                    TipoIncidencia.FALTANTE.value
+                    if diferencia < 0
+                    else TipoIncidencia.EXCEDENTE.value
+                )
+                incidencia_existente.spots_ordenados = programado_efectivo
+                incidencia_existente.spots_ejecutados = verificado
+                incidencia_existente.diferencia_spots = diferencia
+                incidencia_existente.descripcion_incidencia = input_.notas_transmision
+                incidencia_existente.fecha_incidencia = dia.fecha_transmision
+                incidencia_existente.monto_ajuste = (
+                    Decimal(diferencia) * obj.precio_spot
+                ).quantize(CENTAVOS)
+            else:
                 db.add(
                     Incidencia(
                         incidencia_id=uuid4(),
@@ -2657,9 +2932,13 @@ class OrdenEstacionService(
             for h in hermanas
             if h.orden_estacion_id != obj.orden_estacion_id
         ):
-            oc = db.get(OrdenCliente, obj.orden_id)
-            if oc is not None and oc.estatus_orden == EstatusOrden.EN_TRANSMISION.value:
+            if oc.estatus_orden == EstatusOrden.EN_TRANSMISION.value:
                 oc.estatus_orden = EstatusOrden.EN_VERIFICACION.value
+
+        if input_.dias_nuevos:
+            from app.modules.ordenes.orden_cliente import recalcular_rollup_oc
+
+            recalcular_rollup_oc(db, obj.orden_id)
 
         db.commit()
         db.refresh(obj)
