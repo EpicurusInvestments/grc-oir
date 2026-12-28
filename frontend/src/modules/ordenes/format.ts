@@ -50,10 +50,18 @@ export function fmtFecha(iso: string | null | undefined): string {
   return `${dia}-${MESES_ABREV[Number(mes) - 1]}-${anio.slice(-2)}`;
 }
 
+/** Días de campaña (inclusivo en ambos extremos), o `null` si falta alguna fecha —
+ *  misma fórmula que ya usaba `fmtRangoFechas`, expuesta aparte para la columna
+ *  "Periodo" apilada en 4 renglones (Pendientes 1812, petición del usuario, 2026-12-27). */
+export function diasCampania(inicio: string, fin: string): number | null {
+  if (!inicio || !fin) return null;
+  return Math.floor((new Date(fin).getTime() - new Date(inicio).getTime()) / 86_400_000) + 1;
+}
+
 /** "13-feb-26 → 14-feb-26 (2 días)" o "—" si falta alguna fecha. */
 export function fmtRangoFechas(inicio: string, fin: string): string {
-  if (!inicio || !fin) return "—";
-  const dias = Math.floor((new Date(fin).getTime() - new Date(inicio).getTime()) / 86_400_000) + 1;
+  const dias = diasCampania(inicio, fin);
+  if (dias == null) return "—";
   return `${fmtFecha(inicio)} → ${fmtFecha(fin)} (${dias} días)`;
 }
 

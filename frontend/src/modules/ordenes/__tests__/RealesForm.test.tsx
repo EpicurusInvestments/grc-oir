@@ -4,10 +4,11 @@
  */
 
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   eliminarLayoutRealOrdenEstacionApi,
+  listarAudiosOrdenEstacionApi,
   listarLayoutRealesOrdenEstacionApi,
   subirLayoutRealOrdenEstacionApi,
 } from "../adapters/escrituraApi";
@@ -94,12 +95,32 @@ describe("ADR-119: RealesForm ya no tiene testigos, sí Evidencias de lo Transmi
     fireEvent.change(input, { target: { files: [archivo] } });
     await waitFor(() => expect(screen.getByText("real.mp3")).toBeInTheDocument());
 
-    fireEvent.click(screen.getByRole("button", { name: "Avanzar a 2.3 →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
 
     expect(onAvanzar).toHaveBeenCalledTimes(1);
     const [, extra] = onAvanzar.mock.calls[0];
     expect(extra).not.toHaveProperty("testigosUrl");
     expect(extra).not.toHaveProperty("testigosUbicacionAlterna");
+  });
+});
+
+describe("Pendientes 1812 (petición del usuario, 2026-12-27): 'Versión del material' cae al default (orden=0) cuando el día no tiene asignación propia", () => {
+  it("1 material subido (orden=0), día sin override ni asignación propia: muestra su nombre, no 'Sin material'", async () => {
+    vi.mocked(listarAudiosOrdenEstacionApi).mockResolvedValueOnce([
+      {
+        orden_estacion_audio_id: "audio-1",
+        orden_estacion_id: "oe-1",
+        nombre_archivo: "FSOIR-8.xml",
+        orden: 0,
+        created_at: "2026-01-01T00:00:00",
+        ref: "ref-1",
+      },
+    ]);
+    const oe = makeOE({ periodo_transmision: [makeRow()] });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByText("FSOIR-8.xml")).toBeInTheDocument());
+    expect(screen.queryByText("— Sin material —")).toBeNull();
   });
 });
 
@@ -287,7 +308,7 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     // Los spots no cambiaron (10 == 10) — sin bonificación ni descuento.
     expect(screen.queryByText(/bonif\.|desc\./)).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Avanzar a 2.3 →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
     const [horariosReales] = onAvanzar.mock.calls[0];
     // ADR-247: ya no se manda un campo `hora_real` aparte — la hora real YA ES
     // `hora_inicio` de la fila (el backend ya no hace nada con una hora "distinta").
@@ -530,10 +551,12 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
       screen.getByText("1 día(s) nuevo(s) listo(s) para crear al avanzar a 2.3."),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Avanzar a 2.3 →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
     expect(onAvanzar).toHaveBeenCalledTimes(1);
     const [, extra] = onAvanzar.mock.calls[0];
-    expect(extra.diasNuevos).toEqual([{ fecha: "2025-07-01", hora: "09:00", spots: 6 }]);
+    // Pendientes 1812 (corrige un bug real): ya no se trunca a "HH:MM" — el backend
+    // manda "HH:MM:SS" completo y así debe viajar hasta `onAvanzar`.
+    expect(extra.diasNuevos).toEqual([{ fecha: "2025-07-01", hora: "09:00:00", spots: 6 }]);
   });
 
   it("ADR-160 (petición del usuario): un día nuevo del layout cuenta como bonificación en el panel de 'Al avanzar a 2.3 se generarán'", async () => {
@@ -671,7 +694,7 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     await waitFor(() =>
       expect(screen.getByText(/Fuera del rango de campaña/)).toBeInTheDocument(),
     );
-    const botonAvanzar = screen.getByRole("button", { name: "Avanzar a 2.3 →" });
+    const botonAvanzar = screen.getByRole("button", { name: "Guardar" });
     expect(botonAvanzar).toBeDisabled();
 
     fireEvent.click(botonAvanzar);
@@ -709,13 +732,14 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     fireEvent.click(screen.getByRole("button", { name: "✓ OK" }));
 
     expect(screen.queryByText(/Fuera del rango de campaña/)).toBeNull();
-    const botonAvanzar = screen.getByRole("button", { name: "Avanzar a 2.3 →" });
+    const botonAvanzar = screen.getByRole("button", { name: "Guardar" });
     expect(botonAvanzar).not.toBeDisabled();
 
     fireEvent.click(botonAvanzar);
     expect(onAvanzar).toHaveBeenCalledTimes(1);
     const [, extra] = onAvanzar.mock.calls[0];
-    expect(extra.diasNuevos).toEqual([{ fecha: "2025-06-15", hora: "09:00", spots: 6 }]);
+    // Pendientes 1812 (corrige un bug real): ya no se trunca a "HH:MM".
+    expect(extra.diasNuevos).toEqual([{ fecha: "2025-06-15", hora: "09:00:00", spots: 6 }]);
   });
 
   it("ADR-149: 'Quitar' en un día nuevo lo saca de la lista (no se manda al avanzar)", async () => {
@@ -747,7 +771,7 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     fireEvent.click(screen.getByRole("button", { name: "✕" }));
     expect(screen.queryByText("01-jul-25")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Avanzar a 2.3 →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
     const [, extra] = onAvanzar.mock.calls[0];
     expect(extra.diasNuevos).toEqual([]);
   });
@@ -841,7 +865,7 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     });
     await waitFor(() => expect(screen.getByText("layout.csv")).toBeInTheDocument());
 
-    fireEvent.click(screen.getByRole("button", { name: "Avanzar a 2.3 →" }));
+    fireEvent.click(screen.getByRole("button", { name: "Guardar" }));
     // El padre real recibiría `onAvanzar`, haría el `await` y solo ENTONCES desmontaría
     // esta pantalla — aquí se simula con un `submitting` transitorio y luego el desmontaje.
     rerender(<RealesForm oe={oe} submitting onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
@@ -866,5 +890,101 @@ describe("ADR-146: Carga de Órdenes Reales Desde Layout y Formato Enviado al Cl
     await waitFor(() =>
       expect(screen.getByText(/Formato no permitido \(ejecutable\/script\/audio\): \.mp3/)).toBeInTheDocument(),
     );
+  });
+});
+
+describe("Pendientes 1812 (petición del usuario, 2026-12-27): cargar un layout cuando YA hay reales capturados pide confirmación", () => {
+  // El mock de `subirLayoutRealOrdenEstacionApi` se comparte con TODO el archivo (no
+  // hay `clearMocks` global) — otras pruebas ya lo llamaron antes de llegar aquí, así
+  // que cada prueba limpia su historial de llamadas al inicio, en vez de asumir 0.
+  beforeEach(() => {
+    vi.mocked(subirLayoutRealOrdenEstacionApi).mockClear();
+  });
+
+  it("OE todavía no cerrada (primera captura): sube directo, sin modal", async () => {
+    const oe = makeOE({ estatus: "asignada_afiliado" });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Carga de Órdenes Reales Desde Layout")).toBeInTheDocument(),
+    );
+    const inputs = screen.getAllByDisplayValue("") as HTMLInputElement[];
+    const inputLayout = inputs.filter((el) => el.type === "file")[2];
+    fireEvent.change(inputLayout, {
+      target: { files: [new File(["a,b,c"], "layout.csv", { type: "text/csv" })] },
+    });
+
+    expect(screen.queryByText("Ya hay registros reales capturados")).toBeNull();
+    await waitFor(() => expect(vi.mocked(subirLayoutRealOrdenEstacionApi)).toHaveBeenCalledTimes(1));
+  });
+
+  it("OE ya cerrada (reabriendo — ADR-307): pide confirmación antes de subir", async () => {
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Carga de Órdenes Reales Desde Layout")).toBeInTheDocument(),
+    );
+    const inputs = screen.getAllByDisplayValue("") as HTMLInputElement[];
+    const inputLayout = inputs.filter((el) => el.type === "file")[2];
+    fireEvent.change(inputLayout, {
+      target: { files: [new File(["a,b,c"], "layout.csv", { type: "text/csv" })] },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText("Ya hay registros reales capturados")).toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText(
+        "Si se carga el layout se borrarán todos los registros capturados y se sustituirán por los registros que vengan en el layout. ¿Deseas hacerlo?",
+      ),
+    ).toBeInTheDocument();
+    // Todavía no se subió nada — espera la confirmación.
+    expect(vi.mocked(subirLayoutRealOrdenEstacionApi)).not.toHaveBeenCalled();
+  });
+
+  it("confirmando con 'Sí', sí sube el archivo", async () => {
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Carga de Órdenes Reales Desde Layout")).toBeInTheDocument(),
+    );
+    const inputs = screen.getAllByDisplayValue("") as HTMLInputElement[];
+    const inputLayout = inputs.filter((el) => el.type === "file")[2];
+    fireEvent.change(inputLayout, {
+      target: { files: [new File(["a,b,c"], "layout.csv", { type: "text/csv" })] },
+    });
+    await waitFor(() =>
+      expect(screen.getByText("Ya hay registros reales capturados")).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Sí" }));
+
+    await waitFor(() => expect(vi.mocked(subirLayoutRealOrdenEstacionApi)).toHaveBeenCalledTimes(1));
+    // El Dialog de PrimeReact cierra animado — no desaparece en el mismo tick del clic.
+    await waitFor(() => expect(screen.queryByText("Ya hay registros reales capturados")).toBeNull());
+  });
+
+  it("cancelando con 'No', NO sube nada", async () => {
+    const oe = makeOE({ estatus: "reales_conciliados" });
+    render(<RealesForm oe={oe} onAvanzar={vi.fn()} onCancelar={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(screen.getByText("Carga de Órdenes Reales Desde Layout")).toBeInTheDocument(),
+    );
+    const inputs = screen.getAllByDisplayValue("") as HTMLInputElement[];
+    const inputLayout = inputs.filter((el) => el.type === "file")[2];
+    fireEvent.change(inputLayout, {
+      target: { files: [new File(["a,b,c"], "layout.csv", { type: "text/csv" })] },
+    });
+    await waitFor(() =>
+      expect(screen.getByText("Ya hay registros reales capturados")).toBeInTheDocument(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "No" }));
+
+    await waitFor(() => expect(screen.queryByText("Ya hay registros reales capturados")).toBeNull());
+    expect(vi.mocked(subirLayoutRealOrdenEstacionApi)).not.toHaveBeenCalled();
   });
 });

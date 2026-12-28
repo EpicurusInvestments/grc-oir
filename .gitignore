@@ -21,6 +21,8 @@ venv/
 *.db-journal
 *.sqlite
 *.sqlite3
+# Respaldos manuales de la BD local antes de migraciones/pruebas riesgosas
+*.db.bak_*
 
 # Node / frontend
 node_modules/

@@ -869,6 +869,11 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
               layouts={layoutReales}
               onLayoutsChange={setLayoutReales}
               onAplicado={onLayoutAplicado}
+              // Pendientes 1812 (petición del usuario, 2026-12-27): si ya se capturaron
+              // reales (se reabrió "Capturar Reales" — ADR-307), cargar OTRO layout
+              // reemplaza TODO lo ya capturado — advierte y pide confirmación antes.
+              // En la primera captura (todavía no hay nada que perder) no pregunta nada.
+              yaHayRealesCapturados={oe.estatus === "reales_conciliados"}
             />
             <FormatoRealesCliente
               ordenEstacionId={oe.id}
@@ -927,6 +932,10 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
           <button type="button" className="btn btn-sm" onClick={onCancelar} disabled={submitting}>
             Cancelar
           </button>
+          {/* Pendientes 1812 (petición del usuario, 2026-12-27): "Avanzar a 2.3 →" ya no
+              describe lo que hace el botón desde ADR-307 — reabrir "Capturar Reales" y
+              volver a presionarlo NO avanza nada (la OE ya está cerrada), solo guarda la
+              edición. "Guardar" es correcto en ambos casos (primera captura o reedición). */}
           <button
             type="button"
             className="btn btn-sm btn-teal"
@@ -940,7 +949,7 @@ export function RealesForm({ oe, oc, estacion, submitting, submitError, onAvanza
                   : undefined
             }
           >
-            Avanzar a 2.3 →
+            Guardar
           </button>
         </div>
       </div>

@@ -13,7 +13,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { CalendarioPeriodoTransmision, repartirHoras } from "../components/CalendarioPeriodoTransmision";
-import type { PeriodoTransmisionRow } from "../types";
+import type { OrdenEstacionAudio, PeriodoTransmisionRow } from "../types";
 
 const RANGO = { inicio: "2026-01-01", fin: "2026-12-31" };
 
@@ -125,6 +125,34 @@ describe("CalendarioPeriodoTransmision — un registro por spot, repartido en el
     // recupera exacta (la máxima de las 3 es "08:00", no un punto interior del reparto).
     expect(filas.map((f: { hora_inicio: string }) => f.hora_inicio)).toEqual(["07:00", "07:20", "07:40"]);
     expect(filas.map((f: { hora_termino: string }) => f.hora_termino)).toEqual(["08:00", "08:00", "08:00"]);
+  });
+
+  it("Pendientes 1812 (petición del usuario, 2026-12-27): con 2 audios subidos y 2 spots por día, TODOS los spots nacen con el #1, no alternan por posición (revierte el default de ADR-187)", () => {
+    const onGenerar = vi.fn();
+    const audios: OrdenEstacionAudio[] = [
+      { id: "au-1", nombre_archivo: "Material1.mp3", orden: 0, ref: "orden_estacion/audios/au-1" },
+      { id: "au-2", nombre_archivo: "Material2.mp3", orden: 1, ref: "orden_estacion/audios/au-2" },
+    ];
+    const { container } = render(
+      <CalendarioPeriodoTransmision rows={[]} onGenerar={onGenerar} rangoCampania={RANGO} audios={audios} />,
+    );
+
+    fireEvent.click(screen.getByText("15"));
+    const inputs = container.querySelectorAll('input[type="time"]');
+    fireEvent.change(inputs[1], { target: { value: "08:00" } }); // rango de 60 min
+    const spotsInput = screen.getByDisplayValue("1") as HTMLInputElement;
+    fireEvent.change(spotsInput, { target: { value: "2" } });
+
+    fireEvent.click(screen.getByRole("button", { name: /Generar/ }));
+
+    expect(onGenerar).toHaveBeenCalledTimes(1);
+    const filas = onGenerar.mock.calls[0][0];
+    expect(filas).toHaveLength(2);
+    // Antes (ADR-187) hubiera sido ["au-1", "au-2"] (por posición); ahora siempre "au-1".
+    expect(filas.map((f: { orden_estacion_audio_id: string | null }) => f.orden_estacion_audio_id)).toEqual([
+      "au-1",
+      "au-1",
+    ]);
   });
 
   it("elegir varias fechas repite el reparto en cada una", () => {

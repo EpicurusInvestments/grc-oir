@@ -190,8 +190,8 @@ export function OrdenClienteDetailPanel({
                   <th style={{ textAlign: "left", padding: "4px 6px" }}>Emisora</th>
                   <th style={{ textAlign: "right", padding: "4px 6px" }}>Spots</th>
                   <th style={{ textAlign: "right", padding: "4px 6px" }}>Bonif.</th>
-                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Facturables</th>
-                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Precio unit.</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Fac.</th>
+                  <th style={{ textAlign: "right", padding: "4px 6px" }}>Precio</th>
                   <th style={{ textAlign: "right", padding: "4px 6px" }}>Total S/IVA</th>
                   <th style={{ textAlign: "right", padding: "4px 6px" }}>Total C/IVA</th>
                 </tr>
@@ -201,8 +201,11 @@ export function OrdenClienteDetailPanel({
                   const estacion = findEstacion(fila.oe.estacion_id);
                   return (
                     <tr key={fila.oe.id} style={{ borderTop: "1px solid var(--border)" }}>
+                      {/* Pendientes 1812 (petición del usuario, 2026-12-27): "Emisora"
+                          solo siglas — sin caer al nombre completo de la estación, que
+                          desalinea la columna cuando una tiene siglas y otra no. */}
                       <td style={{ padding: "5px 6px", fontFamily: "inherit" }}>
-                        {estacion?.siglas ?? estacion?.nombre_estacion ?? "—"}
+                        {estacion?.siglas ?? "—"}
                       </td>
                       <td style={{ textAlign: "right", padding: "5px 6px" }}>{fila.totalSpots}</td>
                       <td style={{ textAlign: "right", padding: "5px 6px", color: "var(--red-text)" }}>

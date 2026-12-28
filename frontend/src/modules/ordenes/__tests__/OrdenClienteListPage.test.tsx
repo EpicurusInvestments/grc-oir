@@ -100,3 +100,16 @@ describe("Fix: OC preseleccionada filtra la tabla (no solo resalta la fila)", ()
     expect(await screen.findByText("1 de 1")).toBeInTheDocument();
   });
 });
+
+describe("Pendientes 1812 (petición del usuario, 2026-12-27): columna 'Periodo' apilada en 4 renglones", () => {
+  it("muestra fecha inicio, flecha, fecha fin y 'N días' cada uno en su propio renglón (no una sola línea)", async () => {
+    const { tabla } = renderPage();
+    // Fixtures (`makeOC`/`makeOCDTO`): fecha_inicio_campania "2025-06-01" →
+    // fecha_fin_campania "2025-06-30" = 30 días — AMBAS filas de `renderPage()` usan
+    // estas mismas fechas por default, de ahí `getAllByText` en vez de `getByText`.
+    await waitFor(() => expect(within(tabla()).getAllByText("01-jun-25").length).toBeGreaterThan(0));
+    expect(within(tabla()).getAllByText("→").length).toBeGreaterThan(0);
+    expect(within(tabla()).getAllByText("30-jun-25").length).toBeGreaterThan(0);
+    expect(within(tabla()).getAllByText("30 días").length).toBeGreaterThan(0);
+  });
+});

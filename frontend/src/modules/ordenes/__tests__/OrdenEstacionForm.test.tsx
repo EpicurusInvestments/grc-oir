@@ -1131,6 +1131,29 @@ describe("Material a Transmitir — subida durante la captura (ADR-109)", () => 
     expect(input.audios_staging).toEqual([{ ref: "orden_estacion/audios/abc_uno.mp3", nombre_archivo: "uno.mp3" }]);
   });
 
+  // Pendientes 1812 (corrige un bug real, petición del usuario con captura): al elegir
+  // VARIOS archivos de un jalón (Ctrl/Shift-clic), el `FileList` del sistema operativo
+  // no respeta el orden en que se clicaron — se suben ordenados por nombre para que el
+  // #1/#2... sea predecible (mismo fix que `MaterialATransmitir.test.tsx`).
+  it("2 archivos elegidos juntos en orden inverso se suben alfabético (Material1 antes que Material2)", async () => {
+    const { container } = renderForm({ oc: { total_spots: 120, precio_unitario: 1000 } });
+    const input = inputDeMaterial(container);
+    const material2 = new File(["contenido"], "Material2.mp3", { type: "audio/mpeg" });
+    const material1 = new File(["contenido"], "Material1.mp3", { type: "audio/mpeg" });
+    // El mock se comparte con TODO el archivo (sin `clearAllMocks`) — otras pruebas ya
+    // lo llamaron antes de llegar aquí, así que se compara contra el conteo previo en
+    // vez de asumir que empieza en 0.
+    const llamadasPrevias = vi.mocked(subirMaterialStagingApi).mock.calls.length;
+
+    fireEvent.change(input, { target: { files: [material2, material1] } });
+
+    await waitFor(() =>
+      expect(vi.mocked(subirMaterialStagingApi).mock.calls.length).toBe(llamadasPrevias + 2),
+    );
+    expect(vi.mocked(subirMaterialStagingApi).mock.calls[llamadasPrevias][0].name).toBe("Material1.mp3");
+    expect(vi.mocked(subirMaterialStagingApi).mock.calls[llamadasPrevias + 1][0].name).toBe("Material2.mp3");
+  });
+
   it("'Quitar' descarta un audio ya subido antes de guardar", async () => {
     const { container } = renderForm({ oc: { total_spots: 120, precio_unitario: 1000 } });
     elegirArchivo(container);

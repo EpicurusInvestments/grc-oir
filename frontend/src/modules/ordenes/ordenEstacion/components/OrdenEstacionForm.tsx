@@ -325,13 +325,21 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
   // pueden elegir varios archivos de un jalón en vez de uno por uno; se suben EN ORDEN
   // (no en paralelo) porque ese orden define la posición de cada spot (ADR-187). Un
   // archivo inválido o que falla no detiene a los demás.
+  //
+  // Pendientes 1812 (corrige un bug real, petición del usuario con captura): mismo
+  // fix que `MaterialATransmitir.tsx` — el `FileList` de una selección múltiple
+  // (Ctrl/Shift-clic) no respeta el orden de clics; se ordenan por nombre antes de
+  // subir para que el #1/#2... sea predecible.
   const onElegirAudioStaging = async (archivos: FileList | null) => {
     setErrorAudioStaging(null);
     if (!archivos || archivos.length === 0) return;
+    const ordenados = Array.from(archivos).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }),
+    );
     const errores: string[] = [];
     setSubiendoAudioStaging(true);
     try {
-      for (const archivo of Array.from(archivos)) {
+      for (const archivo of ordenados) {
         // ADR-266 (petición del usuario, con captura): ya NO es lista blanca de audio —
         // mismo criterio que `MaterialATransmitir.tsx` (acepta cualquier formato salvo
         // ejecutables/scripts; el backend revalida siempre).
@@ -961,11 +969,10 @@ export function OrdenEstacionForm({ ocIdFijo, oe, clonarDesde, submitting, submi
                 <div className="form-card">
                   <div className="form-card-title fl-required">Material a Transmitir</div>
                   <div className="form-card-sub">
-                    Elige uno o más audios (mp3/wav/ogg, máx. 15 MB) — se suben de inmediato. Cada spot de un
-                    día recibe su material por este mismo orden de captura (spot 1 → #1, spot 2 → #2…,
-                    repitiendo si hay menos materiales que spots); editable por fecha desde "Material a
-                    Transmitir" en la tabla de abajo. Es obligatorio: se necesita al menos un material subido
-                    para habilitar el calendario.
+                    Elige uno o más audios (mp3/wav/ogg, máx. 15 MB) — se suben de inmediato. Todo spot nace
+                    con el #1 (el primero que subas) por default; cámbialo por spot/día desde "Material a
+                    Transmitir" en la tabla de abajo si necesitas otro. Es obligatorio: se necesita al menos un
+                    material subido para habilitar el calendario.
                   </div>
                   {cargandoAudiosClon && (
                     <div className="fv muted" style={{ fontSize: 12, marginBottom: 8 }}>

@@ -22,7 +22,7 @@ import { CatalogToolbar, DetailEmpty, ListDetailLayout, Paginator } from "@/shar
 
 import { RootBadge } from "../../components/EstadoBadge";
 import { CierreOCForm } from "../../cierre/components/CierreOCForm";
-import { fmtFecha, fmtFolio, fmtMonto, fmtRangoFechas } from "../../format";
+import { diasCampania, fmtFecha, fmtFolio, fmtMonto } from "../../format";
 import {
   useHistorialComisionesOC,
   useIncidenciasDeLaOC,
@@ -228,27 +228,42 @@ export function OrdenClienteListPage({
         detailWidth={selected ? "560px" : undefined}
         list={
           <>
-          <table className="cat-table">
+          {/* Pendientes 1812 (petición del usuario, 2026-12-27): Folio/Fecha/Periodo a un
+              ancho FIJO en caracteres (11ch/9ch/9ch) que no cambie entre renders según el
+              contenido de la fila. `table-layout: fixed` por sí solo NO basta: con
+              `width: 100%` en la tabla, si el contenedor se angosta (p.ej. al subir el
+              zoom del navegador — zoom más alto = menos "px CSS" disponibles, no más) el
+              navegador reparte ese 100% proporcionalmente entre TODAS las columnas,
+              encogiendo también las que se fijaron en `ch` (bug real, reportado por el
+              usuario con capturas a 100/90/80/75/67% — a mayor zoom, más se encogían).
+              El resto de columnas pasa también a `ch` (en vez de `%`) y la tabla recibe un
+              `min-width` = la suma de todas — por debajo de ese ancho ya no se encoge
+              ninguna columna: `.list-pane` (que ya trae `overflow: auto`) scrollea
+              horizontal en vez de comprimir, igual que ya hacía antes de este cambio. */}
+          <table
+            className="cat-table"
+            style={{ tableLayout: "fixed", minWidth: "calc(107ch + 288px)" }}
+          >
             <thead>
               <tr>
-                <th className="td-center" style={{ width: "10%" }}>Folio</th>
-                <th className="td-center" style={{ width: "9%" }}>Fecha</th>
-                <th style={{ width: "15%" }}>Anunciante</th>
-                <th style={{ width: "13%" }}>Agencia / Vendedor</th>
+                <th className="td-center" style={{ width: "11ch" }}>Folio</th>
+                <th className="td-center" style={{ width: "9ch" }}>Fecha</th>
+                <th style={{ width: "16ch" }}>Anunciante</th>
+                <th style={{ width: "16ch" }}>Agencia / Vendedor</th>
                 {/* Fix (petición del usuario): decían "Producto / Marca" y "Campaña" pero
                     desplegaban otra cosa — `oc.producto` es texto libre de "Campaña" (así lo
                     llama el propio formulario, `OrdenClienteForm.tsx`: "Descripción de la
                     campaña anunciada"), y esta columna de fechas es el PERIODO de esa
                     campaña, no un nombre. Mismos datos de siempre, solo se corrige el rótulo. */}
-                <th style={{ width: "13%" }}>Marca / Campaña</th>
-                <th className="td-center" style={{ width: "11%" }}>Periodo</th>
-                <th className="td-center" style={{ width: "9%" }}>
+                <th style={{ width: "16ch" }}>Marca / Campaña</th>
+                <th className="td-center" style={{ width: "9ch" }}>Periodo</th>
+                <th className="td-center" style={{ width: "11ch" }}>
                   Total
                 </th>
-                <th className="td-center" style={{ width: "6%" }}>
+                <th className="td-center" style={{ width: "4ch" }}>
                   OT
                 </th>
-                <th className="td-center" style={{ width: "14%" }}>
+                <th className="td-center" style={{ width: "15ch" }}>
                   Estado
                 </th>
               </tr>
@@ -262,7 +277,7 @@ export function OrdenClienteListPage({
                 const { total: totalOC } = totalesOC(oc);
                 return (
                   <tr key={oc.id} className={selectedId === oc.id ? "sel" : ""} onClick={() => setSelectedId(oc.id)}>
-                    <td className="td-center">
+                    <td className="td-center" style={{ overflowWrap: "anywhere" }}>
                       <div className="td-mono">{fmtFolio(oc.folio_orden)}</div>
                       <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 1 }}>{oc.numero_orden_cliente}</div>
                     </td>
@@ -276,8 +291,17 @@ export function OrdenClienteListPage({
                       <div style={{ fontSize: 12 }}>{marca ? marca.nombre_marca : "—"}</div>
                       <div style={{ fontSize: 10, color: "var(--text3)", marginTop: 1 }}>{oc.producto}</div>
                     </td>
-                    <td className="td-mono td-center" style={{ fontSize: 11 }}>
-                      {fmtRangoFechas(oc.fecha_inicio_campania, oc.fecha_fin_campania)}
+                    {/* Pendientes 1812 (petición del usuario, 2026-12-27): apilado en 4
+                        renglones (antes/flecha/después/días) en vez de una sola línea —
+                        en los ~9ch de ancho de esta columna, "13-feb-26 → 14-feb-26 (2
+                        días)" en un renglón se veía apretado y cortado. */}
+                    <td className="td-mono td-center" style={{ fontSize: 11, lineHeight: 1.5 }}>
+                      <div>{fmtFecha(oc.fecha_inicio_campania)}</div>
+                      <div>→</div>
+                      <div>{fmtFecha(oc.fecha_fin_campania)}</div>
+                      <div>
+                        {diasCampania(oc.fecha_inicio_campania, oc.fecha_fin_campania) ?? "—"} días
+                      </div>
                     </td>
                     <td className="td-center td-mono" style={{ fontWeight: 500 }}>
                       {fmtMonto(totalOC)}

@@ -13923,3 +13923,143 @@ desde la creación de la OE, sí se reflejan en el PDF) + 1 prueba del bug de VE
 en verde + `ruff` limpio. Frontend — `eslint`/`tsc --noEmit` limpios en los archivos
 tocados (mismos 2 errores preexistentes de siempre); 44 pruebas en verde
 (`RealesForm.test.tsx`/`OrdenEstacionDetailPanel.test.tsx`).
+
+### ADR-310 — Al reabrir "Capturar Reales", los segundos ya guardados se perdían (volvían a ":00")
+
+**Contexto:** tras ADR-308 (persistir de verdad el horario editado), el usuario reportó
+que capturar un horario con segundos (p.ej. "13:23:04") se guardaba bien la PRIMERA vez,
+pero al volver a abrir ese mismo día para editarlo otra vez, el campo ya aparecía en
+"13:23:00" — los segundos reales desaparecían.
+
+**Causa:** `fromApi.ts` tenía una función `soloHoraMinuto()` que recortaba
+`hora_inicio`/`hora_fin` a "HH:MM" en TODAS las lecturas de `OrdenEstacion`
+(`periodo_transmision`, `horarios_programados`, `horarios_reales`) y también en
+`layoutRealNuevoFromApi`. Esto era inofensivo antes de ADR-308 (nada persistía segundos
+reales todavía para un día ya existente, así que no había nada que perder); desde
+ADR-308 el backend sí guarda y devuelve segundos reales, pero este adaptador los seguía
+tirando a la basura ANTES de que llegaran a la pantalla — de ahí que la edición
+siguiente ya no tuviera de dónde leerlos.
+
+**Fix:** se quita `soloHoraMinuto()` por completo — las 4 lecturas pasan
+`d.hora_inicio`/`d.hora_fin` tal cual los manda el backend ("HH:MM:SS" completo).
+`conSegundos()` en `RealesForm.tsx` (ya existente desde ADR-306) sigue cubriendo el
+único caso legado que de verdad puede traer solo "HH:MM" (un horario capturado antes de
+que existiera esta captura con segundos).
+
+**Verificado:** archivo de pruebas nuevo `fromApi.test.ts` (2 pruebas: `periodo_transmision`
+y `horarios_reales` conservan "HH:MM:SS" sin recortar) + 2 aserciones existentes en
+`RealesForm.test.tsx` actualizadas (esperaban el recorte, que era justo el bug) +
+suite completa del módulo `ordenes` en verde (291 pruebas) + `eslint`/`tsc --noEmit`
+limpios.
+
+### ADR-311 — Cargar un layout cuando ya hay reales capturados pide confirmación antes de reemplazarlos
+
+**Contexto:** desde ADR-307, "Capturar Reales" se puede reabrir sobre una OE ya cerrada.
+El usuario pidió que, en ese caso, cargar OTRO layout avise antes de pisar lo ya
+capturado — en la primera captura (nada que perder todavía) debe seguir subiendo
+directo, sin preguntar nada.
+
+**Investigación antes de tocar código:** se confirmó que el endpoint de carga
+(`agregar_layout_real`) es solo de PARSEO/VISTA PREVIA — no toca `Verificacion` ni
+`OrdenEstacionDia`, solo devuelve `aplicados`/`nuevos`/`errores` para que el frontend
+reconstruya la tabla local (`onLayoutAplicado`); lo que de verdad reemplaza la base de
+datos es "Guardar" (`avanzar_reales`, ya con upsert desde ADR-307). El "borra todo lo
+que generó el sistema y carga lo que trae el layout" YA estaba implementado desde
+ADR-147/ADR-157 (un día que no viene en el archivo se manda con spots=0, nunca
+desaparece silencioso) — lo único que faltaba era la confirmación antes de disparar esa
+reconstrucción cuando ya había algo capturado que perder.
+
+**Fix:** `CargaLayoutReales.tsx` recibe un nuevo prop `yaHayRealesCapturados`
+(`oe.estatus === "reales_conciliados"`, calculado en `RealesForm.tsx`). Si es `true`, el
+archivo elegido NO se sube de inmediato — se guarda en espera y aparece un
+`ConfirmDialog` (componente ya existente, reusado) con el texto exacto pedido por el
+usuario; "Sí" sube el archivo (mismo camino de siempre), "No" no hace nada (limpia el
+input para poder reintentar). Si `yaHayRealesCapturados` es `false` (primera captura),
+sube directo, sin modal — comportamiento sin cambios.
+
+**Verificado:** 4 pruebas nuevas en `RealesForm.test.tsx` (primera captura sube directo;
+reabierta pide confirmación antes de subir; "Sí" sube; "No" no sube nada) — 29 pruebas
+en verde en ese archivo; `eslint`/`tsc --noEmit` limpios.
+
+### ADR-312 — "Material a Transmitir": el orden de #1/#2 no respetaba el orden de subida al elegir varios archivos juntos
+
+**Contexto:** probando el ciclo F1 completo (plan de pruebas de ADR-311), el usuario
+subió `Material1.mp3` y `Material2.mp3` juntos (Ctrl/Shift-clic en un solo diálogo del
+sistema operativo, en ese orden) y el sistema asignó **"#1" a `Material2.mp3`** — el
+material que de verdad se transmite por default en cada spot/día (ADR-187, "spot 1 →
+#1...") y el que "Capturar Reales" usa como default (`orden=0`) quedó invertido.
+
+**Causa:** `MaterialATransmitir.tsx` (edición) y `OrdenEstacionForm.tsx` (alta, carga a
+staging) ya subían los archivos **secuencialmente** (no en paralelo, `for...of` con
+`await`) para preservar el orden — pero ambos iteraban directo sobre el `FileList` que
+entrega el `<input type="file" multiple>`. El orden de ESE `FileList`, cuando se eligen
+varios archivos en un mismo diálogo del sistema operativo, **no está garantizado por
+ningún estándar** — es un orden interno del diálogo (puede depender del orden de clics,
+de creación de archivo, o de otros criterios), distinto entre sistemas operativos y no
+reproducible de forma confiable por el usuario.
+
+**Fix:** en ambos componentes, antes de subir, se ordenan los archivos elegidos por
+**nombre** (orden "natural": `localeCompare` con `numeric: true`, para que "Material2"
+quede antes que "Material10") — el resultado es predecible y el usuario lo controla
+nombrando sus archivos, en vez de depender de un orden de clics no reproducible. Subir
+un archivo a la vez (dos veces "Elegir archivos") no cambia — ya funcionaba bien, porque
+ahí no hay ningún `FileList` de más de un elemento que reordenar.
+
+**Verificado:** 2 pruebas nuevas — `MaterialATransmitir.test.tsx` (nuevo archivo) y una
+prueba agregada a `OrdenEstacionForm.test.tsx` — ambas eligen "Material2.mp3" antes que
+"Material1.mp3" en el `FileList` simulado y confirman que la subida (y por lo tanto el
+"#1"/"#2") respeta el orden alfabético, no el orden del `FileList`; `eslint`/
+`tsc --noEmit` limpios.
+
+### ADR-313 — El DEFAULT de material por spot/día deja de repartirse por posición (revierte el default de ADR-187)
+
+**Contexto:** con el fix de ADR-312 ya probado en vivo (orden #1/#2 correcto en
+"Material a Transmitir"), el usuario reportó que "Capturar Reales" **seguía** alternando
+`Material1.mp3`/`Material2.mp3` entre los spots de un mismo día (07:00 → Material1,
+14:30 → Material2, repitiendo) y pidió lo contrario: *"que deje por default el ordenado
+y ya si quieren editarlo que lo hagan"*. Esto era exactamente el comportamiento que
+ADR-187 había dejado documentado como "confirmado con el usuario" (reparto cíclico por
+posición: spot 1 → material 1, spot 2 → material 2…) — al ser una reversión de un diseño
+ya confirmado, se usó `AskUserQuestion` con 2 ejemplos (vista previa de ambas opciones
+para un día de 2 spots/2 materiales) antes de tocar código; el usuario eligió, sin
+ambigüedad, **"Siempre el #1 por default"**.
+
+**Alcance de la reversión — importante:** solo cambia el valor con el que nace CADA fila
+nueva ANTES de que el usuario la toque. NO cambia el reparto cíclico cuando el usuario
+elige EXPLÍCITAMENTE 2+ materiales desde el multi-select de "Material a Transmitir" en la
+grid (`aplicarSeleccionMateriales`/`actualizarRango` en `PeriodoTransmisionGrid.tsx`) —
+ese reparto cíclico sigue vigente tal cual, porque ahí sí hay una elección deliberada del
+usuario sobre varios spots, no un default sin tocar.
+
+**Fix (3 puntos, todos la misma regla: `audios[0].id`, nunca un reparto cíclico):**
+- `CalendarioPeriodoTransmision.tsx` (`generar()`, "Generar días desde calendario"):
+  `idsAudio` deja de llamar a `asignarPorPosicion(...)` y pasa a ser
+  `Array.from({ length: spots }, () => audios?.[0]?.id ?? null)`.
+- `PeriodoTransmisionGrid.tsx` (`agregarFila()`, "+ Agregar día"): deja de calcular
+  `posicion` dentro del día y usa directo `audios[0].id`.
+- `PeriodoTransmisionGrid.tsx` (`materialesConVistaPrevia()`, vista de solo lectura antes
+  de guardar): deja de llamar a `asignarPorPosicion(...)` sobre TODOS los materiales y
+  regresa `[audios[0].id]`.
+
+`asignarPorPosicion` (el helper cíclico) no se tocó — sigue existiendo y lo sigue
+consumiendo exclusivamente el camino de selección EXPLÍCITA arriba descrito.
+
+**Textos de UI actualizados** (sin cambio de comportamiento, solo que ya no describían lo
+que el sistema hace): el subtítulo de "Material a Transmitir" en `MaterialATransmitir.tsx`
+y en la sección de creación de `OrdenEstacionForm.tsx` pasan de describir el reparto por
+posición a "Todo spot nace con el #1 (el primero que subas) por default — cámbialo por
+spot/día... si necesitas otro."
+
+**Verificado:** 3 pruebas nuevas de regresión, cada una sobre el punto del fix que cubre
+(todas con 2 audios subidos y 2 spots, para que posición-vs-siempre-#1 produzcan
+resultados distintos y la prueba sea real):
+`CalendarioPeriodoTransmision.test.tsx` (genera por calendario),
+`PeriodoTransmisionGrid.render.test.tsx` (dos pruebas: vista previa sin guardar y
+"+ Agregar día") — las 87 pruebas de los 4 archivos afectados
+(`CalendarioPeriodoTransmision`, `PeriodoTransmisionGrid.render`, `OrdenEstacionForm`,
+`MaterialATransmitir`) pasan, incluidas las que ya mencionaban ADR-187 por nombre (sus
+escenarios resultaron coincidir con el nuevo default porque usaban 1 solo spot o un
+override explícito, así que no necesitaron cambiarse). `eslint`/`tsc --noEmit` limpios
+en los archivos tocados (los errores preexistentes de `tsc` en `OrdenClienteForm.tsx`/
+`fixtures.ts`/`fromApi.test.ts` son de la rama de "Tarifa de Cliente por Estación" en
+curso, no de este fix).

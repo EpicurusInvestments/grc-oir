@@ -39,11 +39,6 @@ import type {
   VerificacionApiDTO,
 } from "./ordenesApiDTO";
 
-/** "HH:MM:SS" (backend, `datetime.time` de Python) → "HH:MM" (v5, como ya lo capturan
- * los mocks/formularios de esta demo). */
-function soloHoraMinuto(hora: string): string {
-  return hora.slice(0, 5);
-}
 
 export function ordenClienteFromApi(dto: OrdenClienteApiDTO): OrdenCliente {
   const documentosFaltantes: ("odc_cerrada" | "carta_conciliacion")[] = [];
@@ -131,8 +126,14 @@ export function ordenEstacionFromApi(
 
   const periodo_transmision: PeriodoTransmisionRow[] = diasOrdenados.map((d) => ({
     fecha: d.fecha_transmision,
-    hora_inicio: soloHoraMinuto(d.hora_inicio),
-    hora_termino: soloHoraMinuto(d.hora_fin),
+    // Pendientes 1812 (corrige un bug real, petición del usuario): antes se recortaba a
+    // "HH:MM" aquí — desde que "Capturar Reales" persiste de verdad `hora_inicio` con
+    // segundos reales (ADR-308), ese recorte los destruía en cada recarga (se editaban
+    // con segundos, pero al volver a abrir el día ya aparecían en :00). El backend ya
+    // manda "HH:MM:SS" tal cual; `conSegundos()` en el frontend completa los pocos
+    // valores legados que todavía no los traen.
+    hora_inicio: d.hora_inicio,
+    hora_termino: d.hora_fin,
     spots_diarios: d.spots_asignados,
     orden_estacion_dia_id: d.orden_estacion_dia_id,
     orden_estacion_audio_id: d.orden_estacion_audio_id,
@@ -149,8 +150,8 @@ export function ordenEstacionFromApi(
     .filter((d) => d.spots_programados != null && d.spots_programados !== d.spots_asignados)
     .map((d) => ({
       fecha: d.fecha_transmision,
-      hora_inicio: soloHoraMinuto(d.hora_inicio),
-      hora_termino: soloHoraMinuto(d.hora_fin),
+      hora_inicio: d.hora_inicio,
+      hora_termino: d.hora_fin,
       spots_diarios: d.spots_programados as number,
       orden_estacion_dia_id: d.orden_estacion_dia_id,
     }));
@@ -170,8 +171,8 @@ export function ordenEstacionFromApi(
     ) {
       horarios_reales.push({
         fecha: d.fecha_transmision,
-        hora_inicio: soloHoraMinuto(d.hora_inicio),
-        hora_termino: soloHoraMinuto(d.hora_fin),
+        hora_inicio: d.hora_inicio,
+        hora_termino: d.hora_fin,
         spots_diarios: verificacion.spots_verificados,
         orden_estacion_dia_id: d.orden_estacion_dia_id,
         orden_estacion_audio_id: d.orden_estacion_audio_id,
@@ -264,7 +265,9 @@ export function layoutRealErrorFromApi(dto: LayoutRealErrorApiDTO): LayoutRealEr
 export function layoutRealNuevoFromApi(dto: LayoutRealNuevoApiDTO): LayoutRealNuevo {
   return {
     fecha: dto.fecha_transmision,
-    hora: soloHoraMinuto(dto.hora_inicio),
+    // Pendientes 1812: mismo criterio que `periodo_transmision` — ya no se recorta a
+    // "HH:MM" (un CSV de layout también puede traer segundos reales).
+    hora: dto.hora_inicio,
     spots: dto.spots,
   };
 }

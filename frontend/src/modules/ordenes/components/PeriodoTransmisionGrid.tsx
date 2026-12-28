@@ -240,18 +240,18 @@ export function PeriodoTransmisionGrid({
   };
 
   /** ADR-187: para la vista de SOLO LECTURA (sin id real todavía y sin alta en curso) —
-   *  si el grupo nunca se tocó, calcula la vista previa por posición (igual que al
-   *  generar), solo para que se vea de inmediato qué le tocaría; nunca se usa para
-   *  alimentar el multi-select editable (ver `materialesAsignados`). */
+   *  si el grupo nunca se tocó, calcula la vista previa (igual que al generar), solo
+   *  para que se vea de inmediato qué le tocaría; nunca se usa para alimentar el
+   *  multi-select editable (ver `materialesAsignados`).
+   *
+   *  Pendientes 1812 (petición del usuario, 2026-12-27): el default ya no reparte por
+   *  posición entre TODOS los materiales — siempre es el primero (#1, `orden=0`), igual
+   *  que al generar (`CalendarioPeriodoTransmision.tsx`). */
   const materialesConVistaPrevia = (grupo: GrupoFecha): string[] => {
     if (!audios || audios.length === 0) return [];
     const asignados = materialesAsignados(grupo);
     if (asignados.length > 0) return asignados;
-    const vistaPrevia = asignarPorPosicion(
-      audios.map((a) => a.id),
-      grupo.filas.length,
-    ).filter((id): id is string => id != null);
-    return [...new Set(vistaPrevia)];
+    return [audios[0].id];
   };
 
   /** ADR-187/189: aplica la selección del multi-select al grupo. El tope real son los
@@ -388,10 +388,10 @@ export function PeriodoTransmisionGrid({
     while (horariosOcupados.has(horario)) {
       horario = sumarMinutos(horario, 1);
     }
-    // ADR-187: a esta fila le toca el material de SU posición dentro del día (cuántas
-    // filas de esa misma fecha ya existen antes de agregar esta).
-    const posicion = rows.filter((r) => r.fecha === siguienteFecha).length;
-    const audioId = audios && audios.length > 0 ? audios[posicion % audios.length].id : null;
+    // Pendientes 1812 (petición del usuario, 2026-12-27): antes (ADR-187) le tocaba el
+    // material de SU posición dentro del día — ahora el default de toda fila nueva es
+    // siempre el primer material (#1, `orden=0`), igual que al generar por calendario.
+    const audioId = audios && audios.length > 0 ? audios[0].id : null;
     onChange([
       ...rows,
       {

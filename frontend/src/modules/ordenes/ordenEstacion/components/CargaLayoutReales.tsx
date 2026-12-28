@@ -18,6 +18,7 @@
 import { useRef, useState } from "react";
 
 import { ApiRequestError } from "@/shared/lib/apiClient";
+import { ConfirmDialog } from "@/shared/ui";
 
 import {
   descargarLayoutRealOrdenEstacionApi,
@@ -43,6 +44,11 @@ interface CargaLayoutRealesProps {
   layouts: OrdenEstacionLayoutReal[];
   onLayoutsChange: (layouts: OrdenEstacionLayoutReal[]) => void;
   onAplicado: (aplicados: LayoutRealAplicado[], nuevos: LayoutRealNuevo[]) => void;
+  /** Pendientes 1812 (petición del usuario, 2026-12-27): si ya hay reales capturados
+   *  (se reabrió "Capturar Reales" sobre una OE ya cerrada — ADR-307), cargar un layout
+   *  reemplaza TODO lo ya capturado — se confirma antes con un modal. En la primera
+   *  captura (nada que perder todavía) sube directo, sin preguntar nada. */
+  yaHayRealesCapturados: boolean;
 }
 
 export function CargaLayoutReales({
@@ -50,6 +56,7 @@ export function CargaLayoutReales({
   layouts,
   onLayoutsChange,
   onAplicado,
+  yaHayRealesCapturados,
 }: CargaLayoutRealesProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [subiendo, setSubiendo] = useState(false);
@@ -59,6 +66,30 @@ export function CargaLayoutReales({
     nuevos: number;
     errores: LayoutRealError[];
   } | null>(null);
+  // Archivo que ya pasó las validaciones de formato/tamaño pero espera confirmación
+  // (solo se usa cuando `yaHayRealesCapturados`).
+  const [archivoPorConfirmar, setArchivoPorConfirmar] = useState<File | null>(null);
+
+  const subir = async (archivo: File) => {
+    setSubiendo(true);
+    try {
+      const dto = await subirLayoutRealOrdenEstacionApi(ordenEstacionId, archivo);
+      onLayoutsChange([...layouts, ordenEstacionLayoutRealFromApi(dto.archivo)]);
+
+      const aplicados = dto.aplicados.map(layoutRealAplicadoFromApi);
+      const nuevos = dto.nuevos.map(layoutRealNuevoFromApi);
+      const errores = dto.errores.map(layoutRealErrorFromApi);
+      if (aplicados.length > 0 || nuevos.length > 0 || errores.length > 0) {
+        onAplicado(aplicados, nuevos);
+        setResultado({ aplicados: aplicados.length, nuevos: nuevos.length, errores });
+      }
+    } catch (e) {
+      setError(e instanceof ApiRequestError ? e.message : "No se pudo subir el archivo.");
+    } finally {
+      setSubiendo(false);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  };
 
   const onElegir = async (archivo: File | undefined) => {
     setError(null);
@@ -79,24 +110,13 @@ export function CargaLayoutReales({
       return;
     }
 
-    setSubiendo(true);
-    try {
-      const dto = await subirLayoutRealOrdenEstacionApi(ordenEstacionId, archivo);
-      onLayoutsChange([...layouts, ordenEstacionLayoutRealFromApi(dto.archivo)]);
-
-      const aplicados = dto.aplicados.map(layoutRealAplicadoFromApi);
-      const nuevos = dto.nuevos.map(layoutRealNuevoFromApi);
-      const errores = dto.errores.map(layoutRealErrorFromApi);
-      if (aplicados.length > 0 || nuevos.length > 0 || errores.length > 0) {
-        onAplicado(aplicados, nuevos);
-        setResultado({ aplicados: aplicados.length, nuevos: nuevos.length, errores });
-      }
-    } catch (e) {
-      setError(e instanceof ApiRequestError ? e.message : "No se pudo subir el archivo.");
-    } finally {
-      setSubiendo(false);
-      if (inputRef.current) inputRef.current.value = "";
+    if (yaHayRealesCapturados) {
+      // No se sube todavía — espera la confirmación del modal (`onConfirm`/`onCancel`
+      // abajo). El input NO se limpia aquí: si cancela, se limpia en `onCancel`.
+      setArchivoPorConfirmar(archivo);
+      return;
     }
+    await subir(archivo);
   };
 
   const onDescargar = async (layout: OrdenEstacionLayoutReal) => {
@@ -181,6 +201,25 @@ export function CargaLayoutReales({
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        visible={archivoPorConfirmar !== null}
+        title="Ya hay registros reales capturados"
+        message="Si se carga el layout se borrarán todos los registros capturados y se sustituirán por los registros que vengan en el layout. ¿Deseas hacerlo?"
+        confirmLabel="Sí"
+        cancelLabel="No"
+        danger
+        loading={subiendo}
+        onConfirm={() => {
+          const archivo = archivoPorConfirmar;
+          setArchivoPorConfirmar(null);
+          if (archivo) void subir(archivo);
+        }}
+        onCancel={() => {
+          setArchivoPorConfirmar(null);
+          if (inputRef.current) inputRef.current.value = "";
+        }}
+      />
     </div>
   );
 }
