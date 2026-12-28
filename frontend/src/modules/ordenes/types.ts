@@ -347,6 +347,9 @@ export type OrdenClienteInput = Omit<
   | "carta_conciliacion_ref"
   | "documentos_cierre_faltantes"
   | "oe_count"
+  // Tarifa de Cliente por Estación (2026-12-21): "Por conducto de la Agencia" se
+  // captura en el Cierre (`CerrarOCInput`), no en la captura/edición normal.
+  | "facturacion_por_conducto_agencia"
   // Tarifa de Cliente por Estación (2026-12-21): calculados (rollup), ya no se capturan.
   | "total_spots"
   | "cantidad_spots_bonificables"

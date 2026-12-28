@@ -504,7 +504,13 @@ describe("ADR-116: tras 'Guardar' en el alta, pregunta si se quiere generar otra
     fireEvent.change(spotsInputs[spotsInputs.length - 1], { target: { value: "5" } });
 
     fireEvent.click(screen.getByRole("button", { name: "Guardar Orden de Transmisión" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Sí, generar otra" })).toBeInTheDocument());
+    // Falló de forma intermitente en CI (runner más lento que el default de `waitFor`,
+    // 1000ms) — mismo tipo de caso que el "Fix 3/4" de arriba; timeout explícito más
+    // holgado, sin tocar el resto de la prueba.
+    await waitFor(
+      () => expect(screen.getByRole("button", { name: "Sí, generar otra" })).toBeInTheDocument(),
+      { timeout: 5000 },
+    );
     fireEvent.click(screen.getByRole("button", { name: "Sí, generar otra" }));
 
     // En blanco otra vez — "Sí, generar otra" no debe dejar la clonación pegada.
