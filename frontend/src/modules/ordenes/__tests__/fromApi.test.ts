@@ -39,11 +39,13 @@ describe("ordenEstacionFromApi: preserva los segundos de hora_inicio/hora_fin", 
       notas_verificacion: null,
       reconciliada: true,
       orden_estacion_audio_id_real: null,
+      created_by: "tester",
+      created_at: "2026-12-27",
     };
     const oe = ordenEstacionFromApi(makeOEDTO(), [dia], [verificacion]);
 
     expect(oe.horarios_reales).toHaveLength(1);
-    expect(oe.horarios_reales[0].hora_inicio).toBe("13:23:04");
-    expect(oe.horarios_reales[0].hora_termino).toBe("13:23:04");
+    expect(oe.horarios_reales?.[0].hora_inicio).toBe("13:23:04");
+    expect(oe.horarios_reales?.[0].hora_termino).toBe("13:23:04");
   });
 });
